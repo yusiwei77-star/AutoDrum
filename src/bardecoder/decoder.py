@@ -393,8 +393,240 @@ def _repair_phase_excursions_py(seq: list[float]) -> np.ndarray:
     return out
 
 
+def _sample_max_logits(
+    times: np.ndarray, db_logits: np.ndarray, fps: float, *, rad: int = 1
+) -> np.ndarray:
+    """Sample local max downbeat logits around each timestamp."""
+    n_l = len(db_logits)
+    if len(times) == 0 or n_l == 0 or fps <= 0.0:
+        return np.zeros((len(times),), dtype=np.float64)
+    out = np.empty((len(times),), dtype=np.float64)
+    for k, t in enumerate(times):
+        idx = int(round(float(t) * fps))
+        cidx = max(0, min(n_l - 1, idx))
+        lo = max(0, cidx - rad)
+        hi = min(n_l, max(lo + 1, idx + rad + 1))
+        out[k] = float(np.max(db_logits[lo:hi]))
+    return out
+
+
+def _repair_beat_phase_excursions(
+    dbs_in: np.ndarray,
+    raw_beats_in: np.ndarray,
+    *,
+    max_bars: int = 18,
+    drum_flux: np.ndarray | None = None,
+    flux_fps: float = DEFAULT_MEL_FPS,
+    db_logits: np.ndarray | None = None,
+    logits_fps: float = 50.0,
+    max_prev_dl: float = 10.5,
+    max_dl_gap: float = 17.0,
+) -> np.ndarray:
+    """Repair half-bar phase excursions during continuous active drum grooves."""
+    dbs = np.asarray(dbs_in, dtype=np.float64).copy()
+    if len(dbs) < 7 or len(raw_beats_in) < 8:
+        return dbs
+
+    sorted_beats = np.sort(np.asarray(raw_beats_in, dtype=np.float64))
+    beats_list: list[float] = []
+    for t in sorted_beats:
+        tf = float(t)
+        if not beats_list or tf - beats_list[-1] >= 0.08:
+            beats_list.append(tf)
+    beats = np.asarray(beats_list, dtype=np.float64)
+    if len(beats) < 8:
+        return dbs
+
+    flux_arr = np.asarray(drum_flux, dtype=np.float64) if drum_flux is not None else None
+    has_flux = flux_arr is not None and flux_arr.ndim == 1 and len(flux_arr) >= 16
+    logits_arr = np.asarray(db_logits, dtype=np.float64) if db_logits is not None else None
+    has_logits = (
+        logits_arr is not None
+        and logits_arr.ndim == 1
+        and len(logits_arr) > 0
+        and logits_fps > 0.0
+    )
+
+    def _seg_p95(t0: float, t1: float) -> float:
+        assert flux_arr is not None
+        f0 = max(0, int(round(t0 * flux_fps)))
+        f1 = min(len(flux_arr), int(round(t1 * flux_fps)))
+        span_f = f1 - f0
+        margin = min(4, max(0, span_f // 8))
+        lo_f = f0 + margin
+        hi_f = f1 - margin
+        if hi_f <= lo_f:
+            return 0.0
+        return float(np.percentile(flux_arr[lo_f:hi_f], 95))
+
+    def _map_downbeats(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        durs = np.diff(arr)
+        n_bars = len(durs)
+        pos_d = durs[(durs >= 0.4) & (durs <= 6.0)]
+        med_d = float(np.median(pos_d)) if len(pos_d) else 2.0
+        idx_r = np.searchsorted(beats, arr, side='left')
+        b_idx = np.full(len(arr), -1, dtype=np.int64)
+        for i, t in enumerate(arr):
+            best_j = -1
+            best_err = 1e9
+            for cand in (int(idx_r[i]) - 1, int(idx_r[i])):
+                if 0 <= cand < len(beats):
+                    err = abs(float(beats[cand]) - float(t))
+                    if err < best_err:
+                        best_err = err
+                        best_j = cand
+            loc = float(durs[i] if i < n_bars else durs[i - 1])
+            ref_d = loc if 0.4 <= loc <= 6.0 else med_d
+            tol = min(0.055, 0.045 * ref_d)
+            if best_j >= 0 and best_err <= tol:
+                b_idx[i] = best_j
+        bc = np.full(n_bars, -1, dtype=np.int64)
+        for i in range(n_bars):
+            if b_idx[i] >= 0 and b_idx[i + 1] > b_idx[i]:
+                bc[i] = b_idx[i + 1] - b_idx[i]
+        return durs, b_idx, bc
+
+    def _is_half_bar_anomaly(
+        bc_val: int, dur_val: float, ref_dur: float, half: int, bpb: int
+    ) -> bool:
+        rel = dur_val / ref_dur
+        return (
+            bc_val in (half, bpb + half)
+            and abs(rel - 1.0) >= 0.30
+            and abs(rel - 2.0) >= 0.30
+        )
+
+    a = 2
+    dirty = True
+    durs = np.empty(0, dtype=np.float64)
+    b_idx = np.empty(0, dtype=np.int64)
+    bc = np.empty(0, dtype=np.int64)
+    while True:
+        if dirty:
+            durs, b_idx, bc = _map_downbeats(dbs)
+            dirty = False
+        n_bars = len(durs)
+        if a + 4 > n_bars:
+            break
+
+        t_left = _med23(durs, max(0, a - 3), a)
+        bpb = int(bc[a - 1])
+        half = bpb // 2
+        if (
+            t_left <= 0.0
+            or bpb < 4
+            or bpb > 12
+            or (bpb % 2) != 0
+            or int(bc[a - 2]) != bpb
+            or b_idx[a] < 0
+            or abs(float(durs[a - 1]) - t_left) > 0.06 * t_left
+            or abs(float(durs[a - 2]) - t_left) > 0.06 * t_left
+            or not _is_half_bar_anomaly(int(bc[a]), float(durs[a]), t_left, half, bpb)
+        ):
+            a += 1
+            continue
+
+        repaired = False
+        for k in range(2, max_bars + 1):
+            b = a + k
+            if b + 2 > n_bars:
+                break
+            t_right = _med23(durs, b, min(n_bars, b + 3))
+            if (
+                t_right <= 0.0
+                or int(bc[b]) != bpb
+                or int(bc[b + 1]) != bpb
+                or b_idx[b] < 0
+                or abs(float(durs[b]) - t_right) > 0.06 * t_right
+                or abs(float(durs[b + 1]) - t_right) > 0.06 * t_right
+            ):
+                continue
+            t_ref = 0.5 * (t_left + t_right)
+            if abs(t_left - t_right) > 0.05 * t_ref:
+                continue
+            if not _is_half_bar_anomaly(int(bc[b - 1]), float(durs[b - 1]), t_right, half, bpb):
+                continue
+
+            total_beats = int(b_idx[b] - b_idx[a])
+            if total_beats <= 0 or (total_beats % bpb) != 0:
+                continue
+            n_new = total_beats // bpb
+            if n_new < 1 or abs(n_new - k) > 1:
+                continue
+
+            interior_ok = True
+            for i_int in range(a + 1, b - 1):
+                if int(bc[i_int]) != bpb or abs(float(durs[i_int]) - t_ref) > 0.08 * t_ref:
+                    interior_ok = False
+                    break
+            if not interior_ok:
+                continue
+
+            ibis = np.diff(beats[b_idx[a] : b_idx[b] + 1])
+            t_beat = t_ref / float(bpb)
+            if len(ibis) != total_beats or np.any((ibis < 0.72 * t_beat) | (ibis > 1.32 * t_beat)):
+                continue
+
+            if has_flux:
+                flank_p95 = float(
+                    np.median(
+                        [
+                            _seg_p95(float(dbs[idx]), float(dbs[idx + 1]))
+                            for idx in (a - 2, a - 1, b, b + 1)
+                        ]
+                    )
+                )
+                if flank_p95 > 0.5:
+                    groove_ok = True
+                    for bar_i in (a, b - 1):
+                        n_halves = int(bc[bar_i]) // half
+                        bi0 = int(b_idx[bar_i])
+                        for c in range(n_halves):
+                            c_t0 = float(beats[bi0 + c * half])
+                            c_t1 = float(beats[bi0 + (c + 1) * half])
+                            if _seg_p95(c_t0, c_t1) < 0.65 * flank_p95:
+                                groove_ok = False
+                                break
+                        if not groove_ok:
+                            break
+                    if not groove_ok:
+                        continue
+
+            new_inner = (
+                beats[b_idx[a] + np.arange(1, n_new, dtype=np.int64) * bpb]
+                if n_new > 1
+                else np.zeros((0,), dtype=np.float64)
+            )
+            if has_logits and n_new > 1:
+                assert logits_arr is not None
+                prev_inner = dbs[a + 1 : b]
+                if len(prev_inner) > 0:
+                    prev_m = float(
+                        np.mean(_sample_max_logits(prev_inner, logits_arr, logits_fps, rad=1))
+                    )
+                    new_m = float(
+                        np.mean(_sample_max_logits(new_inner, logits_arr, logits_fps, rad=1))
+                    )
+                    if prev_m > max_prev_dl or (prev_m - new_m) > max_dl_gap:
+                        continue
+
+            if n_new > 1:
+                dbs = np.concatenate((dbs[: a + 1], new_inner, dbs[b:]))
+            else:
+                dbs = np.concatenate((dbs[: a + 1], dbs[b:]))
+            a = a + n_new
+            dirty = True
+            repaired = True
+            break
+
+        if not repaired:
+            a += 1
+
+    return dbs
+
+
 def _fill_internal_gaps(
-    dbs: np.ndarray, max_mult: float = 1.55, max_bar_seconds: float = 4.5
+    dbs: np.ndarray, max_mult: float = 1.55, max_bar_seconds: float = 5.0
 ) -> np.ndarray:
     """Interpolate missed internal downbeats across large gaps before flux snapping."""
     n = len(dbs)
@@ -423,22 +655,21 @@ def _fill_internal_gaps(
     return np.asarray(filled, dtype=np.float64)
 
 
-def decode_downbeats_dp(
+def _decode_downbeats_dp_core(
     evidence: BeatTrackerEvidence,
     total_seconds: float,
     *,
-    node_bias: float = 0.35,
-    lam_tempo: float = 28.0,
-    jump_cap: float = 1.6,
-    lam_anchor: float = 0.5,
+    node_bias: float = 0.25,
+    lam_tempo: float = 40.0,
+    jump_cap: float = 1.4,
+    lam_anchor: float = 0.75,
 ) -> np.ndarray:
-    """Decode bar-start downbeats via exact 2nd-order tempo-smoothness Viterbi DP."""
     raw_beats = np.asarray(evidence.raw_beats, dtype=np.float64)
     raw_dbs = np.asarray(evidence.raw_downbeats, dtype=np.float64)
     db_logits = np.asarray(evidence.downbeat_logits, dtype=np.float64)
     fps = float(evidence.frame_rate_hz)
 
-    native_out = native_decode_downbeats_dp(
+    decoded = native_decode_downbeats_dp(
         raw_beats,
         raw_dbs,
         db_logits,
@@ -449,11 +680,8 @@ def decode_downbeats_dp(
         float(jump_cap),
         float(lam_anchor),
     )
-    if native_out is not None:
-        return native_out
-
-    if _use_numba_backend():
-        nb_out = _get_numba_module().numba_decode_downbeats_dp(
+    if decoded is None and _use_numba_backend():
+        decoded = _get_numba_module().numba_decode_downbeats_dp(
             raw_beats,
             raw_dbs,
             db_logits,
@@ -464,20 +692,244 @@ def decode_downbeats_dp(
             float(jump_cap),
             float(lam_anchor),
         )
-        if nb_out is not None:
-            return nb_out
+    if decoded is None:
+        decoded = _decode_downbeats_dp_py(
+            raw_beats,
+            raw_dbs,
+            db_logits,
+            fps,
+            float(total_seconds),
+            node_bias=float(node_bias),
+            lam_tempo=float(lam_tempo),
+            jump_cap=float(jump_cap),
+            lam_anchor=float(lam_anchor),
+        )
+    return decoded
 
-    return _decode_downbeats_dp_py(
-        raw_beats,
-        raw_dbs,
-        db_logits,
-        fps,
-        float(total_seconds),
-        node_bias=float(node_bias),
-        lam_tempo=float(lam_tempo),
-        jump_cap=float(jump_cap),
-        lam_anchor=float(lam_anchor),
+
+def decode_downbeats_dp(
+    evidence: BeatTrackerEvidence,
+    total_seconds: float,
+    *,
+    node_bias: float = 0.25,
+    lam_tempo: float = 40.0,
+    jump_cap: float = 1.4,
+    lam_anchor: float = 0.75,
+    drum_flux: np.ndarray | None = None,
+    flux_fps: float = DEFAULT_MEL_FPS,
+) -> np.ndarray:
+    """Decode bar-start downbeats via exact 2nd-order tempo-smoothness Viterbi DP."""
+    decoded = _decode_downbeats_dp_core(
+        evidence,
+        total_seconds,
+        node_bias=node_bias,
+        lam_tempo=lam_tempo,
+        jump_cap=jump_cap,
+        lam_anchor=lam_anchor,
     )
+    return _repair_beat_phase_excursions(
+        decoded,
+        np.asarray(evidence.raw_beats, dtype=np.float64),
+        drum_flux=drum_flux,
+        flux_fps=flux_fps,
+        db_logits=np.asarray(evidence.downbeat_logits, dtype=np.float64),
+        logits_fps=float(evidence.frame_rate_hz),
+    )
+
+
+def _estimate_quick_global_lag(dbs: np.ndarray, flux_all: np.ndarray, fps: float) -> float:
+    n_frames = len(flux_all)
+    if len(dbs) == 0 or n_frames < 3 or fps <= 0.0:
+        return 0.0
+    thr = _flux_threshold_linear(flux_all)
+    if float(np.max(flux_all[1:])) < thr:
+        return 0.0
+    win_l = max(0, int(round(0.060 * fps)))
+    win_r = max(0, int(round(0.040 * fps)))
+    lags: list[float] = []
+    for d in dbs:
+        fi = int(round(float(d) * fps))
+        lo = max(1, fi - win_l)
+        hi = min(n_frames - 1, fi + win_r + 1)
+        if hi <= lo:
+            continue
+        seg = flux_all[lo:hi]
+        k = int(np.argmax(seg))
+        if float(seg[k]) >= thr:
+            t_pk = max(0.0, (lo + k - 0.5) / fps)
+            lags.append(t_pk - float(d))
+    if len(lags) >= 3:
+        return float(np.clip(np.median(lags), -0.055, 0.035))
+    return -0.015
+
+
+def _viterbi_merge_half_bars(
+    dp_dbs: np.ndarray,
+    dls: np.ndarray,
+    mp: float,
+    switch_pen: float = 35.0,
+) -> tuple[np.ndarray, float, float]:
+    """Select downbeat parity across half-bar sequences while allowing rare 2/4 flips."""
+    n = len(dp_dbs)
+    if n < 4:
+        return dp_dbs, 0.0, 0.0
+    dp = np.full((n, 2), -1e18, dtype=np.float64)
+    bp = np.zeros((n, 2), dtype=np.int64)
+    dp[0, 0] = -float(dls[0])
+    dp[0, 1] = float(dls[0])
+    ref_mp = max(mp, 0.25)
+    for k in range(1, n):
+        dt = float(dp_dbs[k] - dp_dbs[k - 1])
+        n_half = max(1, int(round(dt / ref_mp)))
+        exp_toggle = ((n_half % 2) == 1) if abs(dt - n_half * mp) <= 0.30 * n_half * mp else True
+        pen0 = switch_pen if exp_toggle else 0.0
+        pen1 = 0.0 if exp_toggle else switch_pen
+        c0_from0 = dp[k - 1, 0] - dls[k] - pen0
+        c0_from1 = dp[k - 1, 1] - dls[k] - pen1
+        if c0_from1 >= c0_from0:
+            dp[k, 0], bp[k, 0] = c0_from1, 1
+        else:
+            dp[k, 0], bp[k, 0] = c0_from0, 0
+        c1_from0 = dp[k - 1, 0] + dls[k] - pen1
+        c1_from1 = dp[k - 1, 1] + dls[k] - pen0
+        if c1_from0 >= c1_from1:
+            dp[k, 1], bp[k, 1] = c1_from0, 0
+        else:
+            dp[k, 1], bp[k, 1] = c1_from1, 1
+
+    st = np.zeros(n, dtype=np.int64)
+    st[-1] = 1 if dp[-1, 1] >= dp[-1, 0] else 0
+    for k in range(n - 2, -1, -1):
+        st[k] = bp[k + 1, st[k + 1]]
+
+    on = dls[st == 1]
+    off = dls[st == 0]
+    on_m = float(on.mean()) if len(on) else 0.0
+    off_m = float(off.mean()) if len(off) else 0.0
+    return dp_dbs[st == 1], on_m, off_m
+
+
+def _split_double_bars(dp_dbs: np.ndarray, raw_beats: np.ndarray, mp: float) -> np.ndarray:
+    """Split merged 2x double bars at nearest beat-aligned midpoints."""
+    if len(dp_dbs) < 2:
+        return dp_dbs
+    rb = np.sort(np.asarray(raw_beats, dtype=np.float64))
+    out: list[float] = [float(dp_dbs[0])]
+    for i in range(len(dp_dbs) - 1):
+        s = float(dp_dbs[i])
+        e = float(dp_dbs[i + 1])
+        d = e - s
+        if 0.5 * mp <= d <= 1.5 * mp:
+            mid = 0.5 * (s + e)
+            if len(rb) > 0:
+                j = int(np.searchsorted(rb, mid, side='left'))
+                best_t = mid
+                best_err = 0.12 * d
+                for cand in (j - 1, j):
+                    if 0 <= cand < len(rb):
+                        err = abs(float(rb[cand]) - mid)
+                        if err <= best_err:
+                            best_err = err
+                            best_t = float(rb[cand])
+                mid = best_t
+            if mid - out[-1] >= 0.25 and e - mid >= 0.25:
+                out.append(mid)
+        out.append(e)
+    return np.asarray(out, dtype=np.float64)
+
+
+def _disambiguate_bar_octave(
+    dp_dbs: np.ndarray,
+    evidence: BeatTrackerEvidence,
+    raw_mel: np.ndarray | Any | None,
+    *,
+    flux_all: np.ndarray | None = None,
+    flux_fps: float = DEFAULT_MEL_FPS,
+) -> tuple[np.ndarray, Literal['none', 'merge_half', 'split_double']]:
+    """Resolve global 0.5x half-bar and 2.0x double-bar octave errors using drum-phase flux."""
+    if raw_mel is None or len(dp_dbs) < 6:
+        return dp_dbs, 'none'
+    db_logits = np.asarray(evidence.downbeat_logits, dtype=np.float64)
+    logits_fps = float(evidence.frame_rate_hz)
+    if len(db_logits) == 0 or logits_fps <= 0.0:
+        return dp_dbs, 'none'
+
+    mel_ref = (
+        raw_mel[0]
+        if (getattr(raw_mel, 'ndim', 0) == 3 and int(raw_mel.shape[0]) == 1)
+        else raw_mel
+    )
+    if getattr(mel_ref, 'ndim', 0) != 2 or int(mel_ref.shape[0]) < 48 or int(mel_ref.shape[1]) < 32:
+        return dp_dbs, 'none'
+
+    f_all = flux_all if flux_all is not None else drum_spectral_flux(mel_ref)
+    f_low = drum_spectral_flux(mel_ref[:10])
+    f_mid = drum_spectral_flux(mel_ref[12:42])
+    if len(f_all) < 32 or float(np.max(f_mid)) <= 1e-4:
+        return dp_dbs, 'none'
+
+    diffs = np.diff(dp_dbs)
+    pos_d = diffs[(diffs >= 0.4) & (diffs <= 6.0)]
+    if len(pos_d) < 4:
+        return dp_dbs, 'none'
+    mp = float(np.median(pos_d))
+
+    rb = np.sort(np.asarray(evidence.raw_beats, dtype=np.float64))
+    rb_diffs = np.diff(rb)
+    valid_rb = rb_diffs[(rb_diffs >= 0.15) & (rb_diffs <= 2.0)]
+    med_ibi = float(np.median(valid_rb)) if len(valid_rb) >= 2 else (mp / 4.0)
+    bpb_raw = int(round(mp / max(med_ibi, 1e-3)))
+
+    lag = _estimate_quick_global_lag(dp_dbs, f_all, flux_fps)
+    shifted = np.maximum(0.0, dp_dbs + lag)
+
+    def _phase_sums(arr: np.ndarray, fracs: Sequence[float]) -> np.ndarray:
+        vals = np.zeros(len(fracs), dtype=np.float64)
+        n_f = len(arr)
+        for s, e in zip(shifted[:-1], shifted[1:], strict=True):
+            d = float(e - s)
+            if not (0.4 <= d <= 6.0):
+                continue
+            for j, f in enumerate(fracs):
+                idx = int(round((float(s) + d * float(f)) * flux_fps))
+                lo = max(0, idx - 4)
+                hi = min(n_f, idx + 5)
+                if hi > lo:
+                    vals[j] += float(np.max(arr[lo:hi]))
+        return vals
+
+    def _norm_profile(vals: np.ndarray) -> np.ndarray:
+        return vals / max(float(vals.mean()), 1e-9)
+
+    p8_mid = _norm_profile(_phase_sums(f_mid, [j / 8.0 for j in range(8)]))
+    p8_low = _norm_profile(_phase_sums(f_low, [j / 8.0 for j in range(8)]))
+    r64 = float(_phase_sums(f_all, (1 / 6, 2 / 6, 4 / 6, 5 / 6)).mean()) / max(
+        float(_phase_sums(f_all, (0.25, 0.75)).mean()), 1e-9
+    )
+    rh = float(p8_mid[4] / max(0.5 * (p8_mid[2] + p8_mid[6]), 1e-9))
+    rd = float(np.mean(p8_mid[[1, 3, 5, 7]]) / max(0.5 * (p8_mid[2] + p8_mid[6]), 1e-9))
+    lk = float(0.5 * (p8_low[2] + p8_low[6]) / max(0.5 * (p8_low[0] + p8_low[4]), 1e-9))
+
+    dls = _sample_max_logits(dp_dbs, db_logits, logits_fps, rad=1)
+    if bpb_raw in (2, 4) and r64 < 0.75 and 1.60 <= mp <= 2.25 and rh >= 1.60:
+        merged, on_m, off_m = _viterbi_merge_half_bars(dp_dbs, dls, mp, switch_pen=35.0)
+        alt_margin = on_m - off_m
+        if len(merged) >= 2 and (alt_margin >= 2.0 or (bpb_raw == 2 and alt_margin >= 0.3)):
+            return merged, 'merge_half'
+
+    if (
+        2.00 <= mp <= 3.12
+        and bpb_raw in (4, 6, 7, 8)
+        and r64 < 0.80
+        and float(np.ptp(p8_mid)) >= 0.15
+        and rd >= 0.85
+        and lk >= 0.75
+    ):
+        mdls = _sample_max_logits(0.5 * (dp_dbs[:-1] + dp_dbs[1:]), db_logits, logits_fps, rad=2)
+        if float(dls.mean()) - float(mdls.mean()) <= 15.0:
+            return _split_double_bars(dp_dbs, rb, mp), 'split_double'
+
+    return dp_dbs, 'none'
 
 
 def _parabolic_peak_time(flux: np.ndarray, pk: int, lead_frames: float, fps: float) -> float:
@@ -1008,6 +1460,7 @@ def _infer_meter(
     *,
     drum_logmel: np.ndarray | Any | None = None,
     flux_fps: float = DEFAULT_MEL_FPS,
+    octave_action: Literal['none', 'merge_half', 'split_double'] = 'none',
 ) -> tuple[int, Literal[4, 8]]:
     """Infer `(numerator, denominator)` using per-bar beat counts and drum phase flux."""
     bar_durs = ends - starts
@@ -1097,6 +1550,10 @@ def _infer_meter(
 
     beat_dur = med_bar / float(max(1, raw_bpb))
     denominator: Literal[4, 8] = 8 if (raw_bpb in (6, 12) and beat_dur < 0.42) else 4
+    if octave_action == 'merge_half' and raw_bpb == 8 and denominator == 4:
+        raw_bpb = 4
+    elif octave_action == 'split_double' and raw_bpb == 2 and denominator == 4:
+        raw_bpb = 4
     return int(raw_bpb), denominator
 
 
@@ -1106,6 +1563,7 @@ def _build_beat_grid_from_arrays(
     evidence: BeatTrackerEvidence,
     *,
     drum_logmel: np.ndarray | Any | None = None,
+    octave_action: Literal['none', 'merge_half', 'split_double'] = 'none',
 ) -> BarGrid:
     n_bars = len(starts)
     if n_bars == 0:
@@ -1117,7 +1575,7 @@ def _build_beat_grid_from_arrays(
 
     raw_beats = np.sort(np.asarray(evidence.raw_beats, dtype=np.float64))
     numerator, denominator = _infer_meter(
-        starts, ends, raw_beats, drum_logmel=drum_logmel
+        starts, ends, raw_beats, drum_logmel=drum_logmel, octave_action=octave_action
     )
     q_beats = max(1, numerator * 4 // denominator)
     bpm = float(np.clip(60.0 * q_beats / max(med_bar, 0.25), 30.0, 350.0))
@@ -1127,11 +1585,16 @@ def _build_beat_grid_from_arrays(
     if q_beats > 1 and denominator == 4 and len(raw_beats) > 0:
         los = np.searchsorted(raw_beats, starts + 0.05, side='right')
         his = np.searchsorted(raw_beats, ends - 0.05, side='left')
-        cand_mask = (his - los) == (q_beats - 1)
-        if np.any(cand_mask):
+        inner_patterns: list[tuple[int, np.ndarray]] = [(q_beats - 1, np.arange(q_beats - 1))]
+        if octave_action == 'merge_half' and q_beats == 4:
+            inner_patterns.append((7, np.array([1, 3, 5], dtype=np.int64)))
+        for expected_inner, sel in inner_patterns:
+            cand_mask = (his - los) == expected_inner
+            if not np.any(cand_mask):
+                continue
             cand_idx = np.flatnonzero(cand_mask)
             c_los = los[cand_idx]
-            inner = raw_beats[c_los[:, None] + np.arange(q_beats - 1)[None, :]]
+            inner = raw_beats[c_los[:, None] + sel[None, :]]
             ok = (inner[:, 0] - starts[cand_idx] >= 0.05) & (
                 ends[cand_idx] - inner[:, -1] >= 0.05
             )
@@ -1188,7 +1651,18 @@ def decode_bar_grid(
     Every returned bar dict carries the decoded `numerator` / `denominator`, so consumers of
     `bars` alone see the same meter as `grid`.
     """
-    dp_dbs = decode_downbeats_dp(evidence, total_seconds)
+    flux_for_dp = drum_spectral_flux(drum_logmel) if drum_logmel is not None else None
+    dp_raw = _decode_downbeats_dp_core(evidence, total_seconds)
+    dp_adj, octave_action = _disambiguate_bar_octave(
+        dp_raw, evidence, drum_logmel, flux_all=flux_for_dp
+    )
+    dp_dbs = _repair_beat_phase_excursions(
+        dp_adj,
+        np.asarray(evidence.raw_beats, dtype=np.float64),
+        drum_flux=flux_for_dp,
+        db_logits=np.asarray(evidence.downbeat_logits, dtype=np.float64),
+        logits_fps=float(evidence.frame_rate_hz),
+    )
     flux_meta: dict[str, Any] | None = None
     if align_flux and drum_logmel is not None:
         filled_dbs = _fill_internal_gaps(dp_dbs)
@@ -1197,7 +1671,9 @@ def decode_bar_grid(
         final_dbs = dp_dbs
 
     starts, ends = _downbeats_to_bar_arrays(final_dbs, total_seconds)
-    grid = _build_beat_grid_from_arrays(starts, ends, evidence, drum_logmel=drum_logmel)
+    grid = _build_beat_grid_from_arrays(
+        starts, ends, evidence, drum_logmel=drum_logmel, octave_action=octave_action
+    )
     bars = [
         {
             'start_seconds': float(s),
@@ -1210,6 +1686,7 @@ def decode_bar_grid(
     meta: dict[str, Any] = {
         'decoder': 'tempo_2nd_order_dp_flux' if flux_meta is not None else 'tempo_2nd_order_dp',
         'align_flux': bool(flux_meta is not None),
+        'octave_adjustment': octave_action,
         'dp_downbeat_count': int(len(dp_dbs)),
         'bar_count': int(len(bars)),
         'bpm': round(grid.bpm, 2),

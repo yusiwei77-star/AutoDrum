@@ -846,3 +846,322 @@ def test_flux_alignment_resists_isolated_anticipation_with_parity(
         sil_runs.append(al_sil)
     assert np.allclose(sil_runs[0], sil_runs[1], atol=1e-6)
     assert np.allclose(sil_runs[0], sil_runs[2], atol=1e-6)
+
+
+def test_dp_repairs_long_beat_phase_excursions_and_preserves_real_meter_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fps = 50.0
+
+    def _build_from_counts(
+        bar_beat_counts: list[int],
+        beat_durs: float | list[float],
+    ) -> tuple[BeatTrackerEvidence, np.ndarray, np.ndarray, float]:
+        total_beats = sum(bar_beat_counts)
+        if isinstance(beat_durs, (int, float)):
+            beats = np.arange(0, total_beats + 1, dtype=np.float64) * float(beat_durs)
+        else:
+            assert len(beat_durs) == total_beats
+            beats = np.concatenate(([0.0], np.cumsum(np.asarray(beat_durs, dtype=np.float64))))
+        db_indices = [0]
+        acc = 0
+        for cnt in bar_beat_counts:
+            acc += cnt
+            db_indices.append(acc)
+        raw_dbs = beats[np.asarray(db_indices, dtype=np.int64)]
+        dur = float(beats[-1] + 0.08)
+        logits = np.full(int((dur + 1.0) * fps), -4.0, dtype=np.float32)
+        for d in raw_dbs:
+            logits[int(round(float(d) * fps))] = 4.0
+        ev = BeatTrackerEvidence(
+            raw_beats=beats,
+            raw_downbeats=raw_dbs,
+            beat_logits=logits,
+            downbeat_logits=logits,
+            frame_rate_hz=fps,
+        )
+        return ev, beats, raw_dbs, dur
+
+    def _build_mel(
+        total_seconds: float,
+        hits: np.ndarray,
+    ) -> np.ndarray:
+        n_frames = int((total_seconds + 0.5) * DEFAULT_MEL_FPS)
+        mel = np.full((80, n_frames), -75.0, dtype=np.float32)
+        envelope = np.array([-55.0, -35.0, -18.0, -10.0, -25.0, -45.0], dtype=np.float32)
+        for t_hit in hits:
+            fi = int(round(float(t_hit) * DEFAULT_MEL_FPS))
+            if 0 <= fi and fi + 6 < n_frames:
+                mel[:, fi : fi + 6] = envelope
+        return mel
+
+    # Case 1: 11-bar [6, 4x9, 2] half-bar excursion with slight live-drummer drift inside
+    durs_1 = [0.512] * (7 * 4) + [0.515] * (11 * 4) + [0.512] * (7 * 4)
+    ev_1, beats_1, _, dur_1 = _build_from_counts([4] * 7 + [6] + [4] * 9 + [2] + [4] * 7, durs_1)
+    expected_1 = beats_1[np.arange(0, len(beats_1), 4)]
+
+    # Case 2: 11-bar [2, 4x9, 2] same-sign half-bar excursion (40 beats -> 10 repaired bars)
+    ev_2, beats_2, _, dur_2 = _build_from_counts([4] * 7 + [2] + [4] * 9 + [2] + [4] * 7, 0.520)
+    expected_2 = beats_2[np.arange(0, len(beats_2), 4)]
+
+    # Case 3 (with active drum_logmel): steady drum hits on every 8th note -> repaired cleanly
+    hits_active = np.unique(np.concatenate([beats_1, 0.5 * (beats_1[:-1] + beats_1[1:])]))
+    mel_active = _build_mel(dur_1, hits_active)
+
+    # Case 4 (negative control A): single unpaired genuine 2/4 bar [4x7, 2, 4x8]
+    ev_neg_a, _, expected_neg_a, dur_neg_a = _build_from_counts([4] * 7 + [2] + [4] * 8, 0.50)
+
+    # Case 5 (negative control B): genuine [5/4, 4/4x15, 3/4] mixed-meter passage (Val-100 model)
+    ev_neg_b, _, expected_neg_b, dur_neg_b = _build_from_counts(
+        [4] * 7 + [5] + [4] * 15 + [3] + [4] * 7, 0.60
+    )
+
+    # Case 6 (negative control C): genuine 2/4 rest bar [4x7, 2, 4x8, 6, 4x7] + silent rest mel
+    ev_neg_c, beats_c, expected_neg_c, dur_neg_c = _build_from_counts(
+        [4] * 7 + [2] + [4] * 8 + [6] + [4] * 7, 0.525
+    )
+    rest_start = float(beats_c[7 * 4])
+    rest_end = float(beats_c[7 * 4 + 2])
+    hits_c_all = np.arange(0.0, float(beats_c[-1]), 0.2625, dtype=np.float64)
+    # Keep beat-0 hit at rest_start, silence the rest interior (after edge margin)
+    hits_c = hits_c_all[(hits_c_all <= rest_start + 0.005) | (hits_c_all >= rest_end - 0.005)]
+    mel_rest = _build_mel(dur_neg_c, hits_c)
+
+    runs: dict[str, list[np.ndarray]] = {k: [] for k in ('c1', 'c2', 'c3', 'na', 'nb', 'nc')}
+    for backend in ('native', 'numba', 'python'):
+        monkeypatch.setenv('BARDECODER_BACKEND', backend)
+        out_1 = decode_downbeats_dp(ev_1, dur_1)
+        out_2 = decode_downbeats_dp(ev_2, dur_2)
+        grid_3, bars_3, _ = decode_bar_grid(ev_1, dur_1, drum_logmel=mel_active, align_flux=True)
+        out_3 = np.asarray(grid_3.downbeat_times, dtype=np.float64)
+        out_na = decode_downbeats_dp(ev_neg_a, dur_neg_a)
+        out_nb = decode_downbeats_dp(ev_neg_b, dur_neg_b)
+        grid_c, bars_c, _ = decode_bar_grid(
+            ev_neg_c, dur_neg_c, drum_logmel=mel_rest, align_flux=False
+        )
+        out_nc = np.asarray(grid_c.downbeat_times, dtype=np.float64)
+
+        assert np.allclose(out_1, expected_1, atol=1e-6)
+        assert np.allclose(out_2, expected_2, atol=1e-6)
+        assert len(bars_3) == len(expected_1) - 1
+        assert np.max(np.abs(out_3 - expected_1[:-1])) < 0.015
+        assert np.allclose(out_na, expected_neg_a, atol=1e-6)
+        assert np.allclose(out_nb, expected_neg_b, atol=1e-6)
+        assert len(bars_c) == len(expected_neg_c) - 1
+        assert np.allclose(out_nc, expected_neg_c[:-1], atol=1e-6)
+
+        runs['c1'].append(out_1)
+        runs['c2'].append(out_2)
+        runs['c3'].append(out_3)
+        runs['na'].append(out_na)
+        runs['nb'].append(out_nb)
+        runs['nc'].append(out_nc)
+
+    for arr in runs.values():
+        assert np.array_equal(arr[0], arr[1])
+        assert np.array_equal(arr[0], arr[2])
+
+
+def _synth_band_mel(
+    total_seconds: float,
+    band_hits: list[tuple[slice, float, float]],
+) -> np.ndarray:
+    """Create synthetic `[80, T]` Log-Mel spectrogram with band-specific attack/decay hits."""
+    n_frames = int((total_seconds + 0.5) * DEFAULT_MEL_FPS)
+    mel = np.full((80, n_frames), -75.0, dtype=np.float32)
+    env = np.array([1.0, 0.70, 0.45, 0.25, 0.10, 0.0], dtype=np.float32)
+    for band_slice, t_hit, peak_db in band_hits:
+        fi = int(round(float(t_hit) * DEFAULT_MEL_FPS))
+        if 0 <= fi and fi + 6 < n_frames:
+            vals = -75.0 + (peak_db + 75.0) * env[:, None]
+            mel[band_slice, fi : fi + 6] = np.maximum(mel[band_slice, fi : fi + 6], vals.T)
+    return mel
+
+
+def test_octave_merge_half_bars_with_2_4_turnaround_and_meter_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fps = 50.0
+    # 8 full bars (3.70s) + 1 genuine 2/4 turnaround bar (1.85s) + 8 full bars (3.70s)
+    half_dur = 1.85
+    half_steps = [0.0] + [half_dur] * 33
+    half_dbs = np.cumsum(np.asarray(half_steps, dtype=np.float64))
+    dur = float(half_dbs[-1] + 0.06)
+
+    # True downbeats follow even phase before turnaround (bar 8) and odd phase after it.
+    true_indices = [0, 2, 4, 6, 8, 10, 12, 14, 16, 17, 19, 21, 23, 25, 27, 29, 31, 33]
+    expected_dbs = half_dbs[np.asarray(true_indices, dtype=np.int64)]
+
+    logits = np.full(int((dur + 1.0) * fps), -4.0, dtype=np.float32)
+    for idx_h, t in enumerate(half_dbs):
+        logits[int(round(float(t) * fps))] = 6.0 if idx_h in true_indices else 1.0
+
+    # Snare in mid-band [12:42] hits at every half-bar midpoint (0.50 of 1.85s = beats 2 & 4).
+    hits: list[tuple[slice, float, float]] = []
+    for k in range(len(half_dbs) - 1):
+        t0 = float(half_dbs[k])
+        hits.append((slice(0, 10), t0, -10.0))
+        hits.append((slice(50, 75), t0, -12.0))
+        hits.append((slice(12, 42), t0 + 0.5 * half_dur, -20.0))
+    mel = _synth_band_mel(dur, hits)
+
+    for sub_per_half in (4, 2):
+        beats = np.arange(
+            0.0, float(half_dbs[-1]) + 0.01, half_dur / sub_per_half, dtype=np.float64
+        )
+        ev = BeatTrackerEvidence(
+            raw_beats=beats,
+            raw_downbeats=half_dbs,
+            beat_logits=logits,
+            downbeat_logits=logits,
+            frame_rate_hz=fps,
+        )
+        grids: list[BarGrid] = []
+        for backend in ('native', 'numba', 'python'):
+            monkeypatch.setenv('BARDECODER_BACKEND', backend)
+            grid, bars, meta = decode_bar_grid(ev, dur, drum_logmel=mel, align_flux=True)
+            assert meta['octave_adjustment'] == 'merge_half'
+            assert (grid.numerator, grid.denominator) == (4, 4)
+            assert grid.bpm == pytest.approx(60.0 * 4.0 / (2.0 * half_dur), abs=2.0)
+            assert len(bars) == 17
+            assert abs((bars[8]['end_seconds'] - bars[8]['start_seconds']) - half_dur) < 0.05
+            assert np.max(np.abs(np.asarray(grid.downbeat_times) - expected_dbs[:-1])) < 0.015
+            grids.append(grid)
+        assert np.allclose(grids[0].downbeat_times, grids[1].downbeat_times, atol=1e-6)
+        assert np.allclose(grids[0].downbeat_times, grids[2].downbeat_times, atol=1e-6)
+        assert np.allclose(grids[0].beat_times, grids[2].beat_times, atol=1e-6)
+
+
+def test_octave_split_double_bars_and_meter_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fps = 50.0
+    true_bar = 1.25
+    expected_dbs = np.arange(0.0, 16 * true_bar + 0.01, true_bar, dtype=np.float64)
+    double_dbs = expected_dbs[::2]
+    dur = float(expected_dbs[-1] + 0.07)
+    beats = np.arange(0.0, float(expected_dbs[-1]) + 0.01, true_bar / 2.0, dtype=np.float64)
+
+    logits = np.full(int((dur + 1.0) * fps), -4.0, dtype=np.float32)
+    for d in double_dbs:
+        logits[int(round(float(d) * fps))] = 8.0
+
+    # Kick on quarter notes (0, 2/8, 4/8, 6/8), snare on backbeats (1/8, 3/8, 5/8, 7/8).
+    hits: list[tuple[slice, float, float]] = []
+    for s in double_dbs[:-1]:
+        d2 = 2.0 * true_bar
+        for j in (0, 2, 4, 6):
+            hits.append((slice(0, 10), float(s) + d2 * j / 8.0, -10.0))
+            hits.append((slice(50, 75), float(s) + d2 * j / 8.0, -12.0))
+        for j in (1, 3, 5, 7):
+            hits.append((slice(12, 42), float(s) + d2 * j / 8.0, -20.0))
+    mel = _synth_band_mel(dur, hits)
+
+    ev = BeatTrackerEvidence(
+        raw_beats=beats,
+        raw_downbeats=double_dbs,
+        beat_logits=logits,
+        downbeat_logits=logits,
+        frame_rate_hz=fps,
+    )
+    runs: list[np.ndarray] = []
+    for backend in ('native', 'numba', 'python'):
+        monkeypatch.setenv('BARDECODER_BACKEND', backend)
+        grid, bars, meta = decode_bar_grid(ev, dur, drum_logmel=mel, align_flux=True)
+        assert meta['octave_adjustment'] == 'split_double'
+        assert (grid.numerator, grid.denominator) == (4, 4)
+        assert grid.bpm == pytest.approx(60.0 * 4.0 / true_bar, abs=2.0)
+        assert len(bars) == 16
+        out_dbs = np.asarray(grid.downbeat_times, dtype=np.float64)
+        assert np.max(np.abs(out_dbs - expected_dbs[:-1])) < 0.015
+        runs.append(out_dbs)
+    assert np.allclose(runs[0], runs[1], atol=1e-6)
+    assert np.allclose(runs[0], runs[2], atol=1e-6)
+
+
+def test_octave_disambiguation_negative_controls_and_logit_excursion_guard() -> None:
+    fps = 50.0
+
+    # Negative A: genuine 6/8 compound groove (1.80s, 6 eighth-note pulses) stays untouched.
+    dbs_68 = np.arange(0.0, 12 * 1.80 + 0.01, 1.80, dtype=np.float64)
+    beats_68 = np.arange(0.0, 12 * 1.80 + 0.01, 0.30, dtype=np.float64)
+    dur_68 = float(dbs_68[-1] + 0.06)
+    logits_68 = np.full(int((dur_68 + 1.0) * fps), -4.0, dtype=np.float32)
+    for d in dbs_68:
+        logits_68[int(round(float(d) * fps))] = 5.0
+    hits_68: list[tuple[slice, float, float]] = []
+    for s in dbs_68[:-1]:
+        hits_68.append((slice(0, 10), float(s), -12.0))
+        for sub in (1, 2, 4, 5):
+            hits_68.append((slice(12, 42), float(s) + 1.80 * sub / 6.0, -14.0))
+    mel_68 = _synth_band_mel(dur_68, hits_68)
+    ev_68 = BeatTrackerEvidence(beats_68, dbs_68, logits_68, logits_68, fps)
+    g68, b68, m68 = decode_bar_grid(ev_68, dur_68, drum_logmel=mel_68, align_flux=True)
+    assert m68['octave_adjustment'] == 'none'
+    assert (g68.numerator, g68.denominator) == (6, 8)
+    assert len(b68) == 12
+
+    # Negative B: genuine 1.0x half-time 4/4 (snare on 0.50) with equal strong downbeat logits.
+    dbs_ht = np.arange(0.0, 12 * 1.85 + 0.01, 1.85, dtype=np.float64)
+    beats_ht = np.arange(0.0, 12 * 1.85 + 0.01, 1.85 / 4.0, dtype=np.float64)
+    dur_ht = float(dbs_ht[-1] + 0.06)
+    logits_ht = np.full(int((dur_ht + 1.0) * fps), -4.0, dtype=np.float32)
+    for idx_b, d in enumerate(dbs_ht):
+        logits_ht[int(round(float(d) * fps))] = 6.5 if idx_b % 2 == 0 else 6.2
+    hits_ht = [
+        h
+        for s in dbs_ht[:-1]
+        for h in ((slice(0, 10), float(s), -12.0), (slice(12, 42), float(s) + 0.925, -10.0))
+    ]
+    mel_ht = _synth_band_mel(dur_ht, hits_ht)
+    ev_ht = BeatTrackerEvidence(beats_ht, dbs_ht, logits_ht, logits_ht, fps)
+    _ght, bht, mht = decode_bar_grid(ev_ht, dur_ht, drum_logmel=mel_ht, align_flux=True)
+    assert mht['octave_adjustment'] == 'none'
+    assert len(bht) == 12
+
+    # Negative C: genuine slow 1.0x ballad (mp = 3.60s > 3.12s) stays untouched.
+    dbs_sl = np.arange(0.0, 10 * 3.60 + 0.01, 3.60, dtype=np.float64)
+    beats_sl = np.arange(0.0, 10 * 3.60 + 0.01, 0.90, dtype=np.float64)
+    dur_sl = float(dbs_sl[-1] + 0.06)
+    logits_sl = np.full(int((dur_sl + 1.0) * fps), -4.0, dtype=np.float32)
+    for d in dbs_sl:
+        logits_sl[int(round(float(d) * fps))] = 6.0
+    hits_sl = [
+        (slice(12, 42), float(s) + 3.60 * j / 8.0, -14.0)
+        for s in dbs_sl[:-1]
+        for j in (1, 3, 5, 7)
+    ] + [
+        (slice(0, 10), float(s) + 3.60 * j / 8.0, -14.0)
+        for s in dbs_sl[:-1]
+        for j in (0, 2, 4, 6)
+    ]
+    mel_sl = _synth_band_mel(dur_sl, hits_sl)
+    ev_sl = BeatTrackerEvidence(beats_sl, dbs_sl, logits_sl, logits_sl, fps)
+    _gsl, bsl, msl = decode_bar_grid(ev_sl, dur_sl, drum_logmel=mel_sl, align_flux=True)
+    assert msl['octave_adjustment'] == 'none'
+    assert len(bsl) == 10
+
+    # Negative D: high-confidence 2/4-flanked passage (logit +12.0 > 10.5) & >18-bar span preserved.
+    def _build_count_ev(
+        counts: list[int], inner_logit: float
+    ) -> tuple[BeatTrackerEvidence, np.ndarray, float]:
+        tot_b = sum(counts)
+        b_arr = np.arange(0, tot_b + 1, dtype=np.float64) * 0.50
+        db_idx = [0]
+        acc = 0
+        for cnt in counts:
+            acc += cnt
+            db_idx.append(acc)
+        r_dbs = b_arr[np.asarray(db_idx, dtype=np.int64)]
+        d_tot = float(b_arr[-1] + 0.08)
+        lg = np.full(int((d_tot + 1.0) * fps), -4.0, dtype=np.float32)
+        for idx_d, d in enumerate(r_dbs):
+            is_inner = 6 <= idx_d <= len(counts) - 6
+            lg[int(round(float(d) * fps))] = inner_logit if is_inner else 5.0
+        return BeatTrackerEvidence(b_arr, r_dbs, lg, lg, fps), r_dbs, d_tot
+
+    ev_hi, dbs_hi, dur_hi = _build_count_ev([4] * 5 + [6] + [4] * 9 + [2] + [4] * 5, 12.0)
+    assert np.allclose(decode_downbeats_dp(ev_hi, dur_hi), dbs_hi, atol=1e-6)
+
+    ev_19, dbs_19, dur_19 = _build_count_ev([4] * 4 + [6] + [4] * 17 + [2] + [4] * 4, 4.0)
+    assert np.allclose(decode_downbeats_dp(ev_19, dur_19), dbs_19, atol=1e-6)
