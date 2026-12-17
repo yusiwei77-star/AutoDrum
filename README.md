@@ -8,7 +8,7 @@
 
 技术文档：<https://www.siweiyu.com/posts/drumunet/>
 
-在线试用：<https://autodrum.siweiyu.com/>（需排队，不支持网页链接，文件一小时过期）
+在线试用：<https://autodrum.siweiyu.com/>（免安装体验；共享算力，速度可能波动，仅支持上传音视频，结果 1 小时后自动清理）
 
 ## 扒谱示例
 
