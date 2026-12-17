@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="token" content="{{TOKEN}}">
+<meta name="session" content="{{SESSION}}">
+<meta name="job-id" content="{{JOB_ID}}">
+<title>AutoDrum · Revise</title>
+<script>(function(){try{var m=localStorage.getItem('theme');if(m==='light'||m==='dark')document.documentElement.dataset.theme=m;}catch(e){}})();</script>
+<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/revise.css">
+</head>
+<body class="revise-page">
+<header id="rev-header">
+  <div class="rev-head-main">
+    <a class="brand" href="/">AutoDrum</a>
+    <span class="sep" aria-hidden="true">/</span>
+    <span id="song-title" class="song-title">…</span>
+    <span id="diff-badge" class="note"></span>
+  </div>
+  <div class="rev-head-actions">
+    <button id="export-btn" type="button" class="primary"></button>
+    <button id="lang-btn" type="button" class="plain"></button>
+    <button id="theme-btn" type="button" class="plain"></button>
+  </div>
+</header>
+
+<div id="control-bar">
+  <div id="batch-bar" hidden>
+    <div id="batch-inner">
+      <div class="batch-nav">
+        <button id="batch-prev-btn" type="button" class="plain">◀ 上一首</button>
+        <select id="batch-select" aria-label="Switch song"></select>
+        <button id="batch-next-btn" type="button" class="plain">下一首 ▶</button>
+        <label class="batch-filter">
+          <input id="batch-unapproved-only" type="checkbox">
+          <span>仅看未确认</span>
+        </label>
+      </div>
+      <div class="batch-actions">
+        <span id="batch-progress" class="note"></span>
+        <button id="batch-approve-btn" type="button" class="primary"></button>
+      </div>
+    </div>
+  </div>
+  <div id="control-inner">
+    <div class="ctrl-main">
+      <button id="play-btn" type="button" class="play-btn"></button>
+      <span id="time-readout" class="time-readout">0:00 / 0:00</span>
+
+      <span class="ctrl-sep" aria-hidden="true">|</span>
+      <div class="text-seg" role="group" id="track-seg">
+        <button id="track-mix" type="button" data-track="mix"></button>
+        <button id="track-drums" type="button" data-track="drums"></button>
+      </div>
+
+      <span class="ctrl-sep" aria-hidden="true">|</span>
+      <div class="text-seg" role="group" id="speed-seg">
+        <button type="button" data-speed="0.5">0.5×</button>
+        <button type="button" data-speed="0.75">0.75×</button>
+        <button type="button" data-speed="1">1×</button>
+      </div>
+
+      <span class="ctrl-sep" aria-hidden="true">|</span>
+      <div class="text-seg" role="group" id="zoom-seg">
+        <button id="zoom-out" type="button">−</button>
+        <button id="zoom-reset" type="button" class="zoom-readout">100%</button>
+        <button id="zoom-in" type="button">+</button>
+        <button id="zoom-overview" type="button"></button>
+      </div>
+      <span class="ctrl-sep" aria-hidden="true">|</span>
+      <div class="text-seg" role="group" id="subdiv-seg">
+        <button type="button" data-subdiv="16">16分</button>
+        <button type="button" data-subdiv="12">三连</button>
+        <button type="button" data-subdiv="32">32分</button>
+      </div>
+    </div>
+
+    <div class="ctrl-history">
+      <button id="undo-btn" type="button" class="plain" disabled></button>
+      <button id="redo-btn" type="button" class="plain" disabled></button>
+      <button id="reset-breaks-btn" type="button" class="plain"></button>
+    </div>
+  </div>
+  <div id="drum-strip">
+    <div id="drum-strip-row">
+      <div class="drum-slot-meta">
+        <span id="drum-slot-label" class="drum-slot-label"></span>
+      </div>
+      <div id="drum-core" class="drum-pills" role="group"></div>
+      <div class="drum-slot-actions">
+        <button id="drum-flam-btn" type="button" class="drum-tool-btn" aria-pressed="false"></button>
+        <button id="drum-clear-btn" type="button" class="drum-tool-btn"></button>
+      </div>
+    </div>
+  </div>
+  <div id="notice" hidden>
+    <span id="notice-text"></span>
+    <button id="notice-reveal" type="button" class="plain" hidden></button>
+  </div>
+</div>
+
+<div id="viewer">
+  <div id="pages"></div>
+  <div id="marquee-box" hidden></div>
+</div>
+
+<div id="export-modal" class="modal-backdrop" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-head">
+      <strong id="modal-title"></strong>
+      <button id="modal-close" type="button" class="plain">×</button>
+    </div>
+    <div id="modal-summary" class="note modal-summary"></div>
+    <div id="modal-outdir-line" class="note modal-outdir-line">
+      <span id="modal-saveto-label"></span>
+      <span id="modal-outdir" class="path"></span>
+    </div>
+
+    <div class="modal-section">
+      <div id="modal-purposes-label" class="modal-section-title"></div>
+      <div class="modal-purposes-grid">
+        <label class="modal-check">
+          <input type="checkbox" name="export-purpose" value="read">
+          <span id="purpose-read-label"></span>
+          <span class="modal-hint">PDF · PNG</span>
+        </label>
+        <label class="modal-check">
+          <input type="checkbox" name="export-purpose" value="edit">
+          <span id="purpose-edit-label"></span>
+          <span class="modal-hint">MuseScore · MusicXML</span>
+        </label>
+        <label class="modal-check">
+          <input type="checkbox" name="export-purpose" value="daw">
+          <span id="purpose-daw-label"></span>
+          <span class="modal-hint">MIDI</span>
+        </label>
+        <label class="modal-check">
+          <input type="checkbox" name="export-purpose" value="dev">
+          <span id="purpose-dev-label"></span>
+          <span class="modal-hint">JSON</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="modal-contrib-section">
+      <label class="modal-check">
+        <input id="export-contrib-cb" type="checkbox">
+        <span id="modal-contrib-label"></span>
+      </label>
+      <div id="modal-contrib-fields" hidden>
+        <p id="modal-privacy" class="note modal-note"></p>
+        <label class="modal-check modal-subcheck">
+          <input id="contrib-all-verified-cb" type="checkbox">
+          <span id="modal-all-verified-label"></span>
+        </label>
+        <div class="modal-row">
+          <label class="modal-label" for="contrib-user" id="modal-user-label"></label>
+          <input id="contrib-user" type="text" spellcheck="false" autocomplete="off">
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-actions">
+      <button id="modal-export" type="button" class="primary"></button>
+      <span id="modal-status" class="note"></span>
+    </div>
+
+    <div id="modal-result" class="modal-result" hidden>
+      <div id="modal-score-result" class="modal-result-block" hidden>
+        <div class="modal-result-line">
+          <span id="modal-score-label" class="modal-label"></span>
+          <span id="modal-score-path" class="path"></span>
+          <button id="modal-score-reveal" type="button" class="plain"></button>
+          <a id="modal-score-download" class="plain-link" hidden></a>
+        </div>
+        <div id="modal-score-warn" class="note" hidden></div>
+      </div>
+      <div id="modal-contrib-result" class="modal-result-block" hidden>
+        <div class="modal-result-line">
+          <span id="modal-contrib-res-label" class="modal-label"></span>
+          <span id="modal-contrib-msg"></span>
+          <span id="modal-contrib-size" class="note"></span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<audio id="audio-mix" preload="auto"></audio>
+<audio id="audio-drums" preload="auto"></audio>
+<script src="/revise.js"></script>
+</body>
+</html>

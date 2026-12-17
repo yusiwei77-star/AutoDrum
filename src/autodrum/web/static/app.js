@@ -1,0 +1,994 @@
+'use strict';
+
+let activeToken = document.querySelector('meta[name=token]').content;
+let activeSid = document.querySelector('meta[name=session]')?.content || '';
+const STAGES = ['AudioPrep', 'BarDecoder', 'DrumUNet', 'RhythmQuant', 'ScoreCraft'];
+// Kept in step with AUDIO_EXTENSIONS in server.py; videos are read for their sound.
+const EXTENSIONS = [
+  'mp3', 'wav', 'flac', 'm4a', 'aac', 'ogg', 'opus', 'aif', 'aiff', 'wma', 'caf',
+  'mp4', 'mov', 'mkv', 'webm',
+];
+const AUDIO = new RegExp(`\\.(${EXTENSIONS.join('|')})$`, 'i');
+const DEVICES = { mps: 'MPS', cuda: 'CUDA', cpu: 'CPU' };
+const FORMATS = {
+  musicxml: 'MusicXML', mid: 'MIDI', pdf: 'PDF', png: 'PNG', mscz: 'MuseScore', json: 'JSON',
+};
+const ON_MAC = /Mac/.test(navigator.platform);
+
+const TEXT = {
+  zh: {
+    drop: '拖入歌曲或文件夹', dropHosted: '拖入歌曲文件', chooseFiles: '选择文件', chooseFolder: '选择文件夹',
+    formats: '音频：MP3、WAV、FLAC、M4A、AAC、OGG、Opus、AIFF、WMA、CAF · 视频：MP4、MOV、MKV、WebM（只用声音）',
+    link: '链接', linkHint: '粘贴 B站、YouTube 链接', addLink: '添加',
+    resolving: '正在解析链接…',
+    skippedFiles: (names) => `已跳过不支持的文件：${names.slice(0, 3).join('、')}`
+      + (names.length > 3 ? ` 等 ${names.length} 个` : ''),
+    input: '输入', song: '完整歌曲', drums: '已是鼓轨', saveTo: '保存到',
+    purpose: '用途', read: '看谱', edit: '改谱', daw: '编曲', dev: '开发',
+    change: '更改…', start: '开始扒谱', remove: '移除',
+    byline: '署名', bylineHint: '比如：扒谱 张三', titleLabel: '标题',
+    editTitle: '改标题', titleHint: '谱面标题和文件名',
+    files: (n, size) => `${n} 个文件 · ${size}`,
+    linksCount: (n) => `${n} 个链接`,
+    sourceNames: { youtube: 'YouTube', bilibili: 'B站', direct: '直链' },
+    uploading: (i, n) => `上传中 ${i}/${n}`,
+    submitting: (i, n) => `提交中 ${i}/${n}`,
+    loading: (i, n, step) => `加载模型 ${i}/${n} · ${step}`,
+    ready: (device) => `就绪 · ${device}`,
+    loadFailed: (msg) => `模型加载失败：${msg}`,
+    queued: '等待', downloading: '下载中', running: '处理中', done: '完成', error: '失败', skipped: '跳过',
+    museScoreNote: '本机还没有 MuseScore，可先运行 autodrum --setup 预装，或首次生成时自动下载', noPurpose: '至少选一种用途',
+    downloadingMuseScore: '正在下载 MuseScore',
+    pickUnsupported: '这台电脑上没法弹出文件夹选择框，请直接填写路径',
+    reload: '页面已过期，请刷新',
+    savedTo: '保存在', reveal: ON_MAC ? '在访达中显示' : '打开所在文件夹',
+    copyPath: '复制路径',
+    pathCopied: (p) => `已复制路径：${p}`,
+    revealUnsupportedCopied: (p) => `当前环境无法自动弹出文件夹，已复制路径：${p}`,
+    revealUnsupported: (p) => `当前环境无法自动弹出文件夹，请手动打开：${p}`,
+    bars: (n) => `${n}\u00a0小节`, hits: (n) => `${n}\u00a0次击打`, notes: (n) => `${n}\u00a0音符`,
+    straight: '无摇摆', swing16: '16\u00a0分摇摆', swing8: '8\u00a0分摇摆感',
+    reason: { mel: '频谱输入', bars: '已提供小节', 'no-score': '未生成乐谱' },
+    invalid: 'MusicXML 校验未通过',
+    revise: '修订鼓谱',
+    revised: '已修订',
+    diffModified: (n) => `改\u00a0${n}`,
+    diffAdded: (n) => `增\u00a0${n}`,
+    diffDeleted: (n) => `删\u00a0${n}`,
+    layoutChanged: '已调换行',
+    metaChanged: '已改标题/署名',
+    exportedScore: '已重出谱',
+    exportedContrib: '已上传贡献包',
+    revHistory: (n) => `修订历史 (${n})`,
+    revActionEngrave: '重新生成乐谱',
+    revActionContrib: '上传贡献包',
+    noEventChanges: '无音符改动',
+    themeLightTip: '切换到浅色模式',
+    themeDarkTip: '切换到深色模式',
+    githubTip: 'GitHub 开源仓库',
+    hostedSummary: (parts) => `公开试用 · ${parts.join(' · ')} · 结果保留 1 小时`,
+    hostedSizeLimit: (max) => `单文件 ≤ ${max}`,
+    hostedDurLimit: (min) => `时长 ≤ ${min} 分钟`,
+    tooLarge: (size, max) => `文件过大（${size}，上限 ${max}）`,
+    downloadAll: '打包下载全部 (.zip)',
+    downloadFile: '下载结果',
+    donateLead: '在线算力由作者个人承担 · ',
+    donateBtn: '请作者喝杯咖啡',
+    donateTitle: '支持 AutoDrum 在线算力',
+    donateDesc: '本地版免费开源；如果帮到了你，欢迎随缘打赏支持云端 GPU 与带宽费用。',
+    donateClose: '关闭',
+    donateLabels: { wechat: '微信支付', alipay: '支付宝' },
+  },
+  en: {
+    drop: 'Drop songs or folders here', dropHosted: 'Drop song files here',
+    chooseFiles: 'Choose files', chooseFolder: 'Choose folder',
+    formats: 'Audio: MP3, WAV, FLAC, M4A, AAC, OGG, Opus, AIFF, WMA, CAF · Video: MP4, MOV, MKV, WebM (sound only)',
+    link: 'Link', linkHint: 'Paste a Bilibili or YouTube link', addLink: 'Add',
+    resolving: 'Checking link…',
+    skippedFiles: (names) => `Skipped unsupported files: ${names.slice(0, 3).join(', ')}`
+      + (names.length > 3 ? ` and ${names.length - 3} more` : ''),
+    input: 'Input', song: 'Full song', drums: 'Drum track only', saveTo: 'Save to',
+    purpose: 'Files for', read: 'Reading', edit: 'Editing', daw: 'Arranging', dev: 'Development',
+    change: 'Change…', start: 'Transcribe', remove: 'Remove',
+    byline: 'Byline', bylineHint: 'e.g. Transcribed by Alex', titleLabel: 'Title',
+    editTitle: 'Edit title', titleHint: 'Score title and file name',
+    files: (n, size) => `${n} file${n === 1 ? '' : 's'} · ${size}`,
+    linksCount: (n) => `${n} link${n === 1 ? '' : 's'}`,
+    sourceNames: { youtube: 'YouTube', bilibili: 'Bilibili', direct: 'Direct' },
+    uploading: (i, n) => `Uploading ${i}/${n}`,
+    submitting: (i, n) => `Submitting ${i}/${n}`,
+    loading: (i, n, step) => `Loading models ${i}/${n} · ${step}`,
+    ready: (device) => `Ready · ${device}`,
+    loadFailed: (msg) => `Models failed to load: ${msg}`,
+    queued: 'Waiting', downloading: 'Downloading', running: 'Running', done: 'Done', error: 'Failed', skipped: 'Skipped',
+    museScoreNote: 'MuseScore is not installed yet; run autodrum --setup or let the first run download it',
+    downloadingMuseScore: 'Downloading MuseScore',
+    noPurpose: 'Choose at least one',
+    pickUnsupported: 'No folder dialog on this computer; type the path instead',
+    reload: 'This page is out of date; reload it',
+    savedTo: 'Saved to', reveal: ON_MAC ? 'Show in Finder' : 'Show in folder',
+    copyPath: 'Copy path',
+    pathCopied: (p) => `Path copied: ${p}`,
+    revealUnsupportedCopied: (p) => `Cannot open folder here; copied path: ${p}`,
+    revealUnsupported: (p) => `Cannot open folder here; open manually: ${p}`,
+    bars: (n) => `${n}\u00a0bars`, hits: (n) => `${n}\u00a0hits`, notes: (n) => `${n}\u00a0notes`,
+    straight: 'straight', swing16: '16th swing', swing8: '8th swing feel',
+    reason: { mel: 'mel input', bars: 'bars given', 'no-score': 'no score' },
+    invalid: 'MusicXML did not validate',
+    revise: 'Revise score',
+    revised: 'Revised',
+    diffModified: (n) => `${n}\u00a0edited`,
+    diffAdded: (n) => `+${n}`,
+    diffDeleted: (n) => `-${n}`,
+    layoutChanged: 'custom breaks',
+    metaChanged: 'header edited',
+    exportedScore: 'score updated',
+    exportedContrib: 'contrib uploaded',
+    revHistory: (n) => `History (${n})`,
+    revActionEngrave: 'Re-engraved score',
+    revActionContrib: 'Uploaded contribution',
+    noEventChanges: 'no note edits',
+    themeLightTip: 'Switch to light mode',
+    themeDarkTip: 'Switch to dark mode',
+    githubTip: 'GitHub repository',
+    hostedSummary: (parts) => `Public demo · ${parts.join(' · ')} · results kept for 1 h`,
+    hostedSizeLimit: (max) => `File ≤ ${max}`,
+    hostedDurLimit: (min) => `Duration ≤ ${min} min`,
+    tooLarge: (size, max) => `File too large (${size}, max ${max})`,
+    downloadAll: 'Download all (.zip)',
+    downloadFile: 'Download',
+    donateLead: 'Hosted GPU is self-funded by the author · ',
+    donateBtn: 'Buy me a coffee',
+    donateTitle: 'Support AutoDrum',
+    donateDesc: 'AutoDrum is free and open-source locally; tips help cover hosted GPU & bandwidth.',
+    donateClose: 'Close',
+    donateLabels: { wechat: 'WeChat Pay', alipay: 'Alipay' },
+  },
+};
+
+const $ = (id) => document.getElementById(id);
+const store = {
+  get(key) { try { return localStorage.getItem(key); } catch { return null; } },
+  set(key, value) { try { localStorage.setItem(key, value); } catch { /* private window */ } },
+};
+
+let lang = store.get('lang') || (navigator.language.startsWith('zh') ? 'zh' : 'en');
+const themeQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+let themePref = store.get('theme');
+let state = {
+  jobs: [], warmup: {}, musescore: true, offline: false, hosted: false,
+  url_downloads: true, max_upload_bytes: null, max_duration_seconds: null, output_dir: '',
+  donate: [],
+};
+let skew = 0;
+let pending = [];
+let uploading = false;
+let resolving = false;
+const expandedHistory = new Set();
+
+const t = (key, ...args) => {
+  const value = TEXT[lang][key];
+  return typeof value === 'function' ? value(...args) : value;
+};
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key === 'class') node.className = value;
+    else if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value === true ? '' : value);
+  }
+  for (const child of children.flat()) {
+    if (child !== null && child !== undefined && child !== false) node.append(child);
+  }
+  return node;
+}
+
+// Number and unit are joined by a no-break space so lines only wrap at the " · " separators.
+const NB = ' ';
+
+function seconds(value) {
+  if (value === null || value === undefined) return '';
+  if (value < 1) return `${Math.max(1, Math.round(value * 1000))}${NB}ms`;
+  if (value < 10) return `${value.toFixed(1)}${NB}s`;
+  if (value < 60) return `${Math.round(value)}${NB}s`;
+  return clock(value);
+}
+
+function clock(value) {
+  const total = Math.round(value);
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+}
+
+function megabytes(bytes) {
+  return bytes < 1e6 ? `${Math.max(1, Math.round(bytes / 1e3))} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
+}
+
+const now = () => Date.now() / 1000 + skew;
+
+async function api(method, path, body, headers = {}) {
+  const auth = { 'X-Token': activeToken };
+  if (activeSid) auth['X-Session'] = activeSid;
+  const response = await fetch(path, {
+    method,
+    headers: { ...auth, ...headers },
+    body,
+  });
+  const data = await response.json().catch(() => ({}));
+  if (response.status === 403) throw new Error(t('reload'));
+  if (!response.ok) throw new Error(data.error || response.statusText);
+  return data;
+}
+
+// Results -------------------------------------------------------------------------------------
+
+// Each line is a list of short facts shown as "a · b · c"; a plain string (an error) may wrap freely.
+function stageLines(name, stage) {
+  const info = stage.info || {};
+  if (stage.state === 'running') {
+    if (name === 'ScoreCraft' && info.substep === 'downloading_musescore') {
+      return [t('downloadingMuseScore')];
+    }
+    return [];
+  }
+  if (stage.state === 'skipped') return [[t('reason')[info.reason] || '']];
+  if (stage.state === 'error') return [info.message || ''];
+  if (stage.state !== 'done') return [];
+  if (name === 'AudioPrep') return [[clock(info.duration)]];
+  if (name === 'BarDecoder') {
+    return [[`${info.meter[0]}/${info.meter[1]}`, `${Math.round(info.bpm)}${NB}BPM`, t('bars', info.bars)]];
+  }
+  if (name === 'DrumUNet') return [[t('hits', info.hits)]];
+  if (name === 'RhythmQuant') {
+    const feel = info.swing === 'SW16' ? t('swing16') : (info.swing === 'SW8' || info.swing8) ? t('swing8') : t('straight');
+    return [[t('notes', info.notes), feel]];
+  }
+  if (name === 'ScoreCraft') {
+    const kinds = (info.files || []).map((file) => FORMATS[file.split('.').pop()] || file);
+    return [[...new Set(kinds)], info.valid === false ? [t('invalid')] : null];
+  }
+  return [];
+}
+
+function lineView(line) {
+  if (typeof line === 'string') return el('div', { class: 'stage-info' }, line);
+  const parts = line.flatMap((fact, i) => [i ? `${NB}· ` : null, el('span', { class: 'fact' }, fact)]);
+  return el('div', { class: 'stage-info' }, parts);
+}
+
+function stageView(name, stage) {
+  let time = null;
+  if (stage.state === 'running') {
+    time = el('span', { class: 'stage-time', 'data-since': stage.started }, seconds(now() - stage.started));
+  } else if (stage.state === 'done') {
+    time = el('span', { class: 'stage-time' }, `✓ ${seconds(stage.seconds)}`);
+  } else if (stage.state === 'skipped' || stage.state === 'error') {
+    time = el('span', { class: 'stage-time' }, t(stage.state));
+  }
+  return el('li', { class: 'stage', 'data-state': stage.state },
+    el('div', { class: 'stage-name' }, name, time),
+    stageLines(name, stage).filter((line) => line && line.length).map(lineView));
+}
+
+// Finder selects the score rather than the JSON when both were written.
+function revealTarget(files) {
+  return files.find((file) => !file.endsWith('.json')) || files[0];
+}
+
+async function copyText(text) {
+  if (!text) return false;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall back to execCommand when clipboard permission is unavailable.
+    }
+  }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.left = '-9999px';
+  document.body.appendChild(area);
+  area.select();
+  let copied = false;
+  try {
+    copied = document.execCommand('copy');
+  } catch {
+    copied = false;
+  } finally {
+    area.remove();
+  }
+  return copied;
+}
+
+async function revealFile(filePath, fallbackDir) {
+  try {
+    const res = await api('POST', '/api/reveal', JSON.stringify({ path: filePath }));
+    if (res && res.status === 'unsupported') {
+      const target = res.path || fallbackDir || filePath;
+      const copied = await copyText(target);
+      say(copied ? t('revealUnsupportedCopied', target) : t('revealUnsupported', target), !copied);
+    }
+  } catch (err) {
+    say(err.message, true);
+  }
+}
+
+function formatClockTime(ts, withSeconds = false) {
+  if (!ts) return '';
+  const date = new Date(ts * 1000);
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  if (!withSeconds) return `${hh}:${mm}`;
+  return `${hh}:${mm}:${String(date.getSeconds()).padStart(2, '0')}`;
+}
+
+function diffParts(diff) {
+  const parts = [];
+  if (diff.modified) parts.push(t('diffModified', diff.modified));
+  if (diff.added) parts.push(t('diffAdded', diff.added));
+  if (diff.deleted) parts.push(t('diffDeleted', diff.deleted));
+  if (diff.layout_changed) parts.push(t('layoutChanged'));
+  if (diff.meta_changed) parts.push(t('metaChanged'));
+  return parts;
+}
+
+function revisionView(job) {
+  const rev = job.revision || {};
+  const history = Array.isArray(rev.history) ? rev.history : [];
+  const parts = diffParts(rev);
+  const hasEdits = parts.length > 0 || rev.exported_score || rev.exported_contrib || history.length > 0;
+  if (!hasEdits && !rev.updated_at) return null;
+
+  const summaryParts = [t('revised'), ...parts];
+  if (rev.updated_at) summaryParts.push(formatClockTime(rev.updated_at, false));
+  if (rev.exported_score) summaryParts.push(t('exportedScore'));
+  if (rev.exported_contrib) summaryParts.push(t('exportedContrib'));
+
+  const isExpanded = expandedHistory.has(job.id);
+  const historyList = isExpanded && history.length
+    ? el('ul', { class: 'rev-history' }, [...history].reverse().map((item) => {
+      const action = item.action === 'contrib' ? t('revActionContrib') : t('revActionEngrave');
+      const dParts = diffParts(item.diff || {});
+      const diffText = dParts.length ? dParts.join(` ${NB}· `) : t('noEventChanges');
+      return el('li', { class: 'rev-item' },
+        el('span', { class: 'rev-time' }, formatClockTime(item.timestamp, true)),
+        el('span', { class: 'rev-action' }, action),
+        el('span', {}, diffText),
+        item.submission_id
+          ? el('span', { class: 'path' }, `#${String(item.submission_id).slice(0, 8)}`)
+          : (item.filename ? el('span', { class: 'path' }, item.filename) : null),
+        item.download_url ? el('a', {
+          class: 'plain-link',
+          href: item.download_url,
+          download: true,
+        }, t('downloadFile')) : (item.path ? el('button', {
+          type: 'button', class: 'plain',
+          onclick: () => revealFile(item.path, job.out_dir),
+        }, t('reveal')) : null));
+    }))
+    : null;
+
+  return el('div', { class: 'job-rev' },
+    el('div', { class: 'rev-summary' },
+      el('span', {}, summaryParts.join(` ${NB}· `)),
+      history.length ? el('button', {
+        type: 'button', class: 'plain rev-toggle',
+        onclick: () => {
+          if (expandedHistory.has(job.id)) expandedHistory.delete(job.id);
+          else expandedHistory.add(job.id);
+          renderJobs();
+        },
+      }, t('revHistory', history.length)) : null),
+    historyList);
+}
+
+function jobView(job) {
+  let elapsed = null;
+  if (job.status === 'downloading' && job.download_started !== null && job.download_started !== undefined) {
+    elapsed = el('span', { class: 'job-time', 'data-since': job.download_started }, seconds(now() - job.download_started));
+  } else if (job.started !== null && job.finished === null) {
+    elapsed = el('span', { class: 'job-time', 'data-since': job.started }, seconds(now() - job.started));
+  } else if (job.started !== null) {
+    elapsed = el('span', { class: 'job-time' }, seconds(job.finished - job.started));
+  }
+  const foot = [];
+  if (job.status === 'queued') {
+    foot.push(el('button', {
+      type: 'button', class: 'plain',
+      onclick: () => api('DELETE', `/api/jobs/${job.id}`).catch((err) => say(err.message, true)),
+    }, t('remove')));
+  }
+  if (job.status === 'done') {
+    if (state.hosted) {
+      if (job.download_url) {
+        const files = Array.isArray(job.download_files) ? job.download_files : [];
+        const nonThumb = files.filter((f) => !f.name.endsWith('_thumb.png'));
+        if (files.length > 1) {
+          foot.push(el('a', {
+            class: 'plain-link',
+            href: job.download_url,
+            download: true,
+          }, t('downloadAll')));
+        }
+        const extCounts = {};
+        for (const f of nonThumb) {
+          const ext = f.name.split('.').pop().toLowerCase();
+          extCounts[ext] = (extCounts[ext] || 0) + 1;
+        }
+        for (const f of nonThumb) {
+          const ext = f.name.split('.').pop().toLowerCase();
+          const label = extCounts[ext] === 1 && FORMATS[ext] ? FORMATS[ext] : f.name;
+          foot.push(el('a', {
+            class: 'plain-link',
+            href: f.url,
+            download: true,
+          }, files.length === 1 ? `${t('downloadFile')} (${label})` : label));
+        }
+      }
+    } else {
+      foot.push(el('span', {}, t('savedTo'), ' ', el('span', { class: 'path' }, job.out_dir)));
+      foot.push(el('button', {
+        type: 'button', class: 'plain',
+        onclick: () => revealFile(revealTarget(job.files), job.out_dir),
+      }, t('reveal')));
+      foot.push(el('button', {
+        type: 'button', class: 'plain',
+        onclick: async () => {
+          const ok = await copyText(job.out_dir);
+          say(ok ? t('pathCopied', job.out_dir) : t('revealUnsupported', job.out_dir), !ok);
+        },
+      }, t('copyPath')));
+    }
+    if (job.revision && job.revision.revisable) {
+      foot.push(el('a', {
+        class: 'plain-link',
+        href: `/revise/${encodeURIComponent(job.id)}`,
+        target: '_blank',
+        rel: 'noopener',
+      }, t('revise')));
+    }
+  }
+  const stagesFailed = STAGES.some((name) => job.stages[name].state === 'error');
+  if (job.error && !stagesFailed) foot.push(el('span', { class: 'error-text' }, job.error));
+  if (job.warning) foot.push(el('span', { class: 'error-text' }, job.warning));
+
+  return el('article', { class: 'job', 'data-status': job.status },
+    el('div', { class: 'job-head' },
+      el('span', { class: 'job-name', title: job.source_url || job.filename }, job.filename),
+      el('span', { class: 'job-state' }, t(job.status)),
+      elapsed),
+    el('ol', { class: 'stages' }, STAGES.map((name) => stageView(name, job.stages[name]))),
+    foot.length ? el('div', { class: 'job-foot' }, foot) : null,
+    job.status === 'done' ? revisionView(job) : null);
+}
+
+// Page ----------------------------------------------------------------------------------------
+
+function renderStatus() {
+  const warmup = state.warmup || {};
+  const status = $('status');
+  status.classList.toggle('error', warmup.state === 'error');
+  if (!warmup.total) status.textContent = '';
+  else if (warmup.state === 'ready') status.textContent = t('ready', DEVICES[warmup.device] || warmup.device);
+  else if (warmup.state === 'error') status.textContent = t('loadFailed', warmup.error);
+  else status.textContent = t('loading', Math.min(warmup.done + 1, warmup.total), warmup.total, warmup.step || '…');
+}
+
+function sourceLabel(source) {
+  return t('sourceNames')[source] || source || '';
+}
+
+function linkSummary(item) {
+  const parts = [sourceLabel(item.source)];
+  if (item.duration !== null && item.duration !== undefined) parts.push(clock(item.duration));
+  return parts.filter(Boolean).join(` ${NB}· `);
+}
+
+// Rebuilt only when the list itself changes, so a title being typed keeps its focus.
+function renderPending() {
+  const box = $('pending');
+  box.replaceChildren();
+  if (pending.length) {
+    for (const item of pending) {
+      const title = uploading
+        ? el('span', { class: 'name' }, item.title.trim() || item.stem)
+        : el('input', {
+          class: 'title', type: 'text', value: item.title, placeholder: item.stem,
+          spellcheck: 'false', autocomplete: 'off', 'aria-label': t('titleLabel'),
+          title: t('titleHint'), oninput: (event) => { item.title = event.target.value; },
+        });
+      const meta = item.type === 'url' ? linkSummary(item) : megabytes(item.file.size);
+      box.append(el('div', { class: 'item' },
+        title,
+        el('span', { class: 'path', title: item.path }, item.path),
+        el('span', {}, meta),
+        uploading ? null : el('button', {
+          type: 'button', class: 'plain',
+          onclick: () => { title.focus(); title.select(); },
+        }, t('editTitle')),
+        uploading ? null : el('button', {
+          type: 'button', class: 'plain',
+          onclick: () => { pending = pending.filter((p) => p !== item); renderPending(); },
+        }, t('remove'))));
+    }
+    const fileItems = pending.filter((item) => item.type !== 'url');
+    const urlItems = pending.filter((item) => item.type === 'url');
+    const summary = [];
+    if (fileItems.length) {
+      const size = fileItems.reduce((sum, item) => sum + item.file.size, 0);
+      summary.push(t('files', fileItems.length, megabytes(size)));
+    }
+    if (urlItems.length) summary.push(t('linksCount', urlItems.length));
+    box.append(el('div', { class: 'total' }, summary.join(' · ')));
+  }
+  renderStart();
+}
+
+const urlDownloadsAllowed = () => (state.hosted ? Boolean(state.url_downloads) : !state.offline);
+
+function renderAddUrl() {
+  $('add-url').disabled = uploading || resolving || !urlDownloadsAllowed() || !$('url').value.trim();
+}
+
+function renderStart() {
+  const hasInput = pending.length > 0 || (urlDownloadsAllowed() && $('url').value.trim().length > 0);
+  $('start').disabled = uploading || resolving || !hasInput || !chosenPurposes().length;
+}
+
+function renderJobs() {
+  $('jobs').replaceChildren(...state.jobs.map(jobView));
+}
+
+const SUN_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+const MOON_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+
+function effectiveTheme() {
+  return themePref === 'light' || themePref === 'dark'
+    ? themePref
+    : (themeQuery?.matches ? 'dark' : 'light');
+}
+
+function renderThemeBtn() {
+  const btn = $('theme-btn');
+  if (!btn) return;
+  const isDark = effectiveTheme() === 'dark';
+  btn.innerHTML = isDark ? SUN_ICON : MOON_ICON;
+  const tip = isDark ? t('themeLightTip') : t('themeDarkTip');
+  btn.title = tip;
+  btn.setAttribute('aria-label', tip);
+}
+
+function applyTheme(nextPref, { persist = false } = {}) {
+  themePref = nextPref === 'light' || nextPref === 'dark' ? nextPref : null;
+  if (themePref) {
+    document.documentElement.dataset.theme = themePref;
+    if (persist) store.set('theme', themePref);
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
+  renderThemeBtn();
+}
+
+function toggleTheme() {
+  applyTheme(effectiveTheme() === 'dark' ? 'light' : 'dark', { persist: true });
+}
+
+function renderHostedNote() {
+  const elNote = $('hosted-note');
+  if (!elNote) return;
+  if (!state.hosted) {
+    elNote.hidden = true;
+    elNote.textContent = '';
+    return;
+  }
+  const parts = [];
+  if (state.max_upload_bytes) parts.push(t('hostedSizeLimit', megabytes(state.max_upload_bytes)));
+  if (state.max_duration_seconds) {
+    parts.push(t('hostedDurLimit', Math.round((state.max_duration_seconds / 60) * 10) / 10));
+  }
+  elNote.textContent = t('hostedSummary', parts);
+  elNote.hidden = false;
+}
+
+function donateKeys() {
+  if (!state.hosted || !Array.isArray(state.donate)) return [];
+  return state.donate.filter((key) => key === 'wechat' || key === 'alipay');
+}
+
+function renderDonateGrid() {
+  const grid = $('donate-grid');
+  if (!grid) return;
+  const labels = t('donateLabels') || {};
+  grid.replaceChildren(
+    ...donateKeys().map((key) => {
+      const label = labels[key] || key;
+      return el(
+        'div',
+        { class: 'donate-card' },
+        el(
+          'div',
+          { class: 'donate-qr' },
+          el('img', { src: `/api/donate/${key}`, alt: label, loading: 'lazy' }),
+        ),
+        el('div', { class: 'donate-label' }, label),
+      );
+    }),
+  );
+}
+
+function renderDonate() {
+  const footer = $('donate-footer');
+  const modal = $('donate-modal');
+  const closeBtn = $('donate-close');
+  if (!footer || !modal) return;
+  const keys = donateKeys();
+  footer.hidden = keys.length === 0;
+  if (closeBtn) closeBtn.setAttribute('aria-label', t('donateClose'));
+  if (!keys.length) {
+    modal.hidden = true;
+    return;
+  }
+  if (!modal.hidden) renderDonateGrid();
+}
+
+function openDonateModal() {
+  const modal = $('donate-modal');
+  if (!modal || !donateKeys().length) return;
+  renderDonateGrid();
+  modal.hidden = false;
+  $('donate-close')?.focus();
+}
+
+function closeDonateModal() {
+  const modal = $('donate-modal');
+  if (modal) modal.hidden = true;
+}
+
+function render() {
+  document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+  for (const node of document.querySelectorAll('[data-t]')) node.textContent = t(node.dataset.t);
+  $('lang').textContent = lang === 'zh' ? 'EN' : '中文';
+  renderThemeBtn();
+  const gh = $('github-link');
+  if (gh) {
+    gh.hidden = !state.hosted;
+    const tip = t('githubTip');
+    gh.title = tip;
+    gh.setAttribute('aria-label', tip);
+  }
+  $('drop-label').textContent = t(state.hosted ? 'dropHosted' : 'drop');
+  $('pick-dir').hidden = Boolean(state.hosted);
+  $('url-row').hidden = !urlDownloadsAllowed();
+  $('out-row').hidden = Boolean(state.hosted);
+  $('url').placeholder = t('linkHint');
+  renderHostedNote();
+  const purposes = chosenPurposes();
+  const needsMuseScore = purposes.includes('read') || purposes.includes('edit');
+  $('purpose-note').textContent = !purposes.length ? t('noPurpose')
+    : needsMuseScore && !state.musescore ? t('museScoreNote') : '';
+  // Only the score files (看谱, 改谱) print a title and byline.
+  $('byline-row').hidden = !needsMuseScore;
+  $('byline').placeholder = t('bylineHint');
+  renderAddUrl();
+  renderStatus();
+  renderStart();
+  renderJobs();
+  renderDonate();
+}
+
+function tick() {
+  for (const node of document.querySelectorAll('[data-since]')) {
+    node.textContent = seconds(now() - Number(node.dataset.since));
+  }
+}
+
+function say(text, isError = false) {
+  const message = $('message');
+  message.textContent = text;
+  message.classList.toggle('error', isError);
+}
+
+// Live updates --------------------------------------------------------------------------------
+
+function apply(event) {
+  if (event.type === 'state') {
+    state = event.state;
+    skew = state.now - Date.now() / 1000;
+    if (!state.hosted && !$('out').value) $('out').value = store.get('out') || state.output_dir;
+  } else if (event.type === 'warmup') {
+    state.warmup = event.warmup;
+  } else if (event.type === 'job') {
+    const index = state.jobs.findIndex((job) => job.id === event.job.id);
+    if (index < 0) state.jobs.push(event.job);
+    else state.jobs[index] = event.job;
+  } else if (event.type === 'remove') {
+    state.jobs = state.jobs.filter((job) => job.id !== event.id);
+  }
+  render();
+}
+
+const HOSTED_SESSION_KEY = 'autodrum_hosted_session';
+
+async function startEvents() {
+  if (!activeSid) {
+    new EventSource('/api/events').onmessage = (m) => apply(JSON.parse(m.data));
+    return;
+  }
+  let saved = null;
+  try {
+    saved = JSON.parse(sessionStorage.getItem(HOSTED_SESSION_KEY) || 'null');
+  } catch {
+    saved = null;
+  }
+  let restored = false;
+  if (saved && saved.sid && saved.token && saved.sid !== activeSid) {
+    try {
+      const res = await fetch(`/api/state?sid=${encodeURIComponent(saved.sid)}`, { cache: 'no-store' });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data && data.session_ok === true) {
+        activeSid = saved.sid;
+        activeToken = saved.token;
+        apply({ type: 'state', state: data });
+        restored = true;
+      }
+    } catch {
+      /* ignore network hiccup and use current page session */
+    }
+  }
+  if (!restored) {
+    try {
+      sessionStorage.setItem(
+        HOSTED_SESSION_KEY,
+        JSON.stringify({ sid: activeSid, token: activeToken }),
+      );
+    } catch {
+      /* storage unavailable */
+    }
+  }
+  new EventSource(`/api/events?sid=${encodeURIComponent(activeSid)}`).onmessage = (m) => (
+    apply(JSON.parse(m.data))
+  );
+}
+
+startEvents();
+
+// Choosing files ------------------------------------------------------------------------------
+
+function addFiles(items) {
+  const known = new Set(pending.map((item) => item.path));
+  const skipped = [];
+  let oversizeErr = '';
+  for (const item of items) {
+    const base = item.path.split('/').pop();
+    if (base.startsWith('.') || known.has(item.path)) continue;
+    if (!AUDIO.test(base)) {
+      skipped.push(base);
+      continue;
+    }
+    if (state.hosted && state.max_upload_bytes && item.file.size > state.max_upload_bytes) {
+      oversizeErr = t('tooLarge', megabytes(item.file.size), megabytes(state.max_upload_bytes));
+      continue;
+    }
+    known.add(item.path);
+    item.type = 'file';
+    item.stem = base.replace(/\.[^.]+$/, '');
+    item.title = item.stem;
+    pending.push(item);
+  }
+  if (oversizeErr) say(oversizeErr, true);
+  else say(skipped.length ? t('skippedFiles', skipped) : '');
+  renderPending();
+}
+
+async function addUrl() {
+  const raw = $('url').value.trim();
+  if (!raw || resolving || uploading || !urlDownloadsAllowed()) return false;
+  resolving = true;
+  renderAddUrl();
+  renderStart();
+  say(t('resolving'));
+  try {
+    const data = await api(
+      'POST', '/api/resolve', JSON.stringify({ url: raw }),
+      { 'Content-Type': 'application/json' },
+    );
+    if (!pending.some((item) => item.type === 'url' && item.url === data.url)) {
+      const title = data.title || data.url;
+      pending.push({
+        type: 'url',
+        url: data.url,
+        path: data.url,
+        stem: title,
+        title,
+        duration: data.duration,
+        source: data.source,
+      });
+    }
+    $('url').value = '';
+    say('');
+    renderPending();
+    return true;
+  } catch (err) {
+    say(err.message, true);
+    return false;
+  } finally {
+    resolving = false;
+    renderAddUrl();
+    renderStart();
+  }
+}
+
+async function droppedFiles(transfer) {
+  const entries = [...transfer.items].map((item) => item.webkitGetAsEntry?.()).filter(Boolean);
+  if (!entries.length) return [...transfer.files].map((file) => ({ file, path: file.name }));
+  const found = [];
+  const walk = async (entry) => {
+    if (entry.isFile) {
+      const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+      found.push({ file, path: entry.fullPath.replace(/^\//, '') });
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+        if (!batch.length) break;
+        for (const child of batch) await walk(child);
+      }
+    }
+  };
+  for (const entry of entries) await walk(entry);
+  return found;
+}
+
+const drop = $('drop');
+window.addEventListener('dragover', (event) => event.preventDefault());
+window.addEventListener('drop', (event) => event.preventDefault());
+drop.addEventListener('dragover', () => drop.classList.add('over'));
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', async (event) => {
+  drop.classList.remove('over');
+  addFiles(await droppedFiles(event.dataTransfer));
+});
+
+$('files').accept = EXTENSIONS.map((ext) => `.${ext}`).join(',');
+$('pick-files').addEventListener('click', () => $('files').click());
+$('pick-dir').addEventListener('click', () => $('dir').click());
+$('files').addEventListener('change', (event) => {
+  addFiles([...event.target.files].map((file) => ({ file, path: file.name })));
+  event.target.value = '';
+});
+$('dir').addEventListener('change', (event) => {
+  addFiles([...event.target.files].map((file) => ({ file, path: file.webkitRelativePath || file.name })));
+  event.target.value = '';
+});
+
+// Options -------------------------------------------------------------------------------------
+
+const kindInputs = [...document.querySelectorAll('input[name=kind]')];
+const savedKind = store.get('kind');
+for (const input of kindInputs) {
+  input.checked = input.value === (savedKind || 'song');
+  input.addEventListener('change', () => store.set('kind', input.value));
+}
+function chosenPurposes() {
+  return [...document.querySelectorAll('input[name=purpose]:checked')].map((input) => input.value);
+}
+
+const savedPurposes = (store.get('purposes') ?? 'read').split(',');
+for (const input of document.querySelectorAll('input[name=purpose]')) {
+  input.checked = savedPurposes.includes(input.value);
+  input.addEventListener('change', () => { store.set('purposes', chosenPurposes().join(',')); render(); });
+}
+$('out').addEventListener('change', () => store.set('out', $('out').value.trim()));
+$('byline').value = store.get('byline') || '';
+$('byline').addEventListener('change', () => store.set('byline', $('byline').value.trim()));
+
+$('pick-out').addEventListener('click', async () => {
+  try {
+    const result = await api('POST', '/api/pick-folder', JSON.stringify({ initial: $('out').value.trim() }));
+    if (result.status === 'ok') {
+      $('out').value = result.path;
+      store.set('out', result.path);
+    } else if (result.status === 'unsupported') {
+      say(t('pickUnsupported'));
+      $('out').focus();
+    }
+  } catch (err) {
+    say(err.message, true);
+  }
+});
+
+$('add-url').addEventListener('click', () => { addUrl(); });
+$('url').addEventListener('input', () => { renderAddUrl(); renderStart(); });
+$('url').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    addUrl();
+  }
+});
+
+$('lang').addEventListener('click', () => {
+  lang = lang === 'zh' ? 'en' : 'zh';
+  store.set('lang', lang);
+  render();
+  renderPending();
+});
+$('theme-btn').addEventListener('click', toggleTheme);
+$('donate-btn')?.addEventListener('click', openDonateModal);
+$('donate-close')?.addEventListener('click', closeDonateModal);
+$('donate-modal')?.addEventListener('click', (event) => {
+  if (event.target === $('donate-modal')) closeDonateModal();
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && $('donate-modal') && !$('donate-modal').hidden) {
+    closeDonateModal();
+  }
+});
+window.addEventListener('storage', (event) => {
+  if (event.key === 'theme') {
+    applyTheme(event.newValue === 'light' || event.newValue === 'dark' ? event.newValue : null);
+  }
+});
+themeQuery?.addEventListener?.('change', () => {
+  if (!themePref) renderThemeBtn();
+});
+
+$('start').addEventListener('click', async () => {
+  if (urlDownloadsAllowed() && $('url').value.trim()) {
+    const ok = await addUrl();
+    if (!ok) return;
+  }
+  if (!pending.length) return;
+  const kind = kindInputs.find((input) => input.checked).value;
+  const chosen = chosenPurposes();
+  const purposes = chosen.join(',');
+  const byline = chosen.includes('read') || chosen.includes('edit') ? $('byline').value.trim() : '';
+  const out = state.hosted ? '' : $('out').value.trim();
+  if (!state.hosted) store.set('out', out);
+  store.set('byline', $('byline').value.trim());
+  uploading = true;
+  renderAddUrl();
+  renderPending();
+  const batch = [...pending];
+  const hasFiles = batch.some((item) => item.type !== 'url');
+  try {
+    for (const [index, item] of batch.entries()) {
+      say(t(hasFiles ? 'uploading' : 'submitting', index + 1, batch.length));
+      if (item.type === 'url') {
+        await api('POST', '/api/jobs/url', JSON.stringify({
+          url: item.url,
+          kind,
+          purposes: chosen,
+          title: item.title.trim() || item.stem,
+          byline,
+          out_dir: out,
+        }), { 'Content-Type': 'application/json' });
+      } else {
+        await api('POST', '/api/jobs', item.file, {
+          'Content-Type': 'application/octet-stream',
+          'X-File-Name': encodeURIComponent(item.path),
+          'X-Kind': kind,
+          'X-Purposes': purposes,
+          'X-Title': encodeURIComponent(item.title.trim() || item.stem),
+          'X-Byline': encodeURIComponent(byline),
+          'X-Out-Dir': encodeURIComponent(out),
+        });
+      }
+      pending = pending.filter((p) => p !== item);
+    }
+    say('');
+  } catch (err) {
+    say(err.message, true);
+  } finally {
+    uploading = false;
+    renderAddUrl();
+    renderPending();
+  }
+});
+
+applyTheme(themePref);
+render();
+setInterval(tick, 250);

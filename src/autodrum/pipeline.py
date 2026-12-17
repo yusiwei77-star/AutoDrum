@@ -1,0 +1,396 @@
+"""Five-stage drum transcription shared by the `autodrum` CLI and the local web app."""
+from __future__ import annotations
+
+import json
+import time
+from collections import Counter
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+
+from drumunet.config import FPS
+from drumunet.infer import DrumUNetTranscriber
+
+STAGES: tuple[str, ...] = ('AudioPrep', 'BarDecoder', 'DrumUNet', 'RhythmQuant', 'ScoreCraft')
+WARMUP_STEPS: tuple[str, ...] = ('BS-RoFormer-SW', 'Beat This!', 'DrumUNet', 'Kernels')
+
+# report(stage, state, info): state is running / done / skipped / error, info holds plain data.
+Report = Callable[[str, str, dict[str, Any]], None]
+
+
+def _ignore(*_args: Any) -> None:
+    return None
+
+
+# Files a run can keep: musicxml, mxl, mid, json, plus MuseScore renders pdf, png (one per page),
+# thumbnail (every page in one image) and mscz.
+DEFAULT_FORMATS = frozenset({'musicxml', 'mid', 'json'})
+MUSESCORE_FORMATS = ('mscz', 'pdf', 'png')
+
+
+@dataclass(frozen=True)
+class RunOptions:
+    """What one run transcribes and which files it keeps."""
+
+    kind: Literal['song', 'drums', 'mel'] = 'song'
+    bars: list[dict[str, Any]] | None = None
+    threshold: float | None = None
+    min_gap_ms: float | None = None
+    score: bool = True
+    formats: frozenset[str] = DEFAULT_FORMATS
+    # Score header: the title defaults to the file name; the byline is printed under it.
+    title: str | None = None
+    byline: str | None = None
+    cache_dir: Path | None = None
+    scrub_paths: bool = False
+    max_duration_seconds: float | None = None
+
+
+DEFAULT_OPTIONS = RunOptions()
+
+
+@dataclass(frozen=True)
+class RunResult:
+    """JSON payload of one run plus what a caller needs to summarise it."""
+
+    result: dict[str, Any]
+    files: list[Path]
+    meter_bpm: tuple[int, int, float] | None
+    warning: str | None
+
+
+def _write_json(path: Path, result: dict[str, Any]) -> Path:
+    path.write_text(json.dumps(result, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+    return path
+
+
+@contextmanager
+def _stage(report: Report, name: str) -> Iterator[dict[str, Any]]:
+    info: dict[str, Any] = {}
+    report(name, 'running', {})
+    start = time.perf_counter()
+    try:
+        yield info
+    except Exception as exc:
+        report(name, 'error', {'message': str(exc) or type(exc).__name__})
+        raise
+    info['seconds'] = round(time.perf_counter() - start, 3)
+    report(name, 'done', info)
+
+
+class Pipeline:
+    """Models stay loaded between runs, so only the first song pays for loading them."""
+
+    def __init__(
+        self,
+        weights: Path | str | None = None,
+        *,
+        device: str | None = None,
+        precision: str = 'auto',
+        model_cache: Path | str | None = None,
+        offline: bool = False,
+        separation: bool = True,
+        beat_tracking: bool = True,
+        separator_overlap: float | None = None,
+        separator_batch_size: int | None = None,
+    ) -> None:
+        if separator_overlap is not None and not (0.0 <= float(separator_overlap) < 1.0):
+            raise ValueError(
+                f'separator_overlap must be in [0.0, 1.0), got {separator_overlap!r}'
+            )
+        if separator_batch_size is not None and int(separator_batch_size) < 1:
+            raise ValueError(
+                f'separator_batch_size must be >= 1, got {separator_batch_size!r}'
+            )
+        self._weights = weights
+        self._device = device
+        self._precision = precision
+        self._model_cache = model_cache
+        self._offline = offline
+        self._separation = separation
+        self._beat_tracking = beat_tracking
+        self._separator_overlap = (
+            None if separator_overlap is None else float(separator_overlap)
+        )
+        self._separator_batch_size = (
+            None if separator_batch_size is None else int(separator_batch_size)
+        )
+        self._transcriber: DrumUNetTranscriber | None = None
+        self._frontend: Any = None
+
+    @property
+    def transcriber(self) -> DrumUNetTranscriber:
+        if self._transcriber is None:
+            self._transcriber = DrumUNetTranscriber(
+                self._weights,
+                device=self._device,
+                precision=self._precision,
+                model_cache=self._model_cache,
+                allow_download=not self._offline,
+            )
+        return self._transcriber
+
+    @property
+    def frontend(self) -> Any:
+        if self._frontend is None:
+            from audioprep import AudioFrontend
+
+            self._frontend = AudioFrontend(
+                device=self._device,
+                precision=self._precision,
+                model_cache=self._model_cache,
+                separator_overlap=self._separator_overlap,
+                separator_batch_size=self._separator_batch_size,
+                enable_separation=self._separation,
+                enable_beat_tracking=self._beat_tracking,
+                allow_download=not self._offline,
+            )
+        return self._frontend
+
+    def load(self) -> None:
+        """Load the DrumUNet weights now, so a missing file fails before minutes of separation."""
+        _ = self.transcriber
+
+    def warmup(self, report: Callable[[str, str], None] = _ignore) -> None:
+        """Load every model and compile the native kernels before the first song."""
+        from bardecoder import warmup_bar_decoder
+        from rhythmquant import warmup_rhythm_quantizer
+        from scorecraft import warmup_scorecraft
+
+        steps: dict[str, Callable[[], object]] = {
+            'BS-RoFormer-SW': lambda: self.frontend.separator.warmup(),
+            'Beat This!': lambda: self.frontend.beat_this.warmup(),
+            'DrumUNet': lambda: self.transcriber.warmup(),
+            'Kernels': lambda: (
+                warmup_bar_decoder(),
+                warmup_rhythm_quantizer(),
+                warmup_scorecraft(),
+            ),
+        }
+        for name, step in steps.items():
+            report(name, 'running')
+            step()
+            report(name, 'done')
+
+    def run(
+        self,
+        source: Path,
+        out_dir: Path,
+        options: RunOptions = DEFAULT_OPTIONS,
+        *,
+        name: str | None = None,
+        report: Report = _ignore,
+    ) -> RunResult:
+        """Transcribe one file and write `<name>.json` plus the score files into `out_dir`."""
+        name = name or source.stem
+        bars = options.bars
+        grid: Any = None
+        grid_info: dict[str, Any] | None = None
+        prepared: Any = None
+
+        if options.kind == 'mel':
+            report('AudioPrep', 'skipped', {'reason': 'mel'})
+            model_mel = np.load(source)
+            raw_mel = model_mel[0] if model_mel.ndim == 3 else model_mel
+        else:
+            with _stage(report, 'AudioPrep') as info:
+                drums_only = options.kind == 'drums'
+                prepare_kwargs: dict[str, Any] = {
+                    'run_separation': not drums_only,
+                    'run_beat_tracking': bars is None,
+                }
+                if options.max_duration_seconds is not None:
+                    prepare_kwargs['max_duration_seconds'] = options.max_duration_seconds
+                prepared = self.frontend.prepare_file(source, **prepare_kwargs)
+                drums = prepared.mix_stereo if drums_only else prepared.drums_stereo
+                assert drums is not None
+                model_mel = self.transcriber.extract_features_from_waveform(
+                    drums, int(prepared.sample_rate)
+                )
+                raw_mel = model_mel[0] if model_mel.ndim == 3 else model_mel
+                evidence = prepared.beat_evidence
+                info.update(
+                    duration=round(prepared.duration_seconds, 2),
+                    separation=None if drums_only else round(prepared.separation_ms / 1000.0, 2),
+                    beat_tracking=(
+                        None if evidence is None else round(prepared.beat_this_ms / 1000.0, 2)
+                    ),
+                    beats=0 if evidence is None else len(evidence.raw_beats),
+                    downbeats=0 if evidence is None else len(evidence.raw_downbeats),
+                )
+
+        if bars is not None:
+            report('BarDecoder', 'skipped', {'reason': 'bars'})
+        else:
+            with _stage(report, 'BarDecoder') as info:
+                from bardecoder import decode_bar_grid
+
+                assert prepared is not None and prepared.beat_evidence is not None
+                grid, bars, grid_info = decode_bar_grid(
+                    prepared.beat_evidence,
+                    prepared.duration_seconds,
+                    drum_logmel=raw_mel,
+                    align_flux=True,
+                )
+                info.update(
+                    bpm=round(float(grid.bpm), 1),
+                    meter=[int(grid.numerator), int(grid.denominator)],
+                    bars=len(bars),
+                )
+
+        with _stage(report, 'DrumUNet') as info:
+            min_dist = (
+                None if options.min_gap_ms is None
+                else max(1, round(options.min_gap_ms * FPS / 1000.0))
+            )
+            result = self.transcriber.transcribe_mel(
+                model_mel,
+                bars=bars,
+                threshold=options.threshold,
+                min_dist_frames=min_dist,
+            )
+            counts = Counter(label for ev in result['events'] for label in ev['labels'])
+            info.update(
+                hits=len(result['events']),
+                instruments={k: counts[k] for k in result['label_vocabulary'] if counts[k]},
+            )
+        if grid_info is not None:
+            result['grid_resolution'] = grid_info
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        files: list[Path] = []
+        warning: str | None = None
+        meter_bpm = (
+            None if grid is None else (int(grid.numerator), int(grid.denominator), float(grid.bpm))
+        )
+        cached_score_bars: Any = None
+        cached_meta: Any = None
+        if not options.score:
+            report('RhythmQuant', 'skipped', {'reason': 'no-score'})
+            report('ScoreCraft', 'skipped', {'reason': 'no-score'})
+        else:
+            from rhythmquant import (
+                QuantizeConfig,
+                bars_from_bar_grid,
+                bars_from_dicts,
+                events_from_transcription,
+                quantize_song,
+            )
+            from scorecraft import (
+                STANDARD_PERCUSSION_KIT,
+                MuseScoreInstallError,
+                ScoreMetadata,
+                bars_from_quantized_bars,
+                engrave_quantize_result,
+                ensure_musescore,
+                find_musescore,
+                infer_score_metadata,
+            )
+
+            with _stage(report, 'RhythmQuant') as info:
+                spans = (
+                    bars_from_dicts(result['bars']) if grid is None else bars_from_bar_grid(grid)
+                )
+                q_res = quantize_song(
+                    events_from_transcription(result['events']),
+                    spans,
+                    config=QuantizeConfig(
+                        flam_eligible_labels=STANDARD_PERCUSSION_KIT.flam_eligible_labels,
+                        flam_exclusive_labels=STANDARD_PERCUSSION_KIT.hand_labels,
+                    ),
+                )
+                result['quantized'] = q_res.to_dict()
+                swing = q_res.diagnostics.swing
+                info.update(
+                    notes=sum(len(b.events) for b in q_res.score_bars),
+                    swing=swing.mode,
+                    swing8=swing.swing8_feel_ratio,
+                    flams=q_res.diagnostics.flam_count,
+                )
+
+            with _stage(report, 'ScoreCraft') as info:
+                from .web.revise import (
+                    finalize_score_artifacts,
+                    redact_local_paths,
+                    scrub_score_doc_paths,
+                )
+
+                title = options.title or name
+                score_bars = bars_from_quantized_bars(q_res.score_bars)
+                if grid is None:
+                    meta = infer_score_metadata(score_bars, title=title, artist=options.byline)
+                else:
+                    meta = ScoreMetadata(
+                        title=title,
+                        artist=options.byline,
+                        bpm=float(grid.bpm),
+                        numerator=int(grid.numerator),
+                        denominator=int(grid.denominator),
+                    )
+                cached_score_bars = score_bars
+                cached_meta = meta
+                meter_bpm = (int(meta.numerator), int(meta.denominator), float(meta.bpm))
+                wanted = options.formats
+                renders = tuple(fmt for fmt in MUSESCORE_FORMATS if fmt in wanted)
+                ms_download_error: str | None = None
+                if renders and not self._offline and find_musescore() is None:
+                    report('ScoreCraft', 'running', {'substep': 'downloading_musescore'})
+                    try:
+                        ensure_musescore(allow_download=True)
+                    except MuseScoreInstallError as exc:
+                        ms_download_error = f'MuseScore not installed (auto-install failed: {exc})'
+                    finally:
+                        report('ScoreCraft', 'running', {})
+                artifacts = engrave_quantize_result(
+                    out_dir,
+                    q_res,
+                    metadata=meta,
+                    basename=name,
+                    export_mxl='mxl' in wanted,
+                    export_musescore=bool(renders),
+                    musescore_formats=renders or ('pdf',),
+                    export_thumbnail='thumbnail' in wanted,
+                    allow_download=not self._offline and ms_download_error is None,
+                )
+                files, warning, score_doc = finalize_score_artifacts(
+                    artifacts, wanted, renders
+                )
+                if ms_download_error is not None and (
+                    warning is None or 'MuseScore not installed' in warning
+                ):
+                    warning = ms_download_error
+                if options.scrub_paths:
+                    score_doc = scrub_score_doc_paths(score_doc)
+                    if warning is not None:
+                        warning = redact_local_paths(warning)
+                result['score'] = score_doc
+                if 'json' in wanted:
+                    files.insert(0, _write_json(out_dir / f'{name}.json', result))
+                info.update(
+                    files=[p.name for p in files],
+                    valid=bool(artifacts.validation.valid),
+                    warning=warning,
+                )
+
+        if not options.score and 'json' in options.formats:
+            files.insert(0, _write_json(out_dir / f'{name}.json', result))
+        if options.cache_dir is not None:
+            from .web.revise import capture_revision_assets
+
+            capture_revision_assets(
+                options.cache_dir,
+                source=source,
+                kind=options.kind,
+                raw_mel=raw_mel,
+                prepared=prepared,
+                result=result,
+                score_bars=cached_score_bars,
+                meta=cached_meta,
+                title=options.title or name,
+                byline=options.byline,
+            )
+        return RunResult(result=result, files=files, meter_bpm=meter_bpm, warning=warning)

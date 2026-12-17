@@ -1,0 +1,2608 @@
+'use strict';
+
+const TOKEN = document.querySelector('meta[name=token]').content;
+const SESSION = document.querySelector('meta[name=session]')?.content || '';
+const JOB_ID = document.querySelector('meta[name=job-id]').content;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const ON_MAC = /Mac/.test(navigator.platform);
+const PAGE_BASE_W = 840;
+const DEFAULT_BARS_PER_ROW = 4;
+
+const TEXT = {
+  zh: {
+    brand: 'AutoDrum',
+    play: '播放',
+    pause: '暂停',
+    mix: '原曲',
+    drums: '纯鼓轨',
+    overview: '全览',
+    undo: '撤销',
+    redo: '重做',
+    resetBreaks: '恢复自动换行',
+    exportBtn: '导出',
+    diffModified: (n) => `改 ${n}`,
+    diffAdded: (n) => `增 ${n}`,
+    diffDeleted: (n) => `删 ${n}`,
+    layoutChanged: '已调换行',
+    metaChanged: '已改标题/署名',
+    titlePlaceholder: '输入标题',
+    bylinePlaceholder: '添加署名',
+    titleAria: '乐谱标题',
+    bylineAria: '乐谱署名',
+    noChanges: '未修改',
+    saving: '正在重排并保存…',
+    saved: '已同步乐谱',
+    barChoice: (barNum) => `第 ${barNum} 小节`,
+    multiChoice: (n) => `已选 ${n} 处`,
+    flamShort: '装饰音',
+    flamTip: 'Flam 装饰音 (快捷键 F)',
+    clearShort: '清空',
+    clearTip: '清空当前拍 (Delete)',
+    drumStripAria: '当前时刻鼓件面板',
+    drumKeyTip: (name, key) => `${name} (快捷键 ${key})`,
+    slotNavTip: '单击选格，拖动画框批量选中击打，双击起播，←/→ 步进，Shift+←/→ 跳音符',
+    multiNavTip: '框选多处击打：仅高亮所有击打共有的鼓件；可一键清空、加装饰音或点击鼓件批量加上，Esc 取消',
+    reveal: ON_MAC ? '在访达中显示' : '打开所在文件夹',
+    revealUnsupportedCopied: (p) => `当前环境无法自动弹出文件夹，已复制路径：${p}`,
+    revealUnsupported: (p) => `当前环境无法自动弹出文件夹，请手动打开：${p}`,
+    modalTitle: '导出结果',
+    modalSaveTo: '保存到',
+    modalPurposes: '乐谱用途',
+    purposeRead: '看谱',
+    purposeEdit: '改谱',
+    purposeDaw: '编曲',
+    purposeDev: '开发',
+    modalContribOpt: '同时上传贡献包以改进 AutoDrum（需联网）',
+    modalPrivacy: '仅上传纯鼓轨与修订后的鼓谱数据至 AutoDrum 私有存储，用于改进 AutoDrum，绝不公开分发原曲或个人数据。',
+    modalAllVerified: '我确定所有小节均修订无误',
+    modalUserLabel: '署名',
+    modalUserHint: '可选，昵称或 GitHub 账号，核验采纳后将列入致谢名单',
+    modalExport: '开始导出',
+    modalExportingScore: '正在生成乐谱…',
+    modalExportingContrib: '正在上传贡献包…',
+    modalNothingSelected: '请至少选择一种乐谱用途，或勾选上传贡献包',
+    modalDone: '导出完成',
+    modalScoreLabel: '乐谱',
+    modalContribLabel: '贡献包',
+    modalContribDone: (id) => `已上传，感谢贡献（编号 ${String(id || '').slice(0, 8)}）`,
+    subdivLabels: { 16: '16分', 12: '三连', 32: '32分' },
+    subdivTips: {
+      16: '细分网格：16分音符（每拍4等分）',
+      12: '细分网格：三连音（每拍3等分）',
+      32: '细分网格：32分音符（每拍8等分）',
+    },
+    themeLightTip: '切换到浅色模式',
+    themeDarkTip: '切换到深色模式',
+    reload: '页面已过期，请刷新',
+    modalDownload: '下载结果',
+    modalDownloadZip: '打包下载全部 (.zip)',
+  },
+  en: {
+    brand: 'AutoDrum',
+    play: 'Play',
+    pause: 'Pause',
+    mix: 'Full mix',
+    drums: 'Drums',
+    overview: 'Overview',
+    undo: 'Undo',
+    redo: 'Redo',
+    resetBreaks: 'Auto breaks',
+    exportBtn: 'Export',
+    diffModified: (n) => `${n} edited`,
+    diffAdded: (n) => `+${n}`,
+    diffDeleted: (n) => `-${n}`,
+    layoutChanged: 'custom breaks',
+    metaChanged: 'header edited',
+    titlePlaceholder: 'Score title',
+    bylinePlaceholder: 'Add byline',
+    titleAria: 'Score title',
+    bylineAria: 'Score byline',
+    noChanges: 'Unchanged',
+    saving: 'Rendering MuseScore…',
+    saved: 'Synced',
+    barChoice: (barNum) => `Bar ${barNum}`,
+    multiChoice: (n) => `${n} hits`,
+    flamShort: 'Flam',
+    flamTip: 'Flam grace note (F)',
+    clearShort: 'Clear',
+    clearTip: 'Clear beat (Delete)',
+    drumStripAria: 'Current beat drum inspector',
+    drumKeyTip: (name, key) => `${name} (key ${key})`,
+    slotNavTip: 'Click to select, drag to box-select hits, double-click to play, ←/→ step, Shift+←/→ jump hit',
+    multiNavTip: 'Box-selected hits: only shared drums highlight; batch clear, add flam, or add drums; Esc to cancel',
+    reveal: ON_MAC ? 'Show in Finder' : 'Show in folder',
+    revealUnsupportedCopied: (p) => `Cannot open folder here; copied path: ${p}`,
+    revealUnsupported: (p) => `Cannot open folder here; open manually: ${p}`,
+    modalTitle: 'Export',
+    modalSaveTo: 'Save to',
+    modalPurposes: 'Score outputs',
+    purposeRead: 'Reading',
+    purposeEdit: 'Editing',
+    purposeDaw: 'Arranging',
+    purposeDev: 'Development',
+    modalContribOpt: 'Also upload contribution to improve AutoDrum (online)',
+    modalPrivacy: 'Uploads isolated drum audio and revised notation data to AutoDrum private storage for improving AutoDrum only; never redistributed.',
+    modalAllVerified: 'I confirm all bars have been reviewed and corrected',
+    modalUserLabel: 'Attribution',
+    modalUserHint: 'Optional name or GitHub handle; credited if adopted',
+    modalExport: 'Export',
+    modalExportingScore: 'Generating score…',
+    modalExportingContrib: 'Uploading contribution…',
+    modalNothingSelected: 'Choose at least one score output or enable contribution upload',
+    modalDone: 'Exported',
+    modalScoreLabel: 'Score',
+    modalContribLabel: 'Contrib',
+    modalContribDone: (id) => `Uploaded, thank you (#${String(id || '').slice(0, 8)})`,
+    subdivLabels: { 16: '16th', 12: 'Trip', 32: '32nd' },
+    subdivTips: {
+      16: 'Subdivision grid: 16th notes (4 per beat)',
+      12: 'Subdivision grid: triplets (3 per beat)',
+      32: 'Subdivision grid: 32nd notes (8 per beat)',
+    },
+    themeLightTip: 'Switch to light mode',
+    themeDarkTip: 'Switch to dark mode',
+    reload: 'Session expired; reload the page',
+    modalDownload: 'Download',
+    modalDownloadZip: 'Download all (.zip)',
+  },
+};
+
+const SUBDIV_STEP_TICKS = { 16: 120, 12: 160, 32: 60 };
+
+const $ = (id) => document.getElementById(id);
+const store = {
+  get(key) { try { return localStorage.getItem(key); } catch { return null; } },
+  set(key, value) { try { localStorage.setItem(key, value); } catch { /* noop */ } },
+};
+
+let lang = store.get('lang') || (navigator.language.startsWith('zh') ? 'zh' : 'en');
+const themeQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+let themePref = store.get('theme');
+const t = (key, ...args) => {
+  const val = TEXT[lang][key];
+  return typeof val === 'function' ? val(...args) : val;
+};
+
+let rev = null;
+let kitById = {};
+let kitOrder = {};
+let mutexMap = {};
+let activeTrack = 'mix';
+let playbackRate = 1;
+let zoom = 1;
+const savedSubdiv = Number(store.get('subdiv'));
+let activeSubdiv = SUBDIV_STEP_TICKS[savedSubdiv] ? savedSubdiv : 16;
+let selected = null;
+let selectedOnsets = [];
+let marqueeDrag = null;
+let suppressNextClick = false;
+let coreKitIds = [];
+let drumBtnById = new Map();
+let playRafId = null;
+let pendingSeekSec = null;
+let lastLiveSlot = null;
+let skipPauseSnap = false;
+let undoStack = [];
+let redoStack = [];
+let saveTimer = null;
+let syncRunning = false;
+let syncPromise = null;
+let renderedBarsSnapshot = null;
+let draftDirty = false;
+let renderSeq = 0;
+let nextHumanSeq = 1;
+let pageModels = [];
+let measureByBar = [];
+let activePlayhead = { pageNum: -1, line: null };
+let batchState = null;
+
+function megabytes(bytes) {
+  return bytes < 1e6 ? `${Math.max(1, Math.round(bytes / 1e3))} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
+}
+
+function clock(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+async function api(method, path, body, headers = {}) {
+  const auth = { 'X-Token': TOKEN };
+  if (SESSION) auth['X-Session'] = SESSION;
+  const res = await fetch(path, { method, headers: { ...auth, ...headers }, body });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 403) throw new Error(t('reload'));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+async function copyText(text) {
+  if (!text) return false;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall back to execCommand when clipboard permission is unavailable.
+    }
+  }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.left = '-9999px';
+  document.body.appendChild(area);
+  area.select();
+  let copied = false;
+  try {
+    copied = document.execCommand('copy');
+  } catch {
+    copied = false;
+  } finally {
+    area.remove();
+  }
+  return copied;
+}
+
+async function revealPathInHost(targetPath, onMessage) {
+  try {
+    const res = await api(
+      'POST',
+      '/api/reveal',
+      JSON.stringify({ path: targetPath }),
+      { 'Content-Type': 'application/json' },
+    );
+    if (res && res.status === 'unsupported') {
+      const target = res.path || targetPath;
+      const copied = await copyText(target);
+      onMessage(copied ? t('revealUnsupportedCopied', target) : t('revealUnsupported', target), !copied);
+    }
+  } catch (err) {
+    onMessage(err.message, true);
+  }
+}
+
+function setNotice(text, { isError = false, revealPath = null } = {}) {
+  const box = $('notice');
+  const txt = $('notice-text');
+  const btn = $('notice-reveal');
+  txt.textContent = text || '';
+  box.classList.toggle('error', isError);
+  box.hidden = !text;
+  if (revealPath) {
+    btn.hidden = false;
+    btn.textContent = t('reveal');
+    btn.onclick = () => revealPathInHost(revealPath, (msg, err) => {
+      setNotice(msg, { isError: err, revealPath });
+    });
+  } else {
+    btn.hidden = true;
+    btn.onclick = null;
+  }
+}
+
+function svgEl(tag, attrs = {}, text = null) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v !== null && v !== undefined && v !== false) node.setAttribute(k, String(v));
+  }
+  if (text !== null && text !== undefined) node.textContent = String(text);
+  return node;
+}
+
+function activeAudio() {
+  return activeTrack === 'drums' ? $('audio-drums') : $('audio-mix');
+}
+
+function isPlaying() {
+  const a = activeAudio();
+  return Boolean(a && a.src && !a.paused && !a.ended);
+}
+
+function slotToSeconds(barIndex, barTick) {
+  const bar = rev?.bars?.[barIndex];
+  if (!bar) return 0;
+  const s0 = bar.start_seconds;
+  const s1 = bar.end_seconds;
+  if (s0 === null || s0 === undefined || s1 === null || s1 === undefined) return 0;
+  const dur = Math.max(1, bar.duration_ticks || 1920);
+  return s0 + Math.max(0, Math.min(1, barTick / dur)) * (s1 - s0);
+}
+
+function configureAudioElement(audio) {
+  audio.playbackRate = playbackRate;
+  if ('preservesPitch' in audio) audio.preservesPitch = true;
+  if ('mozPreservesPitch' in audio) audio.mozPreservesPitch = true;
+  if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
+}
+
+function updatePlayUi() {
+  const audio = activeAudio();
+  const playing = !audio.paused && !audio.ended;
+  $('play-btn').textContent = playing ? t('pause') : t('play');
+  const dur = rev ? rev.duration_seconds : audio.duration || 0;
+  const cur = pendingSeekSec !== null ? pendingSeekSec : audio.currentTime;
+  $('time-readout').textContent = `${clock(cur)} / ${clock(dur)}`;
+}
+
+function seekAudioOnly(secondsTarget) {
+  const audio = activeAudio();
+  if (!audio?.src) return;
+  const maxT = Math.max(0, (rev?.duration_seconds || audio.duration || 0) - 0.05);
+  const clamped = Math.max(0, Math.min(secondsTarget, maxT));
+  pendingSeekSec = clamped;
+  if (audio.readyState >= 1) {
+    audio.currentTime = clamped;
+    pendingSeekSec = null;
+  }
+  updatePlayUi();
+}
+
+function findBarAtTime(tCur) {
+  if (!rev?.bars?.length) return { barIndex: 0, barFrac: 0 };
+  for (let i = 0; i < rev.bars.length; i += 1) {
+    const b = rev.bars[i];
+    const s0 = b.start_seconds ?? 0;
+    const s1 = b.end_seconds ?? s0 + 0.5;
+    if (tCur <= s1 || i === rev.bars.length - 1) {
+      const barFrac = s1 > s0 ? Math.max(0, Math.min(1, (tCur - s0) / (s1 - s0))) : 0;
+      return { barIndex: i, barFrac };
+    }
+  }
+  return { barIndex: 0, barFrac: 0 };
+}
+
+function resolveLiveSlot(tCur) {
+  if (!rev?.bars?.length) return null;
+  const { barIndex, barFrac } = findBarAtTime(tCur);
+  const bar = rev.bars[barIndex];
+  const multirestFor = (idx) => {
+    const m = measureByBar[idx];
+    return m?.is_multirest ? { start: m.bar_start, end: m.bar_end } : null;
+  };
+  if (lastLiveSlot && (tCur - lastLiveSlot.evTime) <= 0.15 * playbackRate && (tCur - lastLiveSlot.evTime) >= -0.02) {
+    if (lastLiveSlot.barIndex === barIndex || lastLiveSlot.barIndex === barIndex - 1) {
+      return {
+        barIndex: lastLiveSlot.barIndex,
+        bar_tick: lastLiveSlot.bar_tick,
+        multirest: multirestFor(lastLiveSlot.barIndex),
+      };
+    }
+  }
+  const dur = Math.max(1, bar?.duration_ticks || 1920);
+  const stepTk = SUBDIV_STEP_TICKS[activeSubdiv] || 120;
+  const tickFloat = barFrac * dur;
+  let chosenTick = null;
+  let bestDiff = Infinity;
+  for (const ev of bar.events || []) {
+    const diff = Math.abs(ev.bar_tick - tickFloat);
+    if (diff <= stepTk * 0.55 && diff < bestDiff) {
+      bestDiff = diff;
+      chosenTick = ev.bar_tick;
+    }
+  }
+  if (chosenTick === null) {
+    const maxSlot = Math.max(0, Math.floor((dur - 1) / stepTk));
+    const slot = Math.max(0, Math.min(maxSlot, Math.round(tickFloat / stepTk)));
+    chosenTick = slot * stepTk;
+  }
+  return { barIndex, bar_tick: chosenTick, multirest: multirestFor(barIndex) };
+}
+
+function clearLiveHighlights() {
+  for (const btn of drumBtnById.values()) btn.classList.remove('is-live');
+  $('drum-flam-btn')?.classList.remove('is-live');
+}
+
+function updateLiveMonitor() {
+  if (!rev?.bars?.length) return;
+  updatePlayUi();
+  updatePlayhead();
+  const tCur = activeAudio().currentTime || 0;
+  const { barIndex } = findBarAtTime(tCur);
+  const bar = rev.bars[barIndex];
+  if (bar) {
+    $('drum-slot-label').textContent = t('barChoice', bar.bar_number);
+  }
+
+  const preWin = 0.012 * playbackRate;
+  const postWin = 0.105 * playbackRate;
+  const liveLabels = new Set();
+  let hasLiveFlam = false;
+  let newestSlot = null;
+  const candidateBars = [barIndex];
+  if (barIndex > 0 && bar && (tCur - (bar.start_seconds ?? 0)) < 0.16 * playbackRate) {
+    candidateBars.unshift(barIndex - 1);
+  }
+  for (const bIdx of candidateBars) {
+    const bObj = rev.bars[bIdx];
+    if (!bObj) continue;
+    for (const ev of bObj.events || []) {
+      const evTime = slotToSeconds(bIdx, ev.bar_tick);
+      if (evTime >= tCur - postWin && evTime <= tCur + preWin) {
+        for (const lbl of ev.labels || []) liveLabels.add(lbl);
+        if (ev.flam) hasLiveFlam = true;
+        if (!newestSlot || evTime >= newestSlot.evTime) {
+          newestSlot = { barIndex: bIdx, bar_tick: ev.bar_tick, evTime };
+        }
+      }
+    }
+  }
+  if (newestSlot) lastLiveSlot = newestSlot;
+
+  for (const [id, btn] of drumBtnById.entries()) {
+    btn.classList.remove('is-on');
+    btn.classList.toggle('is-live', liveLabels.has(id));
+  }
+  $('drum-flam-btn').classList.toggle('is-live', hasLiveFlam);
+  $('drum-flam-btn').classList.remove('is-on');
+}
+
+function startPlayLoop() {
+  $('drum-strip')?.classList.add('is-playing');
+  renderHudOverlays();
+  if (playRafId !== null) return;
+  const step = () => {
+    if (!isPlaying()) {
+      playRafId = null;
+      return;
+    }
+    updateLiveMonitor();
+    playRafId = requestAnimationFrame(step);
+  };
+  playRafId = requestAnimationFrame(step);
+}
+
+function stopPlayLoop() {
+  if (playRafId !== null) {
+    cancelAnimationFrame(playRafId);
+    playRafId = null;
+  }
+  $('drum-strip')?.classList.remove('is-playing');
+  clearLiveHighlights();
+}
+
+async function playAt(secondsTarget) {
+  const audio = activeAudio();
+  if (!audio.src) return;
+  const maxT = Math.max(0, (rev?.duration_seconds || audio.duration || 0) - 0.05);
+  const clamped = Math.max(0, Math.min(secondsTarget, maxT));
+  pendingSeekSec = null;
+  lastLiveSlot = null;
+  skipPauseSnap = false;
+  configureAudioElement(audio);
+  if (audio.readyState >= 1) audio.currentTime = clamped;
+  else {
+    await new Promise((resolve) => {
+      const onMeta = () => { audio.currentTime = clamped; resolve(); };
+      audio.addEventListener('loadedmetadata', onMeta, { once: true });
+    });
+  }
+  try {
+    await audio.play();
+  } catch { /* autoplay or decode still warming */ }
+  startPlayLoop();
+  updatePlayUi();
+  updatePlayhead();
+  renderHudOverlays();
+  renderDrumStrip();
+}
+
+function togglePlay() {
+  const audio = activeAudio();
+  if (!audio.src) return;
+  if (audio.paused) {
+    configureAudioElement(audio);
+    if (pendingSeekSec !== null && audio.readyState >= 1) {
+      audio.currentTime = pendingSeekSec;
+      pendingSeekSec = null;
+    }
+    lastLiveSlot = null;
+    skipPauseSnap = false;
+    audio.play().catch(() => {});
+  } else {
+    audio.pause();
+  }
+  updatePlayUi();
+}
+
+function switchTrack(nextTrack) {
+  if (nextTrack === activeTrack) return;
+  if (nextTrack === 'mix' && !rev?.audio?.mix) return;
+  if (nextTrack === 'drums' && !rev?.audio?.drums) return;
+  const prev = activeAudio();
+  const curTime = pendingSeekSec !== null ? pendingSeekSec : (prev.currentTime || 0);
+  const wasPlaying = !prev.paused && !prev.ended;
+  prev.pause();
+  activeTrack = nextTrack;
+  const next = activeAudio();
+  configureAudioElement(next);
+  if (next.readyState >= 1) {
+    next.currentTime = curTime;
+    pendingSeekSec = null;
+  } else {
+    pendingSeekSec = curTime;
+  }
+  if (wasPlaying) next.play().catch(() => {});
+  renderControls();
+  updatePlayUi();
+}
+
+function setSpeed(rate) {
+  playbackRate = rate;
+  configureAudioElement($('audio-mix'));
+  configureAudioElement($('audio-drums'));
+  renderControls();
+}
+
+function setZoom(nextZoom) {
+  zoom = Math.max(0.3, Math.min(1.8, Math.round(nextZoom * 100) / 100));
+  document.documentElement.style.setProperty('--zoom', String(zoom));
+  $('zoom-reset').textContent = `${Math.round(zoom * 100)}%`;
+}
+
+function fitOverviewZoom() {
+  const count = Math.max(1, rev?.render?.layout?.pages?.length || pageModels.length || 1);
+  const perRow = Math.min(4, Math.max(2, count));
+  const viewerW = Math.max(360, $('viewer').clientWidth - 64);
+  const fit = Math.min(0.85, Math.max(0.32, (viewerW - (perRow - 1) * 18) / (perRow * PAGE_BASE_W)));
+  setZoom(fit);
+}
+
+// Diff, Undo & MuseScore Render Sync -----------------------------------------------------------
+
+function computeClientDiff() {
+  if (!rev) return { modified: 0, added: 0, deleted: 0, layout_changed: false };
+  const origMap = new Map();
+  for (const bar of rev.original_bars) {
+    for (const ev of bar.events) origMap.set(ev.id, ev);
+  }
+  const curMap = new Map();
+  for (const bar of rev.bars) {
+    for (const ev of bar.events) curMap.set(ev.id, ev);
+  }
+  let deleted = 0;
+  let added = 0;
+  let modified = 0;
+  for (const id of origMap.keys()) {
+    if (!curMap.has(id)) deleted += 1;
+  }
+  for (const [id, cur] of curMap.entries()) {
+    const orig = origMap.get(id);
+    if (!orig) {
+      added += 1;
+    } else if (
+      cur.bar_tick !== orig.bar_tick
+      || Boolean(cur.flam) !== Boolean(orig.flam)
+      || cur.labels.join(',') !== orig.labels.join(',')
+    ) {
+      modified += 1;
+    }
+  }
+  const autoB = (rev.auto_system_breaks || []).join(',');
+  const curB = rev.system_breaks === null ? autoB : rev.system_breaks.join(',');
+  const metaChanged = (
+    (rev.title || '') !== (rev.original_title || '')
+    || (rev.byline || '') !== (rev.original_byline || '')
+  );
+  return { modified, added, deleted, layout_changed: curB !== autoB, meta_changed: metaChanged };
+}
+
+function renderDiffBadge() {
+  const diff = computeClientDiff();
+  const parts = [];
+  if (diff.modified) parts.push(t('diffModified', diff.modified));
+  if (diff.added) parts.push(t('diffAdded', diff.added));
+  if (diff.deleted) parts.push(t('diffDeleted', diff.deleted));
+  if (diff.layout_changed) parts.push(t('layoutChanged'));
+  if (diff.meta_changed) parts.push(t('metaChanged'));
+  $('diff-badge').textContent = parts.length ? parts.join(' · ') : '';
+  $('undo-btn').disabled = undoStack.length === 0;
+  $('redo-btn').disabled = redoStack.length === 0;
+  $('reset-breaks-btn').disabled = rev?.system_breaks === null;
+}
+
+function snapshot() {
+  return JSON.stringify({
+    title: rev.title,
+    byline: rev.byline,
+    bars: rev.bars,
+    system_breaks: rev.system_breaks,
+  });
+}
+
+function pushUndo() {
+  undoStack.push(snapshot());
+  if (undoStack.length > 80) undoStack.shift();
+  redoStack = [];
+}
+
+function restoreSnapshot(snap) {
+  const parsed = JSON.parse(snap);
+  rev.title = parsed.title ?? rev.original_title ?? '';
+  rev.byline = parsed.byline ?? '';
+  rev.bars = parsed.bars;
+  rev.system_breaks = parsed.system_breaks;
+  if (selected && rev.bars.length) {
+    selected.barIndex = Math.max(0, Math.min(rev.bars.length - 1, selected.barIndex));
+  }
+  pruneSelectedOnsets();
+  renderControls();
+  renderDrumStrip();
+  refreshDiffAndSave({ immediate: true });
+}
+
+function undo() {
+  if (!undoStack.length) return;
+  redoStack.push(snapshot());
+  restoreSnapshot(undoStack.pop());
+}
+
+function redo() {
+  if (!redoStack.length) return;
+  undoStack.push(snapshot());
+  restoreSnapshot(redoStack.pop());
+}
+
+function buildDraftPayload() {
+  return {
+    title: rev.title,
+    byline: rev.byline,
+    system_breaks: rev.system_breaks,
+    bars: rev.bars.map((bar) => ({
+      bar_index: bar.bar_index,
+      subdivision: bar.subdivision,
+      events: bar.events.map((ev) => ({
+        id: ev.id,
+        bar_tick: ev.bar_tick,
+        labels: ev.labels,
+        flam: Boolean(ev.flam),
+        velocity: ev.velocity ?? 95,
+      })),
+    })),
+  };
+}
+
+function pageSvgUrl(pageNum, version) {
+  return `/api/revise/${encodeURIComponent(JOB_ID)}/page/${pageNum}.svg?v=${encodeURIComponent(version || '')}`;
+}
+
+async function preloadRender(renderInfo) {
+  const pages = renderInfo?.layout?.pages || [];
+  const ver = renderInfo?.version || '';
+  await Promise.all(pages.map((p) => new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve();
+    img.onerror = () => resolve();
+    img.src = pageSvgUrl(p.page, ver);
+  })));
+}
+
+function applyRenderUpdate(nextRender, syncedBars = null) {
+  if (!nextRender?.layout?.pages) return;
+  if (syncedBars) renderedBarsSnapshot = syncedBars;
+  rev.render = nextRender;
+  if (selected) {
+    rebuildMeasureMap();
+    const m = measureByBar[selected.barIndex];
+    if (m) selected.multirest = m.is_multirest ? { start: m.bar_start, end: m.bar_end } : null;
+  }
+  pruneSelectedOnsets();
+  renderAllPages();
+  updatePlayhead();
+  renderDrumStrip();
+}
+
+function flushDraft() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (syncRunning) {
+    draftDirty = true;
+    return syncPromise || Promise.resolve();
+  }
+  if (!draftDirty) return Promise.resolve();
+  syncRunning = true;
+  const runner = (async () => {
+    try {
+      while (draftDirty) {
+        draftDirty = false;
+        const seq = ++renderSeq;
+        const sentBars = JSON.parse(JSON.stringify(rev.bars));
+        const payload = buildDraftPayload();
+        setNotice(t('saving'));
+        const res = await api(
+          'POST',
+          `/api/revise/${encodeURIComponent(JOB_ID)}/draft`,
+          JSON.stringify(payload),
+          { 'Content-Type': 'application/json' },
+        );
+        if (seq === renderSeq && res.render) {
+          await preloadRender(res.render);
+          if (seq === renderSeq) applyRenderUpdate(res.render, sentBars);
+        }
+        if (seq === renderSeq && batchState?.items?.length && res.revision) {
+          const item = batchState.items.find((it) => it.id === JOB_ID);
+          if (item) {
+            item.layout_changed = Boolean(res.revision.layout_changed);
+            renderBatchBar();
+          }
+        }
+      }
+      setNotice(t('saved'));
+      window.setTimeout(() => {
+        if ($('notice-text').textContent === t('saved')) setNotice('');
+      }, 1200);
+    } catch (err) {
+      setNotice(err.message, { isError: true });
+    } finally {
+      syncRunning = false;
+    }
+  })();
+  syncPromise = runner;
+  return runner;
+}
+
+function refreshDiffAndSave({ immediate = false } = {}) {
+  renderDiffBadge();
+  renderHudOverlays();
+  draftDirty = true;
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (immediate) {
+    flushDraft();
+  } else {
+    saveTimer = window.setTimeout(flushDraft, 450);
+  }
+}
+
+// MuseScore Layout & spos Coordinate Mapping --------------------------------------------------
+
+function rebuildMeasureMap() {
+  const totalBars = rev?.bars?.length || 0;
+  measureByBar = new Array(totalBars).fill(null);
+  const measures = rev?.render?.layout?.measures || [];
+  for (const m of measures) {
+    for (let b = m.bar_start; b < m.bar_end; b += 1) {
+      if (b >= 0 && b < totalBars) measureByBar[b] = m;
+    }
+  }
+}
+
+function buildMeasureAnchors(m) {
+  const anchors = [];
+  const segs = m.segments || [];
+  if (segs.length > 1 && !m.is_multirest) {
+    if (segs[0].frac > 0) anchors.push({ frac: 0, x: m.x });
+    for (const s of segs) {
+      anchors.push({ frac: s.frac, x: s.x + (s.w || 0) * 0.5 });
+    }
+    const last = anchors[anchors.length - 1];
+    if (last.frac < 1) anchors.push({ frac: 1, x: Math.max(last.x, m.x + m.w) });
+  } else {
+    const padL = m.is_multirest ? 0 : m.w * 0.08;
+    const padR = m.is_multirest ? m.w : m.w * 0.96;
+    anchors.push({ frac: 0, x: m.x + padL }, { frac: 1, x: m.x + padR });
+  }
+  return anchors;
+}
+
+function fracToX(m, frac) {
+  const f = Math.max(0, Math.min(1, frac));
+  const anchors = buildMeasureAnchors(m);
+  if (f <= anchors[0].frac) return anchors[0].x;
+  for (let i = 1; i < anchors.length; i += 1) {
+    const a = anchors[i - 1];
+    const b = anchors[i];
+    if (f <= b.frac || i === anchors.length - 1) {
+      const spanF = b.frac - a.frac;
+      if (spanF <= 1e-6) return b.x;
+      return a.x + ((f - a.frac) / spanF) * (b.x - a.x);
+    }
+  }
+  return anchors[anchors.length - 1].x;
+}
+
+function xToFrac(m, svgX) {
+  const anchors = buildMeasureAnchors(m);
+  if (svgX <= anchors[0].x) return anchors[0].frac;
+  const endA = anchors[anchors.length - 1];
+  if (svgX >= endA.x) return endA.frac;
+  for (let i = 1; i < anchors.length; i += 1) {
+    const a = anchors[i - 1];
+    const b = anchors[i];
+    if (svgX <= b.x || i === anchors.length - 1) {
+      const spanX = b.x - a.x;
+      if (spanX <= 1e-6) return b.frac;
+      return Math.max(0, Math.min(1, a.frac + ((svgX - a.x) / spanX) * (b.frac - a.frac)));
+    }
+  }
+  return 1;
+}
+
+function applyRowCount(rowIndex, rawCount, { cascade = false } = {}) {
+  const layout = rev?.render?.layout;
+  const rows = layout?.rows;
+  const cells = layout?.measures || [];
+  if (!rows) return;
+  const row = rows[rowIndex];
+  if (!row) return;
+  const cellStart = row.cell_start ?? cells.findIndex((m) => m.bar_start >= row.bar_start);
+  if (cellStart < 0) return;
+  const parsed = /^\d+$/.test(String(rawCount).trim()) ? Number(rawCount) : row.count;
+  const remaining = Math.max(1, cells.length - cellStart);
+  const count = Math.max(1, Math.min(remaining, Math.round(parsed || row.count)));
+  if (count === row.count) {
+    renderAllPages();
+    updatePlayhead();
+    return;
+  }
+  pushUndo();
+  const prevBreaks = rev.system_breaks !== null && rev.system_breaks !== undefined
+    ? rev.system_breaks
+    : rows.slice(1).map((r) => r.bar_start);
+  const newEndCell = cellStart + count;
+  const newEndBar = newEndCell < cells.length ? cells[newEndCell].bar_start : rev.bars.length;
+  const kept = new Set(prevBreaks.filter((b) => b > 0 && b <= row.bar_start));
+  if (row.bar_start > 0 && row.bar_start < rev.bars.length) kept.add(row.bar_start);
+  if (cascade) {
+    for (let cPos = newEndCell; cPos < cells.length; cPos += DEFAULT_BARS_PER_ROW) {
+      const brk = cells[cPos]?.bar_start;
+      if (brk > 0 && brk < rev.bars.length) kept.add(brk);
+    }
+  } else {
+    if (newEndBar > 0 && newEndBar < rev.bars.length) kept.add(newEndBar);
+    for (const b of prevBreaks) {
+      if (b > newEndBar && b < rev.bars.length) kept.add(b);
+    }
+  }
+  rev.system_breaks = [...kept].sort((a, b) => a - b);
+  refreshDiffAndSave({ immediate: true });
+}
+
+// MuseScore SVG Page & HUD Rendering -----------------------------------------------------------
+
+const STEP_ORDER = { C: 0, D: 1, E: 2, F: 3, G: 4, A: 5, B: 6 };
+
+function diatonicPos(step, octave) {
+  return Number(octave) * 7 + (STEP_ORDER[step] ?? 0);
+}
+
+function specStaffY(m, spec) {
+  return m.y + (38 - diatonicPos(spec.step, spec.octave)) * (m.h / 8);
+}
+
+function barEventsSig(bar) {
+  if (!bar?.events?.length) return '';
+  return bar.events
+    .map((ev) => `${ev.bar_tick}:${ev.labels.join(',')}:${ev.flam ? 1 : 0}`)
+    .join('|');
+}
+
+function drawOptimisticNotehead(group, cx, cy, sp, spec, isAdded) {
+  if (!isAdded) {
+    const d = sp * 0.34;
+    const sw = Math.max(4, sp * 0.16).toFixed(2);
+    group.append(
+      svgEl('circle', { class: 'hud-opt-del-bg', cx: cx.toFixed(2), cy: cy.toFixed(2), r: (sp * 0.58).toFixed(2) }),
+      svgEl('line', { class: 'hud-opt-del-x', x1: (cx - d).toFixed(2), y1: (cy - d).toFixed(2), x2: (cx + d).toFixed(2), y2: (cy + d).toFixed(2), 'stroke-width': sw, 'stroke-linecap': 'round' }),
+      svgEl('line', { class: 'hud-opt-del-x', x1: (cx + d).toFixed(2), y1: (cy - d).toFixed(2), x2: (cx - d).toFixed(2), y2: (cy + d).toFixed(2), 'stroke-width': sw, 'stroke-linecap': 'round' }),
+    );
+    return;
+  }
+
+  const sw = Math.max(4, sp * 0.16).toFixed(2);
+  const cls = spec.filled === false ? 'hud-opt-add-hollow' : 'hud-opt-add';
+  if (spec.notehead === 'x') {
+    const d = sp * 0.42;
+    group.append(
+      svgEl('line', { class: 'hud-opt-add', x1: (cx - d).toFixed(2), y1: (cy - d).toFixed(2), x2: (cx + d).toFixed(2), y2: (cy + d).toFixed(2), 'stroke-width': sw, 'stroke-linecap': 'round' }),
+      svgEl('line', { class: 'hud-opt-add', x1: (cx + d).toFixed(2), y1: (cy - d).toFixed(2), x2: (cx - d).toFixed(2), y2: (cy + d).toFixed(2), 'stroke-width': sw, 'stroke-linecap': 'round' }),
+    );
+    if (spec.openMark) {
+      group.append(svgEl('circle', { class: 'hud-opt-add-hollow', cx: cx.toFixed(2), cy: (cy - sp * 0.95).toFixed(2), r: (sp * 0.28).toFixed(2), 'stroke-width': Math.max(3, sp * 0.12).toFixed(2) }));
+    }
+  } else if (spec.notehead === 'circle-x') {
+    const r = sp * 0.48;
+    const d = r * 0.65;
+    group.append(
+      svgEl('circle', { class: 'hud-opt-add-hollow', cx: cx.toFixed(2), cy: cy.toFixed(2), r: r.toFixed(2), 'stroke-width': sw }),
+      svgEl('line', { class: 'hud-opt-add', x1: (cx - d).toFixed(2), y1: (cy - d).toFixed(2), x2: (cx + d).toFixed(2), y2: (cy + d).toFixed(2), 'stroke-width': sw }),
+      svgEl('line', { class: 'hud-opt-add', x1: (cx + d).toFixed(2), y1: (cy - d).toFixed(2), x2: (cx - d).toFixed(2), y2: (cy + d).toFixed(2), 'stroke-width': sw }),
+    );
+  } else if (spec.notehead === 'diamond') {
+    const rx = sp * 0.52;
+    const ry = sp * 0.42;
+    group.append(svgEl('polygon', {
+      class: cls,
+      points: `${cx.toFixed(2)},${(cy - ry).toFixed(2)} ${(cx + rx).toFixed(2)},${cy.toFixed(2)} ${cx.toFixed(2)},${(cy + ry).toFixed(2)} ${(cx - rx).toFixed(2)},${cy.toFixed(2)}`,
+      'stroke-width': sw,
+    }));
+  } else if (spec.notehead === 'triangle') {
+    const rx = sp * 0.48;
+    const ry = sp * 0.42;
+    group.append(svgEl('polygon', {
+      class: 'hud-opt-add-hollow',
+      points: `${cx.toFixed(2)},${(cy - ry).toFixed(2)} ${(cx + rx).toFixed(2)},${(cy + ry).toFixed(2)} ${(cx - rx).toFixed(2)},${(cy + ry).toFixed(2)}`,
+      'stroke-width': sw,
+    }));
+  } else if (spec.notehead === 'slash') {
+    const dx = sp * 0.44;
+    const dy = sp * 0.36;
+    group.append(svgEl('line', {
+      class: 'hud-opt-add',
+      x1: (cx - dx).toFixed(2),
+      y1: (cy + dy).toFixed(2),
+      x2: (cx + dx).toFixed(2),
+      y2: (cy - dy).toFixed(2),
+      'stroke-width': Math.max(5, sp * 0.26).toFixed(2),
+      'stroke-linecap': 'round',
+    }));
+  } else {
+    group.append(svgEl('ellipse', {
+      class: cls,
+      cx: cx.toFixed(2),
+      cy: cy.toFixed(2),
+      rx: (sp * 0.54).toFixed(2),
+      ry: (sp * 0.36).toFixed(2),
+      transform: `rotate(-18 ${cx.toFixed(2)} ${cy.toFixed(2)})`,
+      'stroke-width': Math.max(3, sp * 0.1).toFixed(2),
+    }));
+  }
+}
+
+function drawSlotActiveRect(guidesGroup, width, measure, bar, barTick, strokeW) {
+  const dur = Math.max(1, bar?.duration_ticks || 1920);
+  const slotX = fracToX(measure, barTick / dur);
+  const slotW = Math.min(
+    Math.max(width * 0.012, measure.w * 0.055),
+    Math.max(width * 0.009, (measure.w / Math.max(1, activeSubdiv)) * 0.92),
+  );
+  guidesGroup.append(svgEl('rect', {
+    class: 'hud-slot-active',
+    x: (slotX - slotW * 0.5).toFixed(2),
+    y: (measure.y - measure.h * 0.35).toFixed(2),
+    width: slotW.toFixed(2),
+    height: (measure.h * 1.7).toFixed(2),
+    rx: (width * 0.004).toFixed(2),
+    'stroke-width': strokeW.toFixed(2),
+  }));
+}
+
+function renderHudForPage(pageModel) {
+  const { page, width, measures, guidesGroup } = pageModel;
+  guidesGroup.replaceChildren();
+
+  const stepTk = SUBDIV_STEP_TICKS[activeSubdiv] || 120;
+  const guideStrokeW = Math.max(4, width * 0.0009);
+  for (const m of measures) {
+    if (m.is_multirest) continue;
+    const bar = rev?.bars?.[m.bar_start];
+    const dur = Math.max(1, bar?.duration_ticks || 1920);
+    const beatTk = Math.max(1, bar?.beat_ticks || 480);
+    for (let tk = 0; tk < dur; tk += stepTk) {
+      const gx = fracToX(m, tk / dur);
+      const isBeat = tk % beatTk === 0;
+      const cls = isBeat
+        ? 'hud-slot-guide hud-slot-beat'
+        : (activeSubdiv === 32 && tk % 120 !== 0)
+          ? 'hud-slot-guide hud-slot-fine'
+          : 'hud-slot-guide';
+      guidesGroup.append(svgEl('line', {
+        class: cls,
+        x1: gx.toFixed(2),
+        y1: (m.y - m.h * 0.25).toFixed(2),
+        x2: gx.toFixed(2),
+        y2: (m.y + m.h * 1.25).toFixed(2),
+        'stroke-width': (isBeat ? guideStrokeW * 1.15 : guideStrokeW).toFixed(2),
+      }));
+    }
+  }
+
+  if (renderedBarsSnapshot && rev?.bars) {
+    for (const m of measures) {
+      if (m.is_multirest) {
+        let mrChanged = false;
+        for (let b = m.bar_start; b < m.bar_end; b += 1) {
+          if (barEventsSig(rev.bars[b]) !== barEventsSig(renderedBarsSnapshot[b])) {
+            mrChanged = true;
+            break;
+          }
+        }
+        if (mrChanged) {
+          guidesGroup.append(svgEl('rect', {
+            class: 'hud-opt-mr',
+            x: m.x.toFixed(2),
+            y: (m.y - m.h * 0.25).toFixed(2),
+            width: m.w.toFixed(2),
+            height: (m.h * 1.5).toFixed(2),
+            rx: (width * 0.004).toFixed(2),
+            'stroke-width': guideStrokeW.toFixed(2),
+          }));
+        }
+        continue;
+      }
+
+      const curBar = rev.bars[m.bar_start];
+      const renBar = renderedBarsSnapshot[m.bar_start];
+      if (!curBar || !renBar || barEventsSig(curBar) === barEventsSig(renBar)) continue;
+
+      const dur = Math.max(1, curBar.duration_ticks || 1920);
+      const sp = m.h / 4;
+      const byTick = new Map();
+      for (const ev of renBar.events || []) {
+        byTick.set(ev.bar_tick, { ren: ev, cur: null });
+      }
+      for (const ev of curBar.events || []) {
+        const entry = byTick.get(ev.bar_tick);
+        if (entry) entry.cur = ev;
+        else byTick.set(ev.bar_tick, { ren: null, cur: ev });
+      }
+      for (const [tick, { ren, cur }] of byTick.entries()) {
+        const renSet = new Set(ren?.labels || []);
+        const curSet = new Set(cur?.labels || []);
+        const cx = fracToX(m, tick / dur);
+        for (const lbl of renSet) {
+          if (!curSet.has(lbl)) {
+            const spec = kitById[lbl];
+            if (spec) drawOptimisticNotehead(guidesGroup, cx, specStaffY(m, spec), sp, spec, false);
+          }
+        }
+        for (const lbl of curSet) {
+          if (!renSet.has(lbl)) {
+            const spec = kitById[lbl];
+            if (spec) drawOptimisticNotehead(guidesGroup, cx, specStaffY(m, spec), sp, spec, true);
+          }
+        }
+        if (cur?.flam && !(ren?.flam)) {
+          const flamLbl = cur.labels.find((l) => kitById[l]?.allowFlam);
+          const flamSpec = flamLbl ? kitById[flamLbl] : null;
+          if (flamSpec) {
+            guidesGroup.append(svgEl('circle', {
+              class: 'hud-opt-add',
+              cx: (cx - sp * 0.9).toFixed(2),
+              cy: specStaffY(m, flamSpec).toFixed(2),
+              r: (sp * 0.24).toFixed(2),
+            }));
+          }
+        }
+      }
+    }
+  }
+
+  const strokeW = Math.max(4, width * 0.0012);
+  if (marqueeDrag?.active) {
+    for (const hit of marqueeDrag.previewOnsets || []) {
+      const m = measureByBar[hit.barIndex];
+      if (!m || m.page !== page || m.is_multirest) continue;
+      drawSlotActiveRect(guidesGroup, width, m, rev.bars[hit.barIndex], hit.bar_tick, strokeW);
+    }
+  } else if (!isPlaying() && selectedOnsets.length >= 2) {
+    for (const hit of selectedOnsets) {
+      const m = measureByBar[hit.barIndex];
+      if (!m || m.page !== page || m.is_multirest) continue;
+      drawSlotActiveRect(guidesGroup, width, m, rev.bars[hit.barIndex], hit.bar_tick, strokeW);
+    }
+  } else if (selected && !isPlaying()) {
+    const selMeasure = measureByBar[selected.barIndex];
+    if (selMeasure && selMeasure.page === page) {
+      const bar = rev.bars[selected.barIndex];
+      if (selMeasure.is_multirest) {
+        guidesGroup.append(svgEl('rect', {
+          class: 'hud-slot-active',
+          x: selMeasure.x.toFixed(2),
+          y: (selMeasure.y - selMeasure.h * 0.35).toFixed(2),
+          width: selMeasure.w.toFixed(2),
+          height: (selMeasure.h * 1.7).toFixed(2),
+          rx: (width * 0.004).toFixed(2),
+          'stroke-width': strokeW.toFixed(2),
+        }));
+      } else {
+        drawSlotActiveRect(guidesGroup, width, selMeasure, bar, selected.bar_tick, strokeW);
+      }
+    }
+  }
+}
+
+function renderHudOverlays() {
+  for (const pm of pageModels) renderHudForPage(pm);
+}
+
+function commitHeaderEdit(field, rawValue) {
+  if (!rev) return;
+  const cleaned = String(rawValue || '').trim().replace(/\s+/g, ' ').slice(0, 160);
+  const nextVal = field === 'title' ? (cleaned || rev.original_title || 'Untitled') : cleaned;
+  const curVal = field === 'title' ? (rev.title || '') : (rev.byline || '');
+  if (nextVal === curVal) return;
+  pushUndo();
+  rev[field] = nextVal;
+  renderControls();
+  refreshDiffAndSave({ immediate: true });
+}
+
+function bindDashedInputMouse(inp, { selectOnFocus = false } = {}) {
+  inp.addEventListener('click', (e) => {
+    e.stopPropagation();
+  });
+  if (!selectOnFocus) return;
+  let mouseDownUnfocused = false;
+  inp.addEventListener('mousedown', () => {
+    mouseDownUnfocused = document.activeElement !== inp;
+  });
+  inp.addEventListener('focus', () => {
+    if (mouseDownUnfocused || !inp.matches(':active')) inp.select();
+  });
+  inp.addEventListener('mouseup', (e) => {
+    if (!mouseDownUnfocused) return;
+    mouseDownUnfocused = false;
+    e.preventDefault();
+  });
+}
+
+function appendHeaderInputs(overlay, p, header) {
+  const specs = [
+    {
+      field: 'title',
+      box: header.title,
+      cls: 'sheet-header-input sheet-title-input',
+      value: rev.title || '',
+      placeholder: t('titlePlaceholder'),
+      aria: t('titleAria'),
+    },
+    {
+      field: 'byline',
+      box: header.byline,
+      cls: 'sheet-header-input sheet-byline-input',
+      value: rev.byline || '',
+      placeholder: t('bylinePlaceholder'),
+      aria: t('bylineAria'),
+    },
+  ];
+  for (const s of specs) {
+    if (!s.box) continue;
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.className = s.cls;
+    inp.value = s.value;
+    inp.placeholder = s.placeholder;
+    inp.maxLength = 160;
+    inp.spellcheck = false;
+    inp.autocomplete = 'off';
+    inp.dataset.headerField = s.field;
+    inp.setAttribute('aria-label', s.aria);
+    inp.style.left = `${((s.box.x / p.width) * 100).toFixed(3)}%`;
+    inp.style.top = `${((s.box.y / p.height) * 100).toFixed(3)}%`;
+    inp.style.width = `${((s.box.w / p.width) * 100).toFixed(3)}%`;
+    inp.style.height = `${((s.box.h / p.height) * 100).toFixed(3)}%`;
+    bindDashedInputMouse(inp);
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        commitHeaderEdit(s.field, inp.value);
+        inp.blur();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        inp.value = rev[s.field] || '';
+        inp.blur();
+      }
+    });
+    inp.addEventListener('blur', () => {
+      if (!inp.isConnected) return;
+      commitHeaderEdit(s.field, inp.value);
+      inp.value = rev[s.field] || '';
+    });
+    overlay.append(inp);
+  }
+}
+
+function renderAllPages() {
+  const layout = rev?.render?.layout;
+  const ver = rev?.render?.version || '';
+  if (!layout?.pages?.length) return;
+
+  rebuildMeasureMap();
+  const viewer = $('pages').parentElement;
+  const prevScroll = viewer ? viewer.scrollTop : 0;
+
+  const firstPage = layout.pages[0];
+  document.documentElement.style.setProperty(
+    '--page-ratio',
+    String((firstPage.height / firstPage.width).toFixed(6)),
+  );
+
+  const host = $('pages');
+  host.replaceChildren();
+  pageModels = [];
+  activePlayhead = { pageNum: -1, line: null };
+
+  for (const p of layout.pages) {
+    const sheet = document.createElement('div');
+    sheet.className = 'sheet';
+    sheet.style.height = `calc(840px * ${(p.height / p.width).toFixed(6)} * var(--zoom))`;
+
+    const img = document.createElement('img');
+    img.className = 'sheet-img';
+    img.alt = `Page ${p.page}`;
+    img.src = pageSvgUrl(p.page, ver);
+    img.draggable = false;
+
+    const hud = svgEl('svg', {
+      class: 'sheet-hud',
+      viewBox: `0 0 ${p.width} ${p.height}`,
+      preserveAspectRatio: 'none',
+    });
+
+    const pMeasures = (layout.measures || []).filter((m) => m.page === p.page);
+    const guidesGroup = svgEl('g', { class: 'hud-guides' });
+    const hitsGroup = svgEl('g', { class: 'hud-hits' });
+    for (const m of pMeasures) {
+      const hit = svgEl('rect', {
+        class: 'hud-measure-hit',
+        x: m.x.toFixed(2),
+        y: (m.y - m.h * 0.35).toFixed(2),
+        width: m.w.toFixed(2),
+        height: (m.h * 1.7).toFixed(2),
+      });
+      hit.addEventListener('click', (event) => handleMeasureClick(event, m, hud));
+      hit.addEventListener('dblclick', (event) => handleMeasureDblClick(event, m, hud));
+      hitsGroup.append(hit);
+    }
+
+    const playLine = svgEl('rect', {
+      class: 'hud-playhead',
+      visibility: 'hidden',
+      rx: (p.width * 0.0035).toFixed(2),
+      'stroke-width': Math.max(4, p.width * 0.0012).toFixed(2),
+    });
+    hud.append(guidesGroup, hitsGroup, playLine);
+
+    const overlay = document.createElement('div');
+    overlay.className = 'sheet-overlay';
+    if (p.page === 1 && layout.header) {
+      appendHeaderInputs(overlay, p, layout.header);
+    }
+    const pRows = (layout.rows || []).filter((r) => r.page === p.page);
+    for (const row of pRows) {
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.inputMode = 'numeric';
+      inp.className = 'row-bars-input';
+      inp.value = String(row.count);
+      inp.setAttribute('aria-label', `Row ${row.row_index + 1} bars`);
+      const leftPct = Math.min(94.8, (row.right_x / p.width) * 100 + 0.7);
+      const topPct = ((row.y + row.h * 0.5) / p.height) * 100;
+      inp.style.left = `${leftPct.toFixed(3)}%`;
+      inp.style.top = `${topPct.toFixed(3)}%`;
+      inp.style.width = '3.6%';
+      inp.title = 'Enter：仅改本行（保留后续断行）｜ Shift+Enter：后文按 4 小节重排';
+      let enterCommitted = false;
+      bindDashedInputMouse(inp, { selectOnFocus: true });
+      inp.addEventListener('input', () => { enterCommitted = false; });
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          enterCommitted = true;
+          applyRowCount(row.row_index, inp.value, { cascade: e.shiftKey });
+        }
+      });
+      inp.addEventListener('change', () => {
+        if (enterCommitted) {
+          enterCommitted = false;
+          return;
+        }
+        if (inp.isConnected) applyRowCount(row.row_index, inp.value, { cascade: false });
+      });
+      overlay.append(inp);
+    }
+
+    sheet.append(img, hud, overlay);
+    host.append(sheet);
+
+    const model = {
+      page: p.page,
+      width: p.width,
+      height: p.height,
+      sheet,
+      img,
+      hud,
+      measures: pMeasures,
+      guidesGroup,
+      playLine,
+    };
+    renderHudForPage(model);
+    pageModels.push(model);
+  }
+
+  if (viewer && prevScroll > 0) viewer.scrollTop = prevScroll;
+}
+
+function updatePlayhead() {
+  if (!rev || !pageModels.length) return;
+  if (!isPlaying() && selected) {
+    if (activePlayhead.line) activePlayhead.line.setAttribute('visibility', 'hidden');
+    return;
+  }
+  const tCur = activeAudio().currentTime || 0;
+  const { barIndex: activeIdx, barFrac } = findBarAtTime(tCur);
+  const m = measureByBar[activeIdx];
+  if (!m) {
+    if (activePlayhead.line) activePlayhead.line.setAttribute('visibility', 'hidden');
+    return;
+  }
+  if (activePlayhead.line && activePlayhead.pageNum !== m.page) {
+    activePlayhead.line.setAttribute('visibility', 'hidden');
+  }
+  const pm = pageModels.find((p) => p.page === m.page);
+  if (!pm?.playLine) return;
+
+  let cx = m.x;
+  let cw = m.w;
+  if (!m.is_multirest && m.segments?.length) {
+    let activeSeg = m.segments[0];
+    for (const seg of m.segments) {
+      if (seg.frac <= barFrac + 1e-4) activeSeg = seg;
+      else break;
+    }
+    const pad = pm.width * 0.0035;
+    const rawW = activeSeg.w > 0 ? activeSeg.w : pm.width * 0.011;
+    cw = Math.max(pm.width * 0.012, rawW) + pad * 2;
+    cx = Math.max(m.x, Math.min(m.x + m.w - cw, activeSeg.x + rawW * 0.5 - cw * 0.5));
+  } else {
+    const pad = pm.width * 0.004;
+    cx = m.x + pad;
+    cw = Math.max(pm.width * 0.02, m.w - pad * 2);
+  }
+  pm.playLine.setAttribute('x', cx.toFixed(2));
+  pm.playLine.setAttribute('y', (m.y - m.h * 0.55).toFixed(2));
+  pm.playLine.setAttribute('width', cw.toFixed(2));
+  pm.playLine.setAttribute('height', (m.h * 2.1).toFixed(2));
+  pm.playLine.setAttribute('visibility', 'visible');
+  activePlayhead = { pageNum: m.page, line: pm.playLine };
+}
+
+// Click Handling & Drum Panel ------------------------------------------------------------------
+
+function clientToSvgX(svg, clientX, clientY) {
+  const pt = svg.createSVGPoint();
+  pt.x = clientX;
+  pt.y = clientY;
+  const mat = svg.getScreenCTM();
+  if (!mat) return 0;
+  return pt.matrixTransform(mat.inverse()).x;
+}
+
+function resolveMeasureClick(event, measure, hudSvg) {
+  const svgX = clientToSvgX(hudSvg, event.clientX, event.clientY);
+  const frac = xToFrac(measure, svgX);
+
+  if (measure.is_multirest) {
+    const count = Math.max(1, measure.bar_end - measure.bar_start);
+    const offset = Math.min(count - 1, Math.max(0, Math.floor(frac * count)));
+    return {
+      barIndex: measure.bar_start + offset,
+      bar_tick: 0,
+      multirest: { start: measure.bar_start, end: measure.bar_end },
+    };
+  }
+
+  const barIndex = measure.bar_start;
+  const bar = rev.bars[barIndex];
+  if (!bar) return null;
+
+  const pm = pageModels.find((p) => p.page === measure.page);
+  const hitThresh = Math.min(
+    Math.max(55, (pm?.width || 9921) * 0.011),
+    Math.max(14, (measure.w / Math.max(1, activeSubdiv)) * 0.42),
+  );
+  let chosenTick = null;
+  let bestDist = Infinity;
+  for (const col of bar.events) {
+    const exX = fracToX(measure, col.bar_tick / Math.max(1, bar.duration_ticks));
+    const dist = Math.abs(exX - svgX);
+    if (dist < hitThresh && dist < bestDist) {
+      bestDist = dist;
+      chosenTick = col.bar_tick;
+    }
+  }
+  if (chosenTick === null) {
+    const tickFloat = frac * bar.duration_ticks;
+    const stepTk = SUBDIV_STEP_TICKS[activeSubdiv] || 120;
+    const maxSlot = Math.max(0, Math.floor((bar.duration_ticks - 1) / stepTk));
+    const slot = Math.max(0, Math.min(maxSlot, Math.round(tickFloat / stepTk)));
+    chosenTick = slot * stepTk;
+  }
+
+  return { barIndex, bar_tick: chosenTick, multirest: null };
+}
+
+function ensureSlotVisible(barIndex) {
+  const viewer = $('viewer');
+  const m = measureByBar[barIndex];
+  const pm = m ? pageModels.find((p) => p.page === m.page) : null;
+  if (!viewer || !m || !pm?.sheet) return;
+  const vRect = viewer.getBoundingClientRect();
+  const sRect = pm.sheet.getBoundingClientRect();
+  const scaleY = sRect.height / Math.max(1, pm.height);
+  const slotTop = sRect.top + (m.y - m.h * 0.5) * scaleY;
+  const slotBot = sRect.top + (m.y + m.h * 1.5) * scaleY;
+  if (slotTop < vRect.top + 16) {
+    viewer.scrollTo({ top: Math.max(0, viewer.scrollTop + slotTop - vRect.top - 48), behavior: 'smooth' });
+  } else if (slotBot > vRect.bottom - 16) {
+    viewer.scrollTo({ top: viewer.scrollTop + slotBot - vRect.bottom + 48, behavior: 'smooth' });
+  }
+}
+
+function clearMultiSelection() {
+  selectedOnsets = [];
+}
+
+function pruneSelectedOnsets() {
+  if (!rev?.bars?.length || !selectedOnsets.length) {
+    selectedOnsets = [];
+    return;
+  }
+  const seen = new Set();
+  const next = [];
+  for (const item of selectedOnsets) {
+    const bar = rev.bars[item.barIndex];
+    const col = bar?.events?.find((c) => c.bar_tick === item.bar_tick);
+    if (!col?.labels?.length) continue;
+    const key = `${item.barIndex}:${item.bar_tick}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    next.push({ barIndex: item.barIndex, bar_tick: item.bar_tick });
+  }
+  next.sort((a, b) => a.barIndex - b.barIndex || a.bar_tick - b.bar_tick);
+  if (next.length === 1) {
+    const only = next[0];
+    const m = measureByBar[only.barIndex];
+    selected = {
+      barIndex: only.barIndex,
+      bar_tick: only.bar_tick,
+      multirest: m?.is_multirest ? { start: m.bar_start, end: m.bar_end } : null,
+    };
+    selectedOnsets = [];
+    return;
+  }
+  selectedOnsets = next;
+  if (next.length >= 2) {
+    selected = { barIndex: next[0].barIndex, bar_tick: next[0].bar_tick, multirest: null };
+  }
+}
+
+function getSelectedOnsetCols() {
+  pruneSelectedOnsets();
+  const cols = [];
+  for (const item of selectedOnsets) {
+    const bar = rev.bars[item.barIndex];
+    const col = bar?.events?.find((c) => c.bar_tick === item.bar_tick);
+    if (bar && col?.labels?.length) {
+      cols.push({ bar, col, barIndex: item.barIndex, bar_tick: item.bar_tick });
+    }
+  }
+  return cols;
+}
+
+function commonLabelsForCols(cols) {
+  if (!cols.length) return new Set();
+  const common = new Set(cols[0].col.labels || []);
+  for (let i = 1; i < cols.length; i += 1) {
+    const cur = new Set(cols[i].col.labels || []);
+    for (const lbl of common) {
+      if (!cur.has(lbl)) common.delete(lbl);
+    }
+  }
+  return common;
+}
+
+function collectOnsetsInViewerRect(minX, minY, maxX, maxY) {
+  const viewer = $('viewer');
+  if (!viewer || !rev?.bars?.length || !pageModels.length) return [];
+  const vRect = viewer.getBoundingClientRect();
+  const originLeft = vRect.left + viewer.clientLeft - viewer.scrollLeft;
+  const originTop = vRect.top + viewer.clientTop - viewer.scrollTop;
+
+  const seen = new Set();
+  const found = [];
+  for (const pm of pageModels) {
+    if (!pm.sheet || !pm.measures?.length) continue;
+    const sRect = pm.sheet.getBoundingClientRect();
+    const sx0 = sRect.left - originLeft;
+    const sy0 = sRect.top - originTop;
+    const sx1 = sx0 + sRect.width;
+    const sy1 = sy0 + sRect.height;
+    if (maxX < sx0 || minX > sx1 || maxY < sy0 || minY > sy1) continue;
+
+    const scaleX = pm.width / Math.max(1, sRect.width);
+    const scaleY = pm.height / Math.max(1, sRect.height);
+    const svgMinX = (minX - sx0) * scaleX;
+    const svgMaxX = (maxX - sx0) * scaleX;
+    const svgMinY = (minY - sy0) * scaleY;
+    const svgMaxY = (maxY - sy0) * scaleY;
+
+    for (const m of pm.measures) {
+      if (m.is_multirest) continue;
+      if (svgMaxX < m.x || svgMinX > m.x + m.w) continue;
+      if (svgMaxY < m.y - m.h * 0.45 || svgMinY > m.y + m.h * 1.45) continue;
+
+      const bar = rev.bars[m.bar_start];
+      if (!bar?.events?.length) continue;
+      const dur = Math.max(1, bar.duration_ticks || 1920);
+      const halfW = Math.min(
+        Math.max(pm.width * 0.006, m.w * 0.024),
+        Math.max(pm.width * 0.004, (m.w / Math.max(1, activeSubdiv)) * 0.42),
+      );
+      const yTop = m.y - m.h * 0.35;
+      const yBot = m.y + m.h * 1.35;
+      if (svgMaxY < yTop || svgMinY > yBot) continue;
+
+      for (const col of bar.events) {
+        if (!col.labels?.length) continue;
+        const cx = fracToX(m, col.bar_tick / dur);
+        if (svgMaxX < cx - halfW || svgMinX > cx + halfW) continue;
+        const key = `${m.bar_start}:${col.bar_tick}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        found.push({ barIndex: m.bar_start, bar_tick: col.bar_tick });
+      }
+    }
+  }
+  found.sort((a, b) => a.barIndex - b.barIndex || a.bar_tick - b.bar_tick);
+  return found;
+}
+
+function selectSlot(barIndex, barTick, { scroll = false } = {}) {
+  if (!rev?.bars?.length) return;
+  clearMultiSelection();
+  const idx = Math.max(0, Math.min(rev.bars.length - 1, barIndex));
+  const bar = rev.bars[idx];
+  const maxTick = Math.max(0, (bar?.duration_ticks || 1920) - 1);
+  const clampedTick = Math.max(0, Math.min(maxTick, barTick));
+  const m = measureByBar[idx];
+  selected = {
+    barIndex: idx,
+    bar_tick: clampedTick,
+    multirest: m?.is_multirest ? { start: m.bar_start, end: m.bar_end } : null,
+  };
+  seekAudioOnly(slotToSeconds(idx, clampedTick));
+  renderHudOverlays();
+  updatePlayhead();
+  renderDrumStrip();
+  if (scroll) ensureSlotVisible(idx);
+}
+
+function handleMeasureClick(event, measure, hudSvg) {
+  event.stopPropagation();
+  if (suppressNextClick) return;
+  const slot = resolveMeasureClick(event, measure, hudSvg);
+  if (!slot) return;
+  clearMultiSelection();
+  if (isPlaying()) {
+    selected = slot;
+    playAt(slotToSeconds(slot.barIndex, slot.bar_tick));
+  } else {
+    selectSlot(slot.barIndex, slot.bar_tick);
+  }
+}
+
+function handleMeasureDblClick(event, measure, hudSvg) {
+  event.preventDefault();
+  event.stopPropagation();
+  clearMultiSelection();
+  const slot = resolveMeasureClick(event, measure, hudSvg);
+  if (!slot) return;
+  selected = slot;
+  playAt(slotToSeconds(slot.barIndex, slot.bar_tick));
+}
+
+function ensureEditSelection() {
+  if (!rev?.bars?.length) return null;
+  if (isPlaying()) {
+    const tCur = activeAudio().currentTime || 0;
+    selected = resolveLiveSlot(tCur);
+    stopPlayLoop();
+    skipPauseSnap = true;
+    activeAudio().pause();
+  } else if (!selected) {
+    const m = measureByBar[0];
+    selected = {
+      barIndex: 0,
+      bar_tick: 0,
+      multirest: m?.is_multirest ? { start: m.bar_start, end: m.bar_end } : null,
+    };
+  }
+  return selected;
+}
+
+function stepSelection(dir, { jumpToEvent = false } = {}) {
+  if (!rev?.bars?.length) return;
+  if (isPlaying()) {
+    const tCur = activeAudio().currentTime || 0;
+    selected = resolveLiveSlot(tCur);
+    stopPlayLoop();
+    skipPauseSnap = true;
+    activeAudio().pause();
+  }
+  if (!selected) {
+    selectSlot(0, 0, { scroll: true });
+    return;
+  }
+
+  if (jumpToEvent) {
+    const curBar = rev.bars[selected.barIndex];
+    if (dir > 0) {
+      const nextSame = (curBar?.events || []).find((ev) => ev.bar_tick > selected.bar_tick);
+      if (nextSame) {
+        selectSlot(selected.barIndex, nextSame.bar_tick, { scroll: true });
+        return;
+      }
+      for (let b = selected.barIndex + 1; b < rev.bars.length; b += 1) {
+        if (rev.bars[b].events?.length) {
+          selectSlot(b, rev.bars[b].events[0].bar_tick, { scroll: true });
+          return;
+        }
+      }
+    } else {
+      const curEvs = curBar?.events || [];
+      for (let i = curEvs.length - 1; i >= 0; i -= 1) {
+        if (curEvs[i].bar_tick < selected.bar_tick) {
+          selectSlot(selected.barIndex, curEvs[i].bar_tick, { scroll: true });
+          return;
+        }
+      }
+      for (let b = selected.barIndex - 1; b >= 0; b -= 1) {
+        const evs = rev.bars[b].events;
+        if (evs?.length) {
+          selectSlot(b, evs[evs.length - 1].bar_tick, { scroll: true });
+          return;
+        }
+      }
+    }
+    return;
+  }
+
+  const stepTk = SUBDIV_STEP_TICKS[activeSubdiv] || 120;
+  const bar = rev.bars[selected.barIndex];
+  const dur = Math.max(1, bar?.duration_ticks || 1920);
+  const nextTick = dir > 0
+    ? (Math.floor(selected.bar_tick / stepTk) + 1) * stepTk
+    : (Math.ceil(selected.bar_tick / stepTk) - 1) * stepTk;
+
+  if (nextTick >= dur) {
+    if (selected.barIndex + 1 < rev.bars.length) {
+      selectSlot(selected.barIndex + 1, 0, { scroll: true });
+    }
+  } else if (nextTick < 0) {
+    if (selected.barIndex > 0) {
+      const prevBar = rev.bars[selected.barIndex - 1];
+      const prevDur = Math.max(1, prevBar?.duration_ticks || 1920);
+      const lastSlot = Math.max(0, Math.floor((prevDur - 1) / stepTk)) * stepTk;
+      selectSlot(selected.barIndex - 1, lastSlot, { scroll: true });
+    }
+  } else {
+    selectSlot(selected.barIndex, nextTick, { scroll: true });
+  }
+}
+
+function findSelectedCol() {
+  if (!selected || !rev) return null;
+  const bar = rev.bars[selected.barIndex];
+  if (!bar) return null;
+  return bar.events.find((col) => col.bar_tick === selected.bar_tick) || null;
+}
+
+function toggleLabelAtSelection(labelId) {
+  if (!ensureEditSelection()) return;
+  const multiCols = getSelectedOnsetCols();
+  if (multiCols.length >= 2) {
+    const common = commonLabelsForCols(multiCols);
+    const removing = common.has(labelId);
+    const conflicts = new Set(mutexMap[labelId] || []);
+    pushUndo();
+    for (const { bar, col } of multiCols) {
+      if (removing) {
+        col.labels = col.labels.filter((l) => l !== labelId);
+      } else if (!col.labels.includes(labelId)) {
+        col.labels = [...col.labels.filter((l) => !conflicts.has(l)), labelId]
+          .sort((a, b) => (kitOrder[a] ?? 999) - (kitOrder[b] ?? 999));
+      }
+      if (!col.labels.length) {
+        bar.events = bar.events.filter((c) => c !== col);
+      } else if (!col.labels.some((l) => kitById[l]?.allowFlam)) {
+        col.flam = false;
+      }
+    }
+    pruneSelectedOnsets();
+    renderDrumStrip();
+    updatePlayUi();
+    updatePlayhead();
+    refreshDiffAndSave();
+    return;
+  }
+
+  const bar = rev.bars[selected.barIndex];
+  if (!bar) return;
+  pushUndo();
+  let col = bar.events.find((c) => c.bar_tick === selected.bar_tick);
+  if (!col) {
+    bar.subdivision = activeSubdiv;
+    col = {
+      id: `h-${selected.barIndex}-${selected.bar_tick}-${nextHumanSeq++}`,
+      bar_tick: selected.bar_tick,
+      labels: [labelId],
+      flam: false,
+      velocity: 100,
+      origin: 'human',
+      source_time_seconds: null,
+      grid_time_seconds: null,
+    };
+    bar.events.push(col);
+    bar.events.sort((a, b) => a.bar_tick - b.bar_tick);
+  } else {
+    const idx = col.labels.indexOf(labelId);
+    if (idx >= 0) {
+      col.labels = col.labels.filter((l) => l !== labelId);
+    } else {
+      const conflicts = new Set(mutexMap[labelId] || []);
+      col.labels = [...col.labels.filter((l) => !conflicts.has(l)), labelId]
+        .sort((a, b) => (kitOrder[a] ?? 999) - (kitOrder[b] ?? 999));
+    }
+    if (!col.labels.length) {
+      bar.events = bar.events.filter((c) => c !== col);
+    } else if (!col.labels.some((l) => kitById[l]?.allowFlam)) {
+      col.flam = false;
+    }
+  }
+  renderDrumStrip();
+  updatePlayUi();
+  updatePlayhead();
+  refreshDiffAndSave();
+}
+
+function rebuildDrumStripButtons() {
+  if (!rev?.kit) return;
+  drumBtnById = new Map();
+  coreKitIds = [];
+
+  const coreHost = $('drum-core');
+  const coreBtns = [];
+
+  let coreIdx = 0;
+  for (const spec of rev.kit) {
+    if (spec.group !== 'core') continue;
+    const name = lang === 'zh' ? spec.zh : spec.en;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'drum-pill';
+    btn.dataset.drumId = spec.id;
+
+    const labelSpan = document.createElement('span');
+    labelSpan.textContent = name;
+    btn.append(labelSpan);
+
+    coreIdx += 1;
+    coreKitIds.push(spec.id);
+    if (coreIdx <= 10) {
+      const keyLabel = coreIdx === 10 ? '0' : String(coreIdx);
+      const keySpan = document.createElement('span');
+      keySpan.className = 'drum-key';
+      keySpan.textContent = keyLabel;
+      btn.append(keySpan);
+      btn.title = t('drumKeyTip', name, keyLabel);
+    } else {
+      btn.title = name;
+    }
+
+    btn.addEventListener('click', () => toggleLabelAtSelection(spec.id));
+    drumBtnById.set(spec.id, btn);
+    coreBtns.push(btn);
+  }
+
+  coreHost.replaceChildren(...coreBtns);
+}
+
+function renderDrumStrip() {
+  const strip = $('drum-strip');
+  if (!strip || !rev?.bars?.length) return;
+  strip.setAttribute('aria-label', t('drumStripAria'));
+
+  const flamBtn = $('drum-flam-btn');
+  const clearBtn = $('drum-clear-btn');
+  flamBtn.textContent = t('flamShort');
+  flamBtn.title = t('flamTip');
+  clearBtn.textContent = t('clearShort');
+  clearBtn.title = t('clearTip');
+
+  if (isPlaying()) {
+    strip.classList.add('is-playing');
+    flamBtn.disabled = false;
+    flamBtn.setAttribute('aria-pressed', 'false');
+    clearBtn.disabled = false;
+    updateLiveMonitor();
+    return;
+  }
+
+  strip.classList.remove('is-playing');
+  const multiCols = getSelectedOnsetCols();
+  const slotEl = $('drum-slot-label');
+  if (multiCols.length >= 2) {
+    slotEl.textContent = t('multiChoice', multiCols.length);
+    slotEl.title = t('multiNavTip');
+    const commonLabels = commonLabelsForCols(multiCols);
+    for (const [id, btn] of drumBtnById.entries()) {
+      btn.classList.remove('is-live');
+      btn.classList.toggle('is-on', commonLabels.has(id));
+    }
+    const flamEligible = multiCols.filter(({ col }) => col.labels.some((l) => kitById[l]?.allowFlam));
+    const allFlamOn = flamEligible.length > 0 && flamEligible.every(({ col }) => Boolean(col.flam));
+    flamBtn.classList.remove('is-live');
+    flamBtn.classList.toggle('is-on', allFlamOn);
+    flamBtn.setAttribute('aria-pressed', String(allFlamOn));
+    flamBtn.disabled = flamEligible.length === 0;
+    clearBtn.disabled = false;
+    return;
+  }
+
+  if (!selected) {
+    const m = measureByBar[0];
+    selected = {
+      barIndex: 0,
+      bar_tick: 0,
+      multirest: m?.is_multirest ? { start: m.bar_start, end: m.bar_end } : null,
+    };
+  }
+  const bar = rev.bars[selected.barIndex] || rev.bars[0];
+  const col = findSelectedCol();
+  slotEl.textContent = t('barChoice', bar.bar_number);
+  slotEl.title = t('slotNavTip');
+
+  const activeLabels = new Set(col ? col.labels : []);
+  for (const [id, btn] of drumBtnById.entries()) {
+    btn.classList.remove('is-live');
+    btn.classList.toggle('is-on', activeLabels.has(id));
+  }
+
+  const allowFlam = Boolean(col && col.labels.some((l) => kitById[l]?.allowFlam));
+  const flamOn = Boolean(col?.flam);
+  flamBtn.classList.remove('is-live');
+  flamBtn.classList.toggle('is-on', flamOn);
+  flamBtn.setAttribute('aria-pressed', String(flamOn));
+  flamBtn.disabled = !col || !allowFlam;
+  clearBtn.disabled = !col;
+}
+
+const SUN_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+const MOON_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+
+function effectiveTheme() {
+  return themePref === 'light' || themePref === 'dark'
+    ? themePref
+    : (themeQuery?.matches ? 'dark' : 'light');
+}
+
+function renderThemeBtn() {
+  const btn = $('theme-btn');
+  if (!btn) return;
+  const isDark = effectiveTheme() === 'dark';
+  btn.innerHTML = isDark ? SUN_ICON : MOON_ICON;
+  const tip = isDark ? t('themeLightTip') : t('themeDarkTip');
+  btn.title = tip;
+  btn.setAttribute('aria-label', tip);
+}
+
+function applyTheme(nextPref, { persist = false } = {}) {
+  themePref = nextPref === 'light' || nextPref === 'dark' ? nextPref : null;
+  if (themePref) {
+    document.documentElement.dataset.theme = themePref;
+    if (persist) store.set('theme', themePref);
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
+  renderThemeBtn();
+}
+
+function toggleTheme() {
+  applyTheme(effectiveTheme() === 'dark' ? 'light' : 'dark', { persist: true });
+}
+
+function renderControls() {
+  if (!rev) return;
+  $('song-title').textContent = rev.title || rev.name || '';
+  document.title = `${rev.title || rev.name || 'Revise'} · AutoDrum`;
+  $('track-mix').textContent = t('mix');
+  $('track-drums').textContent = t('drums');
+  $('track-mix').hidden = !rev.audio.mix;
+  $('track-mix').classList.toggle('is-active', activeTrack === 'mix');
+  $('track-drums').classList.toggle('is-active', activeTrack === 'drums');
+  for (const btn of document.querySelectorAll('#speed-seg button')) {
+    btn.classList.toggle('is-active', Number(btn.dataset.speed) === playbackRate);
+  }
+  $('zoom-overview').textContent = t('overview');
+  for (const btn of document.querySelectorAll('#subdiv-seg button')) {
+    const sv = Number(btn.dataset.subdiv);
+    btn.textContent = t('subdivLabels')[sv] || String(sv);
+    btn.title = t('subdivTips')[sv] || '';
+    btn.classList.toggle('is-active', sv === activeSubdiv);
+  }
+  $('undo-btn').textContent = t('undo');
+  $('redo-btn').textContent = t('redo');
+  $('reset-breaks-btn').textContent = t('resetBreaks');
+  $('export-btn').textContent = t('exportBtn');
+  $('lang-btn').textContent = lang === 'zh' ? 'EN' : '中文';
+  renderThemeBtn();
+  if (!$('export-modal').hidden) renderExportModalLabels();
+  const titleInp = document.querySelector('.sheet-title-input');
+  if (titleInp && document.activeElement !== titleInp) {
+    titleInp.value = rev.title || '';
+    titleInp.placeholder = t('titlePlaceholder');
+    titleInp.setAttribute('aria-label', t('titleAria'));
+  }
+  const bylineInp = document.querySelector('.sheet-byline-input');
+  if (bylineInp && document.activeElement !== bylineInp) {
+    bylineInp.value = rev.byline || '';
+    bylineInp.placeholder = t('bylinePlaceholder');
+    bylineInp.setAttribute('aria-label', t('bylineAria'));
+  }
+  renderDiffBadge();
+  updatePlayUi();
+}
+
+// Actions & Modal ------------------------------------------------------------------------------
+
+async function syncPendingDraft() {
+  if (saveTimer || draftDirty) {
+    await flushDraft();
+  } else if (syncPromise) {
+    await syncPromise;
+  }
+}
+
+function renderExportModalLabels() {
+  $('modal-title').textContent = t('modalTitle');
+  $('modal-saveto-label').textContent = t('modalSaveTo');
+  $('modal-outdir').textContent = rev?.out_dir || '';
+  $('modal-outdir-line').hidden = Boolean(rev?.hosted) || !rev?.out_dir;
+  $('modal-purposes-label').textContent = t('modalPurposes');
+  $('purpose-read-label').textContent = t('purposeRead');
+  $('purpose-edit-label').textContent = t('purposeEdit');
+  $('purpose-daw-label').textContent = t('purposeDaw');
+  $('purpose-dev-label').textContent = t('purposeDev');
+  $('modal-contrib-label').textContent = t('modalContribOpt');
+  $('modal-privacy').textContent = t('modalPrivacy');
+  $('modal-all-verified-label').textContent = t('modalAllVerified');
+  $('modal-user-label').textContent = t('modalUserLabel');
+  $('contrib-user').placeholder = t('modalUserHint');
+  $('modal-export').textContent = t('modalExport');
+  $('modal-score-label').textContent = t('modalScoreLabel');
+  $('modal-contrib-res-label').textContent = t('modalContribLabel');
+  $('modal-score-reveal').textContent = t('reveal');
+
+  const diff = computeClientDiff();
+  const parts = [];
+  if (diff.modified) parts.push(t('diffModified', diff.modified));
+  if (diff.added) parts.push(t('diffAdded', diff.added));
+  if (diff.deleted) parts.push(t('diffDeleted', diff.deleted));
+  if (diff.layout_changed) parts.push(t('layoutChanged'));
+  if (diff.meta_changed) parts.push(t('metaChanged'));
+  $('modal-summary').textContent = parts.length ? parts.join(' · ') : t('noChanges');
+}
+
+function openExportModal() {
+  const active = new Set(rev?.purposes?.length ? rev.purposes : ['read']);
+  for (const cb of document.querySelectorAll('input[name="export-purpose"]')) {
+    cb.checked = active.has(cb.value);
+  }
+  const contribCb = $('export-contrib-cb');
+  contribCb.checked = false;
+  $('contrib-all-verified-cb').checked = false;
+  $('modal-contrib-fields').hidden = true;
+  $('contrib-user').value = store.get('contrib_user') || '';
+  $('modal-status').textContent = '';
+  $('modal-status').classList.remove('error');
+  $('modal-result').hidden = true;
+  $('modal-score-result').hidden = true;
+  $('modal-contrib-result').hidden = true;
+  renderExportModalLabels();
+  $('export-modal').hidden = false;
+}
+
+function triggerBrowserDownload(url) {
+  const a = document.createElement('a');
+  a.href = url;
+  a.setAttribute('download', '');
+  a.hidden = true;
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
+async function runUnifiedExport() {
+  const btn = $('modal-export');
+  const statusEl = $('modal-status');
+  const purposes = [...document.querySelectorAll('input[name="export-purpose"]:checked')]
+    .map((el) => el.value);
+  const includeContrib = $('export-contrib-cb').checked;
+
+  statusEl.classList.remove('error');
+  if (!purposes.length && !includeContrib) {
+    statusEl.textContent = t('modalNothingSelected');
+    statusEl.classList.add('error');
+    return;
+  }
+
+  btn.disabled = true;
+  $('modal-result').hidden = true;
+  $('modal-score-result').hidden = true;
+  $('modal-contrib-result').hidden = true;
+
+  try {
+    await syncPendingDraft();
+    const payload = buildDraftPayload();
+
+    if (purposes.length > 0) {
+      statusEl.textContent = t('modalExportingScore');
+      const res = await api(
+        'POST',
+        `/api/revise/${encodeURIComponent(JOB_ID)}/engrave`,
+        JSON.stringify({ ...payload, purposes }),
+        { 'Content-Type': 'application/json' },
+      );
+      if (rev && Array.isArray(res.purposes)) rev.purposes = res.purposes;
+      if (res.render) {
+        await preloadRender(res.render);
+        applyRenderUpdate(res.render, JSON.parse(JSON.stringify(rev.bars)));
+      }
+      const dlEl = $('modal-score-download');
+      if (rev?.hosted) {
+        const dlUrl = res.download_url || res.primary_download_url || '';
+        $('modal-score-path').textContent = (res.files || []).join(' · ') || res.path || '';
+        $('modal-score-reveal').hidden = true;
+        dlEl.href = dlUrl || '#';
+        dlEl.setAttribute('download', '');
+        dlEl.textContent = (res.files || []).length > 1 ? t('modalDownloadZip') : t('modalDownload');
+        dlEl.hidden = !dlUrl;
+        if (dlUrl) triggerBrowserDownload(dlUrl);
+      } else {
+        $('modal-score-path').textContent = res.path || rev?.out_dir || '';
+        $('modal-score-reveal').hidden = !res.path;
+        $('modal-score-reveal').onclick = () => revealPathInHost(res.path, (msg, isError) => {
+          statusEl.textContent = msg;
+          statusEl.classList.toggle('error', isError);
+        });
+        dlEl.hidden = true;
+      }
+      $('modal-score-warn').textContent = res.warning || '';
+      $('modal-score-warn').hidden = !res.warning;
+      $('modal-score-result').hidden = false;
+    }
+
+    if (includeContrib) {
+      statusEl.textContent = t('modalExportingContrib');
+      const allBarsVerified = $('contrib-all-verified-cb').checked;
+      const contributor = $('contrib-user').value.trim();
+      store.set('contrib_user', contributor);
+      const zres = await api(
+        'POST',
+        `/api/revise/${encodeURIComponent(JOB_ID)}/contrib`,
+        JSON.stringify({ ...payload, contributor, all_bars_verified: allBarsVerified }),
+        { 'Content-Type': 'application/json' },
+      );
+      $('modal-contrib-msg').textContent = t('modalContribDone', zres.id);
+      $('modal-contrib-size').textContent = `(${megabytes(zres.size_bytes)})`;
+      $('modal-contrib-result').hidden = false;
+    }
+
+    $('modal-result').hidden = false;
+    statusEl.textContent = t('modalDone');
+  } catch (err) {
+    statusEl.textContent = err.message;
+    statusEl.classList.add('error');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// Bootstrap & Listeners ------------------------------------------------------------------------
+
+function bindEvents() {
+  $('play-btn').addEventListener('click', togglePlay);
+  $('track-mix').addEventListener('click', () => switchTrack('mix'));
+  $('track-drums').addEventListener('click', () => switchTrack('drums'));
+  for (const btn of document.querySelectorAll('#speed-seg button')) {
+    btn.addEventListener('click', () => setSpeed(Number(btn.dataset.speed)));
+  }
+  $('zoom-out').addEventListener('click', () => setZoom(zoom - 0.12));
+  $('zoom-in').addEventListener('click', () => setZoom(zoom + 0.12));
+  $('zoom-reset').addEventListener('click', () => setZoom(1));
+  $('zoom-overview').addEventListener('click', fitOverviewZoom);
+  for (const btn of document.querySelectorAll('#subdiv-seg button')) {
+    btn.addEventListener('click', () => {
+      const next = Number(btn.dataset.subdiv);
+      if (!SUBDIV_STEP_TICKS[next] || next === activeSubdiv) return;
+      activeSubdiv = next;
+      store.set('subdiv', String(next));
+      renderControls();
+      renderHudOverlays();
+      renderDrumStrip();
+    });
+  }
+  $('viewer').addEventListener('wheel', (event) => {
+    if (event.ctrlKey || event.metaKey) {
+      event.preventDefault();
+      setZoom(zoom + (event.deltaY < 0 ? 0.08 : -0.08));
+    }
+  }, { passive: false });
+
+  $('viewer').addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || !rev?.bars?.length || !$('export-modal').hidden) return;
+    if (e.target.closest('input, textarea, button, a, select, label')) return;
+    const viewer = $('viewer');
+    const vRect = viewer.getBoundingClientRect();
+    if (e.clientX >= vRect.left + viewer.clientWidth || e.clientY >= vRect.top + viewer.clientHeight) {
+      return;
+    }
+    const startX = e.clientX - vRect.left - viewer.clientLeft + viewer.scrollLeft;
+    const startY = e.clientY - vRect.top - viewer.clientTop + viewer.scrollTop;
+    marqueeDrag = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startX,
+      startY,
+      active: false,
+      previewOnsets: [],
+    };
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    if (!marqueeDrag || e.pointerId !== marqueeDrag.pointerId) return;
+    if (!marqueeDrag.active) {
+      if (Math.hypot(e.clientX - marqueeDrag.startClientX, e.clientY - marqueeDrag.startClientY) < 5) {
+        return;
+      }
+      marqueeDrag.active = true;
+      document.body.classList.add('is-marquee');
+      if (isPlaying()) {
+        stopPlayLoop();
+        skipPauseSnap = true;
+        activeAudio().pause();
+      }
+    }
+    const viewer = $('viewer');
+    const box = $('marquee-box');
+    const vRect = viewer.getBoundingClientRect();
+    const rawX = e.clientX - vRect.left - viewer.clientLeft + viewer.scrollLeft;
+    const rawY = e.clientY - vRect.top - viewer.clientTop + viewer.scrollTop;
+    const curX = Math.max(0, Math.min(viewer.scrollWidth, rawX));
+    const curY = Math.max(0, Math.min(viewer.scrollHeight, rawY));
+    const minX = Math.min(marqueeDrag.startX, curX);
+    const maxX = Math.max(marqueeDrag.startX, curX);
+    const minY = Math.min(marqueeDrag.startY, curY);
+    const maxY = Math.max(marqueeDrag.startY, curY);
+    box.style.left = `${minX}px`;
+    box.style.top = `${minY}px`;
+    box.style.width = `${maxX - minX}px`;
+    box.style.height = `${maxY - minY}px`;
+    box.hidden = false;
+    marqueeDrag.previewOnsets = collectOnsetsInViewerRect(minX, minY, maxX, maxY);
+    renderHudOverlays();
+  });
+
+  function finishMarqueeDrag(e, cancelled = false) {
+    if (!marqueeDrag || e.pointerId !== marqueeDrag.pointerId) return;
+    const drag = marqueeDrag;
+    marqueeDrag = null;
+    $('marquee-box').hidden = true;
+    document.body.classList.remove('is-marquee');
+    if (!drag.active) return;
+
+    suppressNextClick = true;
+    window.setTimeout(() => { suppressNextClick = false; }, 0);
+    if (cancelled) {
+      renderHudOverlays();
+      return;
+    }
+    const hits = drag.previewOnsets || [];
+    if (hits.length === 1) {
+      selectSlot(hits[0].barIndex, hits[0].bar_tick);
+    } else if (hits.length >= 2) {
+      selectedOnsets = hits;
+      selected = { barIndex: hits[0].barIndex, bar_tick: hits[0].bar_tick, multirest: null };
+      seekAudioOnly(slotToSeconds(hits[0].barIndex, hits[0].bar_tick));
+      renderHudOverlays();
+      updatePlayhead();
+      renderDrumStrip();
+    } else {
+      clearMultiSelection();
+      renderHudOverlays();
+      renderDrumStrip();
+    }
+  }
+
+  window.addEventListener('pointerup', (e) => finishMarqueeDrag(e, false));
+  window.addEventListener('pointercancel', (e) => finishMarqueeDrag(e, true));
+
+  $('viewer').addEventListener('click', (e) => {
+    if (suppressNextClick || !selectedOnsets.length) return;
+    if (e.target.closest('.hud-measure-hit, input, textarea, button, a')) return;
+    clearMultiSelection();
+    renderHudOverlays();
+    renderDrumStrip();
+  });
+
+  $('undo-btn').addEventListener('click', undo);
+  $('redo-btn').addEventListener('click', redo);
+  $('reset-breaks-btn').addEventListener('click', () => {
+    if (!rev || rev.system_breaks === null) return;
+    pushUndo();
+    rev.system_breaks = null;
+    refreshDiffAndSave({ immediate: true });
+  });
+  $('export-btn').addEventListener('click', openExportModal);
+  $('lang-btn').addEventListener('click', () => {
+    lang = lang === 'zh' ? 'en' : 'zh';
+    store.set('lang', lang);
+    renderControls();
+    rebuildDrumStripButtons();
+    renderDrumStrip();
+  });
+  $('theme-btn').addEventListener('click', toggleTheme);
+  window.addEventListener('storage', (event) => {
+    if (event.key === 'theme') {
+      applyTheme(event.newValue === 'light' || event.newValue === 'dark' ? event.newValue : null);
+    }
+  });
+  themeQuery?.addEventListener?.('change', () => {
+    if (!themePref) renderThemeBtn();
+  });
+
+  $('drum-flam-btn').addEventListener('click', () => {
+    if (!ensureEditSelection()) return;
+    const multiCols = getSelectedOnsetCols();
+    if (multiCols.length >= 2) {
+      const flamEligible = multiCols.filter(({ col }) => col.labels.some((l) => kitById[l]?.allowFlam));
+      if (!flamEligible.length) {
+        renderDrumStrip();
+        renderHudOverlays();
+        updatePlayUi();
+        updatePlayhead();
+        return;
+      }
+      const nextFlam = !flamEligible.every(({ col }) => Boolean(col.flam));
+      pushUndo();
+      for (const { col } of flamEligible) col.flam = nextFlam;
+      renderDrumStrip();
+      updatePlayUi();
+      updatePlayhead();
+      refreshDiffAndSave();
+      return;
+    }
+
+    const col = findSelectedCol();
+    const allowFlam = Boolean(col && col.labels.some((l) => kitById[l]?.allowFlam));
+    if (!col || !allowFlam) {
+      renderDrumStrip();
+      renderHudOverlays();
+      updatePlayUi();
+      updatePlayhead();
+      return;
+    }
+    pushUndo();
+    col.flam = !col.flam;
+    renderDrumStrip();
+    updatePlayUi();
+    updatePlayhead();
+    refreshDiffAndSave();
+  });
+  $('drum-clear-btn').addEventListener('click', () => {
+    if (!ensureEditSelection()) return;
+    const multiCols = getSelectedOnsetCols();
+    if (multiCols.length >= 2) {
+      const ticksByBar = new Map();
+      for (const item of multiCols) {
+        let set = ticksByBar.get(item.barIndex);
+        if (!set) {
+          set = new Set();
+          ticksByBar.set(item.barIndex, set);
+        }
+        set.add(item.bar_tick);
+      }
+      pushUndo();
+      for (const [bIdx, ticks] of ticksByBar.entries()) {
+        const b = rev.bars[bIdx];
+        if (b?.events) b.events = b.events.filter((c) => !ticks.has(c.bar_tick));
+      }
+      selected = { barIndex: multiCols[0].barIndex, bar_tick: multiCols[0].bar_tick, multirest: null };
+      clearMultiSelection();
+      renderDrumStrip();
+      updatePlayUi();
+      updatePlayhead();
+      refreshDiffAndSave();
+      return;
+    }
+
+    const bar = rev.bars[selected.barIndex];
+    if (!bar?.events?.some((c) => c.bar_tick === selected.bar_tick)) {
+      renderDrumStrip();
+      renderHudOverlays();
+      updatePlayUi();
+      updatePlayhead();
+      return;
+    }
+    pushUndo();
+    bar.events = bar.events.filter((c) => c.bar_tick !== selected.bar_tick);
+    renderDrumStrip();
+    updatePlayUi();
+    updatePlayhead();
+    refreshDiffAndSave();
+  });
+
+  $('export-contrib-cb').addEventListener('change', (e) => {
+    $('modal-contrib-fields').hidden = !e.target.checked;
+  });
+  $('modal-close').addEventListener('click', () => { $('export-modal').hidden = true; });
+  $('export-modal').addEventListener('click', (e) => {
+    if (e.target === $('export-modal')) $('export-modal').hidden = true;
+  });
+  $('modal-export').addEventListener('click', runUnifiedExport);
+
+  document.addEventListener('keydown', (e) => {
+    const tag = e.target?.tagName;
+    const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    if (e.key === 'Escape') {
+      if (!$('export-modal').hidden) {
+        $('export-modal').hidden = true;
+        return;
+      }
+      if (selectedOnsets.length) {
+        clearMultiSelection();
+        renderHudOverlays();
+        renderDrumStrip();
+      }
+      return;
+    }
+    if (typing || !$('export-modal').hidden) return;
+    if (e.code === 'Space') {
+      e.preventDefault();
+      togglePlay();
+    } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      if (e.shiftKey) redo();
+      else undo();
+    } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
+      e.preventDefault();
+      redo();
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      stepSelection(e.key === 'ArrowRight' ? 1 : -1, { jumpToEvent: e.shiftKey });
+    } else if (/^Digit([0-9])$/.test(e.code) && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const digit = Number(e.code.slice(5));
+      const idx = digit === 0 ? 9 : digit - 1;
+      const id = coreKitIds[idx];
+      if (id) {
+        e.preventDefault();
+        toggleLabelAtSelection(id);
+      }
+    } else if (e.code === 'KeyF' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      $('drum-flam-btn').click();
+    } else if ((e.key === 'Delete' || e.key === 'Backspace') && (selected || selectedOnsets.length)) {
+      e.preventDefault();
+      $('drum-clear-btn').click();
+    } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !$('batch-bar').hidden) {
+      e.preventDefault();
+      $('batch-approve-btn').click();
+    }
+  });
+
+  for (const a of [$('audio-mix'), $('audio-drums')]) {
+    a.addEventListener('timeupdate', () => {
+      if (a !== activeAudio() || isPlaying()) return;
+      updatePlayUi();
+      updatePlayhead();
+    });
+    a.addEventListener('play', () => {
+      if (a !== activeAudio()) return;
+      updatePlayUi();
+      startPlayLoop();
+      renderDrumStrip();
+    });
+    a.addEventListener('pause', () => {
+      if (a !== activeAudio()) return;
+      stopPlayLoop();
+      if (skipPauseSnap) {
+        skipPauseSnap = false;
+      } else {
+        clearMultiSelection();
+        selected = resolveLiveSlot(a.currentTime || 0);
+      }
+      updatePlayUi();
+      renderHudOverlays();
+      updatePlayhead();
+      renderDrumStrip();
+    });
+    a.addEventListener('ended', () => {
+      if (a !== activeAudio()) return;
+      stopPlayLoop();
+      updatePlayUi();
+      renderHudOverlays();
+      updatePlayhead();
+      renderDrumStrip();
+    });
+    a.addEventListener('loadedmetadata', () => {
+      if (a !== activeAudio()) return;
+      if (pendingSeekSec !== null) {
+        a.currentTime = pendingSeekSec;
+        pendingSeekSec = null;
+      }
+      updatePlayUi();
+    });
+  }
+  $('batch-unapproved-only').checked = store.get('batchUnapprovedOnly') === '1';
+  $('batch-unapproved-only').addEventListener('change', (e) => {
+    store.set('batchUnapprovedOnly', e.target.checked ? '1' : '0');
+    renderBatchBar();
+  });
+  $('batch-select').addEventListener('change', (e) => {
+    if (e.target.value && e.target.value !== JOB_ID) navigateToBatchSong(e.target.value);
+  });
+  $('batch-prev-btn').addEventListener('click', () => {
+    const { prevId } = batchNavNeighbors();
+    if (prevId) navigateToBatchSong(prevId);
+  });
+  $('batch-next-btn').addEventListener('click', () => {
+    const { nextId } = batchNavNeighbors();
+    if (nextId) navigateToBatchSong(nextId);
+  });
+  $('batch-approve-btn').addEventListener('click', toggleApproveCurrentBatchSong);
+}
+
+function visibleBatchItems() {
+  const items = batchState?.items || [];
+  if (!$('batch-unapproved-only')?.checked) return items;
+  return items.filter((it) => !it.layout_approved || it.id === JOB_ID);
+}
+
+function batchNavNeighbors() {
+  const list = visibleBatchItems();
+  const idx = list.findIndex((it) => it.id === JOB_ID);
+  if (idx < 0 || list.length <= 1) return { prevId: null, nextId: null };
+  return {
+    prevId: idx > 0 ? list[idx - 1].id : null,
+    nextId: idx + 1 < list.length ? list[idx + 1].id : null,
+  };
+}
+
+function renderBatchBar() {
+  const items = batchState?.items || [];
+  const bar = $('batch-bar');
+  if (!bar || items.length <= 1) {
+    if (bar) bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const sel = $('batch-select');
+  const visible = visibleBatchItems();
+  const indexById = new Map(items.map((it, idx) => [it.id, idx]));
+  sel.replaceChildren();
+  for (const item of visible) {
+    const opt = document.createElement('option');
+    const globalIdx = indexById.get(item.id) ?? 0;
+    const mark = item.layout_approved ? '✓' : (item.layout_changed ? '✎' : '○');
+    const byline = item.byline ? ` — ${item.byline}` : '';
+    opt.value = item.id;
+    opt.textContent = `[${String(globalIdx + 1).padStart(2, '0')}/${items.length}] ${mark} ${item.title}${byline}`;
+    sel.append(opt);
+  }
+  sel.value = JOB_ID;
+
+  const approvedCnt = items.filter((it) => it.layout_approved).length;
+  $('batch-progress').textContent = `已确认 ${approvedCnt} / ${items.length}`;
+
+  const { prevId, nextId } = batchNavNeighbors();
+  $('batch-prev-btn').disabled = !prevId;
+  $('batch-next-btn').disabled = !nextId;
+
+  const isApproved = Boolean(rev?.layout_approved);
+  const approveBtn = $('batch-approve-btn');
+  approveBtn.classList.toggle('is-approved', isApproved);
+  approveBtn.textContent = isApproved ? '✓ 已确认排版（点击取消）' : '✓ 确认排版并下一首';
+  approveBtn.title = isApproved ? '取消本曲确认状态' : '确认本曲排版并跳到下一首未确认曲目 (Cmd/Ctrl+Enter)';
+}
+
+async function navigateToBatchSong(targetId) {
+  if (!targetId || targetId === JOB_ID) return;
+  await flushDraft();
+  location.href = `/revise/${encodeURIComponent(targetId)}`;
+}
+
+async function toggleApproveCurrentBatchSong() {
+  if (!rev) return;
+  const btn = $('batch-approve-btn');
+  btn.disabled = true;
+  try {
+    await flushDraft();
+    const nextState = !Boolean(rev.layout_approved);
+    const res = await api(
+      'POST',
+      `/api/revise/${encodeURIComponent(JOB_ID)}/approve`,
+      JSON.stringify({ approved: nextState }),
+      { 'Content-Type': 'application/json' },
+    );
+    rev.layout_approved = Boolean(res.layout_approved);
+    if (batchState?.items) {
+      const item = batchState.items.find((it) => it.id === JOB_ID);
+      if (item) {
+        item.layout_approved = rev.layout_approved;
+        item.layout_changed = Boolean(res.revision?.layout_changed);
+      }
+      batchState.approved_count = res.approved_count ?? batchState.approved_count;
+    }
+    renderBatchBar();
+    if (nextState) {
+      if (res.next_unapproved_id) {
+        location.href = `/revise/${encodeURIComponent(res.next_unapproved_id)}`;
+        return;
+      }
+      setNotice(`全部 ${res.total_count} 首已完成排版确认`);
+    } else {
+      setNotice('已取消本曲确认状态');
+    }
+  } catch (err) {
+    setNotice(err.message, { isError: true });
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function init() {
+  applyTheme(themePref);
+  bindEvents();
+  try {
+    const [revData, batchData] = await Promise.all([
+      api('GET', `/api/revise/${encodeURIComponent(JOB_ID)}`),
+      api('GET', '/api/revise/batch').catch(() => null),
+    ]);
+    rev = revData;
+    batchState = batchData;
+    renderedBarsSnapshot = JSON.parse(JSON.stringify(rev.bars));
+    kitById = Object.fromEntries(rev.kit.map((s) => [s.id, s]));
+    kitOrder = Object.fromEntries(rev.kit.map((s, idx) => [s.id, idx]));
+    mutexMap = {};
+    for (const grp of rev.mutex_groups || []) {
+      for (const id of grp) {
+        mutexMap[id] = [...new Set([...(mutexMap[id] || []), ...grp.filter((x) => x !== id)])];
+      }
+    }
+    if (rev.audio.mix) {
+      $('audio-mix').src = `/api/revise/${encodeURIComponent(JOB_ID)}/audio/mix`;
+      activeTrack = 'mix';
+    }
+    if (rev.audio.drums) {
+      $('audio-drums').src = `/api/revise/${encodeURIComponent(JOB_ID)}/audio/drums`;
+      if (!rev.audio.mix) activeTrack = 'drums';
+    }
+    await preloadRender(rev.render);
+    renderControls();
+    renderBatchBar();
+    rebuildDrumStripButtons();
+    renderAllPages();
+    if (rev.bars?.length) {
+      const m0 = measureByBar[0];
+      selected = {
+        barIndex: 0,
+        bar_tick: 0,
+        multirest: m0?.is_multirest ? { start: m0.bar_start, end: m0.bar_end } : null,
+      };
+    }
+    renderHudOverlays();
+    updatePlayhead();
+    renderDrumStrip();
+  } catch (err) {
+    setNotice(err.message, { isError: true });
+  }
+}
+
+init();

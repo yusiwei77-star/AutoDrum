@@ -1,0 +1,2293 @@
+"""Backend state, asset capture, re-engraving, and contribution ZIP export for score revision."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import importlib.metadata
+import json
+import os
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+from collections.abc import Iterable, Sequence
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+import numpy as np
+
+import scorecraft.render as render_mod
+from drumunet.config import FPS
+from scorecraft import (
+    CANONICAL_9_MAP,
+    EXTENDED_PERCUSSION_KIT,
+    TPQ,
+    EngraveConfig,
+    ScoreBar,
+    ScoreMetadata,
+    ScoreNote,
+    SwingSpec,
+    build_musicxml_bytes,
+    compute_auto_system_breaks,
+    write_score_bundle,
+)
+from scorecraft.musicxml import _build_musicxml_bytes_with_lock_hint
+
+CONTRIB_ENDPOINT = 'https://contrib.siweiyu.com/v1/contrib'
+CONTRIB_UPLOAD_TIMEOUT_SECONDS = 90.0
+
+
+class ContribUploadError(RuntimeError):
+    """Raised when uploading a contribution package to the remote endpoint fails."""
+
+    def __init__(self, message: str, *, status: int = 502) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def active_contrib_endpoint() -> str:
+    """Return the configured contribution upload endpoint URL."""
+    return os.environ.get('AUTODRUM_CONTRIB_ENDPOINT', '').strip() or CONTRIB_ENDPOINT
+
+# Ordered top-to-bottom on the drum staff: 10 core + 9 extended kit classes.
+_KIT_LABELS_SPEC: tuple[tuple[str, str, str, str, str], ...] = (
+    ('crash', 'core', '吊镲', 'Crash', 'CR'),
+    ('hihat_open', 'core', '开镲', 'Open HH', 'HHO'),
+    ('hihat_closed', 'core', '闭镲', 'Closed HH', 'HHC'),
+    ('ride_or_bell', 'core', '叮叮镲', 'Ride', 'RD'),
+    ('snare', 'core', '军鼓', 'Snare', 'SD'),
+    ('side_stick', 'core', '边击', 'Side Stick', 'SS'),
+    ('tom_high', 'core', '高嗵', 'High Tom', 'HT'),
+    ('tom_mid', 'core', '中嗵', 'Mid Tom', 'MT'),
+    ('tom_floor', 'core', '落地嗵', 'Floor Tom', 'FT'),
+    ('kick', 'core', '底鼓', 'Kick', 'KD'),
+    ('splash', 'extended', '水镲', 'Splash', 'SPL'),
+    ('china', 'extended', '中国镲', 'China', 'CHN'),
+    ('ride', 'extended', '叮叮镲(面)', 'Ride Bow', 'RDC'),
+    ('ride_bell', 'extended', '叮叮镲(帽)', 'Ride Bell', 'RDB'),
+    ('rimshot', 'extended', '压边击', 'Rimshot', 'RS'),
+    ('cowbell', 'extended', '牛铃', 'Cowbell', 'CB'),
+    ('tambourine', 'extended', '铃鼓', 'Tambourine', 'TMB'),
+    ('shaker', 'extended', '沙锤', 'Shaker', 'SHK'),
+    ('hihat_pedal', 'extended', '脚踩镲', 'Pedal HH', 'HHP'),
+)
+
+MUTEX_GROUPS: tuple[tuple[str, ...], ...] = (
+    ('hihat_closed', 'hihat_open'),
+    ('snare', 'side_stick', 'rimshot'),
+    ('ride_or_bell', 'ride', 'ride_bell'),
+)
+
+GHOST_VELOCITY = 35
+ACCENT_VELOCITY = 120
+_VALID_TREMOLO_MARKS: frozenset[str] = frozenset({'trem1', 'trem2', 'trem3', 'buzz'})
+_VALID_ARTICULATION_MARKS: frozenset[str] = frozenset({'marcato', 'staccato', 'tenuto', 'comma'})
+_VALID_ALIGNMENT_TIERS: frozenset[str] = frozenset(
+    {
+        'tier1_exact',
+        'tier1_recovered',
+        'tier2_model_peak',
+        'tier2_subband_flux',
+        'tier3_ignore',
+    }
+)
+_TIER_PRIORITY: dict[str, int] = {
+    'tier1_exact': 0,
+    'tier1_recovered': 1,
+    'tier2_model_peak': 2,
+    'tier2_subband_flux': 3,
+    'tier3_ignore': 4,
+}
+
+VALID_LABELS: frozenset[str] = frozenset(lbl for lbl, *_rest in _KIT_LABELS_SPEC)
+_REVISE_LABEL_ALIASES: dict[str, str] = {'tom_high_or_mid': 'tom_mid'}
+CANONICAL_9_ORDER: tuple[str, ...] = (
+    'kick',
+    'snare',
+    'side_stick',
+    'hihat_closed',
+    'hihat_open',
+    'crash',
+    'ride_or_bell',
+    'tom_high_or_mid',
+    'tom_floor',
+)
+_LABEL_ORDER: dict[str, int] = {
+    lbl: idx for idx, (lbl, *_rest) in enumerate(_KIT_LABELS_SPEC)
+}
+
+
+def _build_kit_meta() -> list[dict[str, Any]]:
+    meta: list[dict[str, Any]] = []
+    for label, group, zh, en, abbr in _KIT_LABELS_SPEC:
+        spec = EXTENDED_PERCUSSION_KIT.instruments[label]
+        meta.append({
+            'id': label,
+            'group': group,
+            'zh': zh,
+            'en': en,
+            'abbr': abbr,
+            'voice': spec.voice,
+            'step': spec.display_step,
+            'octave': spec.display_octave,
+            'notehead': spec.notehead,
+            'filled': spec.notehead_filled is not False,
+            'openMark': bool(spec.open_hihat_mark),
+            'allowFlam': bool(spec.allow_flam),
+            'usesHand': bool(spec.uses_hand),
+            'midi': spec.midi_note,
+            'canonical': CANONICAL_9_MAP.get(label),
+        })
+    return meta
+
+
+KIT_META: list[dict[str, Any]] = _build_kit_meta()
+
+
+def _autodrum_version() -> str:
+    try:
+        return importlib.metadata.version('autodrum')
+    except importlib.metadata.PackageNotFoundError:
+        return '0.1.0'
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}-', dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as fp:
+            fp.write(data)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_json(path: Path, payload: Any) -> None:
+    raw = (json.dumps(payload, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+    atomic_write_bytes(path, raw)
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open('rb') as fp:
+        for chunk in iter(lambda: fp.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+_WIN_DRIVE_PATH_RE = re.compile(r'(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\'"<>|,;)\]]*')
+_UNC_PATH_RE = re.compile(r'\\\\[^\s\'"<>|,;)\]]+')
+_UNIX_HOST_PATH_RE = re.compile(
+    r'(?<![A-Za-z0-9_:/])/(?:Users|home|tmp|var|opt|app|root|etc|usr|private)/[^\s\'"<>|,;)\]]*'
+)
+_PATH_TAIL_RE = r'(?:[\\/][^\s\'"<>|,;)\]]*)*'
+
+
+def _basename_only(raw: str) -> str:
+    return PurePosixPath(raw.replace('\\', '/')).name or raw
+
+
+def redact_local_paths(text: str, *, extra_roots: Sequence[Path | str] = ()) -> str:
+    """Replace host directory paths in `text` with `<path>` while preserving URLs and filenames."""
+    if not text:
+        return text
+    roots_raw: list[Path | str] = [*extra_roots, tempfile.gettempdir()]
+    try:
+        roots_raw.append(Path.home())
+    except RuntimeError:
+        pass
+
+    variants: set[str] = set()
+    for item in roots_raw:
+        raw_str = str(item).strip()
+        if not raw_str:
+            continue
+        for sep_form in (raw_str, raw_str.replace('\\', '/'), raw_str.replace('/', '\\')):
+            cleaned = sep_form.rstrip('/\\')
+            if len(cleaned) >= 2:
+                variants.add(cleaned)
+
+    out = text
+    for root in sorted(variants, key=len, reverse=True):
+        win_like = sys.platform == 'win32' or (len(root) >= 2 and root[1] == ':')
+        flags = re.IGNORECASE if win_like else 0
+        out = re.sub(re.escape(root) + _PATH_TAIL_RE, '<path>', out, flags=flags)
+
+    out = _WIN_DRIVE_PATH_RE.sub('<path>', out)
+    out = _UNC_PATH_RE.sub('<path>', out)
+    out = _UNIX_HOST_PATH_RE.sub('<path>', out)
+    return out
+
+
+def scrub_score_doc_paths(score_doc: dict[str, Any]) -> dict[str, Any]:
+    """Return a deep copy of `score_doc` with local absolute paths reduced to basenames."""
+    clean = copy.deepcopy(score_doc)
+    for key in ('musicxml', 'midi', 'mxl'):
+        val = clean.get(key)
+        if isinstance(val, str):
+            clean[key] = _basename_only(val)
+
+    validation = clean.get('validation')
+    if isinstance(validation, dict) and isinstance(validation.get('errors'), list):
+        validation['errors'] = [redact_local_paths(str(err)) for err in validation['errors']]
+
+    musescore = clean.get('musescore')
+    if isinstance(musescore, dict):
+        outputs = musescore.get('outputs')
+        if isinstance(outputs, dict):
+            musescore['outputs'] = {
+                k: (_basename_only(v) if isinstance(v, str) else v) for k, v in outputs.items()
+            }
+        pages = musescore.get('pages')
+        if isinstance(pages, dict):
+            musescore['pages'] = {
+                k: [(_basename_only(p) if isinstance(p, str) else p) for p in v]
+                if isinstance(v, list)
+                else v
+                for k, v in pages.items()
+            }
+        if isinstance(musescore.get('warnings'), list):
+            musescore['warnings'] = [redact_local_paths(str(w)) for w in musescore['warnings']]
+        if isinstance(musescore.get('error'), str):
+            musescore['error'] = redact_local_paths(musescore['error'])
+        roundtrip = musescore.get('roundtrip')
+        if isinstance(roundtrip, dict) and isinstance(roundtrip.get('errors'), list):
+            roundtrip['errors'] = [redact_local_paths(str(e)) for e in roundtrip['errors']]
+    return clean
+
+
+def encode_stereo_mp3(audio: np.ndarray, sample_rate: int, dst: Path) -> bool:
+    """Encode stereo (`[2, N]` or `[N, 2]`) float32 PCM into a 192 kbps MP3 file via ffmpeg."""
+    from audioprep.decode import find_ffmpeg
+
+    ffmpeg = find_ffmpeg()
+    if ffmpeg is None or sample_rate <= 0:
+        return False
+
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 1:
+        interleaved = np.stack((arr, arr), axis=1)
+    elif arr.ndim == 2:
+        if arr.shape[0] <= 2 and arr.shape[1] > arr.shape[0]:
+            arr = arr.T
+        if arr.shape[1] == 1:
+            interleaved = np.repeat(arr, 2, axis=1)
+        elif arr.shape[1] >= 2:
+            interleaved = arr[:, :2]
+        else:
+            return False
+    else:
+        return False
+    if interleaved.shape[0] == 0:
+        return False
+
+    pcm = np.ascontiguousarray(np.clip(interleaved, -1.0, 1.0), dtype=np.float32)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{dst.stem}-', suffix='.mp3', dir=str(dst.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                '-hide_banner',
+                '-loglevel',
+                'error',
+                '-f',
+                'f32le',
+                '-ar',
+                str(int(sample_rate)),
+                '-ac',
+                '2',
+                '-i',
+                'pipe:0',
+                '-codec:a',
+                'libmp3lame',
+                '-b:a',
+                '192k',
+                '-y',
+                str(tmp_path),
+            ],
+            input=pcm.tobytes(),
+            capture_output=True,
+            timeout=120,
+        )
+        if proc.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            tmp_path.unlink(missing_ok=True)
+            return False
+        os.replace(tmp_path, dst)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        tmp_path.unlink(missing_ok=True)
+        return False
+
+
+def capture_revision_assets(
+    cache_dir: Path,
+    *,
+    source: Path,
+    kind: str,
+    raw_mel: np.ndarray,
+    prepared: Any,
+    result: dict[str, Any],
+    score_bars: Sequence[ScoreBar] | None,
+    meta: ScoreMetadata | None,
+    title: str | None,
+    byline: str | None,
+) -> None:
+    """Persist compact acoustic features, browser playback MP3s, and raw prediction metadata."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    npz_tmp = cache_dir / '.drum_logmel.tmp.npz'
+    try:
+        np.savez_compressed(
+            npz_tmp,
+            mel=np.asarray(raw_mel, dtype=np.float16),
+            fps=np.float64(FPS),
+        )
+        os.replace(npz_tmp, cache_dir / 'drum_logmel.npz')
+    finally:
+        npz_tmp.unlink(missing_ok=True)
+
+    audio_sha256: str | None = None
+    if kind != 'mel' and source.is_file():
+        audio_sha256 = file_sha256(source)
+
+    duration_seconds = float(raw_mel.shape[-1]) / float(FPS)
+    has_mix = False
+    has_drums = False
+    if prepared is not None:
+        sr = int(getattr(prepared, 'sample_rate', 44100) or 44100)
+        if getattr(prepared, 'duration_seconds', 0.0):
+            duration_seconds = float(prepared.duration_seconds)
+        drums_audio = (
+            getattr(prepared, 'mix_stereo', None)
+            if kind == 'drums'
+            else getattr(prepared, 'drums_stereo', None)
+        )
+        if drums_audio is not None:
+            has_drums = encode_stereo_mp3(drums_audio, sr, cache_dir / 'drums.mp3')
+        if kind != 'drums' and getattr(prepared, 'mix_stereo', None) is not None:
+            has_mix = encode_stereo_mp3(prepared.mix_stereo, sr, cache_dir / 'mix.mp3')
+
+    if score_bars is not None:
+        auto_breaks = compute_auto_system_breaks(
+            score_bars, meta, profile=EXTENDED_PERCUSSION_KIT
+        )
+    else:
+        n_bars = len(result.get('bars') or ())
+        auto_breaks = list(range(4, n_bars, 4))
+
+    raw_bars = result.get('bars') or []
+    first_num = int(raw_bars[0].get('numerator', 4)) if raw_bars else 4
+    first_den = int(raw_bars[0].get('denominator', 4)) if raw_bars else 4
+    bpm = float(meta.bpm) if meta is not None else _infer_bpm_from_bars(raw_bars)
+
+    doc = dict(result)
+    doc['revision_meta'] = {
+        'audio_sha256': audio_sha256,
+        'duration_seconds': round(duration_seconds, 6),
+        'kind': kind,
+        'bpm': round(bpm, 3),
+        'numerator': int(meta.numerator) if meta is not None else first_num,
+        'denominator': int(meta.denominator) if meta is not None else first_den,
+        'title': title,
+        'byline': byline,
+        'model_version': _autodrum_version(),
+        'checkpoint_version': result.get('checkpoint_version'),
+        'checkpoint_sha256': result.get('checkpoint_sha256'),
+        'auto_system_breaks': auto_breaks,
+        'has_mix': has_mix,
+        'has_drums': has_drums,
+    }
+    atomic_write_json(cache_dir / 'raw_prediction.json', doc)
+
+
+def _infer_bpm_from_bars(bars: Sequence[dict[str, Any]]) -> float:
+    bpms: list[float] = []
+    for bar in bars:
+        s0 = bar.get('start_seconds')
+        s1 = bar.get('end_seconds')
+        num = int(bar.get('numerator', 4))
+        den = int(bar.get('denominator', 4))
+        dur_ticks = int(bar.get('duration_ticks', round(num * TPQ * 4 / max(1, den))))
+        if s0 is not None and s1 is not None and float(s1) > float(s0) + 1e-3:
+            bpms.append((dur_ticks / float(TPQ)) * 60.0 / (float(s1) - float(s0)))
+    if not bpms:
+        return 120.0
+    bpms.sort()
+    return max(20.0, min(400.0, float(bpms[len(bpms) // 2])))
+
+
+def project_canonical_9(labels: Iterable[str]) -> list[str]:
+    mapped = {CANONICAL_9_MAP[lbl] for lbl in labels if CANONICAL_9_MAP.get(lbl) is not None}
+    return [lbl for lbl in CANONICAL_9_ORDER if lbl in mapped]
+
+
+def _sort_labels(labels: Iterable[str]) -> list[str]:
+    unique = {
+        _REVISE_LABEL_ALIASES.get(str(lbl), str(lbl))
+        for lbl in labels
+    }
+    filtered = {lbl for lbl in unique if lbl in VALID_LABELS}
+    return sorted(filtered, key=lambda lbl: _LABEL_ORDER.get(lbl, 999))
+
+
+def _infer_subdivision(ticks: Sequence[int]) -> int:
+    if any(tk % 60 == 0 and tk % 120 != 0 for tk in ticks):
+        return 32
+    if any(tk % 160 == 0 and tk % 120 != 0 for tk in ticks):
+        return 12
+    return 16
+
+
+def _extract_source_score_bars(raw_doc: dict[str, Any]) -> tuple[list[dict[str, Any]], SwingSpec]:
+    quantized = raw_doc.get('quantized')
+    if isinstance(quantized, dict) and isinstance(quantized.get('score_bars'), list):
+        diag = quantized.get('diagnostics') or {}
+        sw = diag.get('swing') or {}
+        sw_mode = sw.get('mode')
+        swing = SwingSpec(
+            mode=sw_mode if sw_mode in ('SW16', 'SW8') else 'NONE',
+            playback_ratio=sw.get('playback_ratio'),
+            swing8_feel_ratio=sw.get('swing8_feel_ratio'),
+        )
+        return quantized['score_bars'], swing
+
+    raw_bars = raw_doc.get('bars') or []
+    if not raw_bars:
+        return [], SwingSpec()
+
+    from rhythmquant import (
+        QuantizeConfig,
+        bars_from_dicts,
+        events_from_transcription,
+        quantize_song,
+    )
+    from scorecraft import STANDARD_PERCUSSION_KIT
+
+    q_res = quantize_song(
+        events_from_transcription(raw_doc.get('events') or []),
+        bars_from_dicts(raw_bars),
+        config=QuantizeConfig(
+            flam_eligible_labels=STANDARD_PERCUSSION_KIT.flam_eligible_labels,
+            flam_exclusive_labels=STANDARD_PERCUSSION_KIT.hand_labels,
+        ),
+    )
+    q_dict = q_res.to_dict()
+    sw = q_dict.get('diagnostics', {}).get('swing', {})
+    sw_mode = sw.get('mode')
+    swing = SwingSpec(
+        mode=sw_mode if sw_mode in ('SW16', 'SW8') else 'NONE',
+        playback_ratio=sw.get('playback_ratio'),
+        swing8_feel_ratio=sw.get('swing8_feel_ratio'),
+    )
+    return q_dict['score_bars'], swing
+
+
+def _grid_time_for_tick(bar: dict[str, Any], bar_tick: int) -> float | None:
+    s0 = bar.get('start_seconds')
+    s1 = bar.get('end_seconds')
+    dur = int(bar.get('duration_ticks', 0))
+    if s0 is None or s1 is None or dur <= 0:
+        return None
+    frac = max(0.0, min(1.0, float(bar_tick) / float(dur)))
+    return round(float(s0) + frac * (float(s1) - float(s0)), 6)
+
+
+def initial_bars_from_prediction(raw_doc: dict[str, Any]) -> list[dict[str, Any]]:
+    score_bars, _swing = _extract_source_score_bars(raw_doc)
+    bars_out: list[dict[str, Any]] = []
+    for idx, bar in enumerate(score_bars):
+        num = int(bar.get('numerator', 4))
+        den = int(bar.get('denominator', 4))
+        dur = int(bar.get('duration_ticks', max(1, round(num * TPQ * 4 / den))))
+        start_tick = int(bar.get('start_tick', idx * dur))
+        start_sec = bar.get('start_seconds')
+        end_sec = bar.get('end_seconds')
+        by_tick: dict[int, list[dict[str, Any]]] = {}
+        for ev in bar.get('events') or []:
+            lbl = _REVISE_LABEL_ALIASES.get(str(ev.get('label', '')), str(ev.get('label', '')))
+            if lbl not in VALID_LABELS:
+                continue
+            tk = max(0, min(dur - 1, int(ev.get('bar_tick', 0))))
+            by_tick.setdefault(tk, []).append(ev)
+
+        cols: list[dict[str, Any]] = []
+        for tk in sorted(by_tick):
+            group = by_tick[tk]
+            labels = _sort_labels(ev['label'] for ev in group)
+            if not labels:
+                continue
+            flam = any(bool(ev.get('flam')) for ev in group)
+            ghost_set: set[str] = set()
+            accent_set: set[str] = set()
+            for ev in group:
+                ev_lbl = _REVISE_LABEL_ALIASES.get(
+                    str(ev.get('label', '')), str(ev.get('label', ''))
+                )
+                if ev_lbl not in VALID_LABELS:
+                    continue
+                ev_vel = max(1, min(127, int(ev.get('velocity', 90))))
+                if ev.get('ghost') is True or ev_vel <= 45:
+                    ghost_set.add(ev_lbl)
+                elif ev.get('accent') is True or ev_vel >= 115:
+                    accent_set.add(ev_lbl)
+            ghost_labels = _sort_labels(ghost_set)
+            accent_labels = _sort_labels(accent_set - set(ghost_labels))
+            src_time = next(
+                (
+                    float(ev['source_time_seconds'])
+                    for ev in group
+                    if ev.get('source_time_seconds') is not None
+                ),
+                None,
+            )
+            vel = max(1, min(127, int(group[0].get('velocity', 90))))
+            col: dict[str, Any] = {
+                'id': f'm-{idx}-{tk}',
+                'bar_tick': tk,
+                'labels': labels,
+                'flam': flam,
+                'velocity': vel,
+                'origin': 'model',
+                'source_time_seconds': src_time,
+                'grid_time_seconds': _grid_time_for_tick(
+                    {'start_seconds': start_sec, 'end_seconds': end_sec, 'duration_ticks': dur}, tk
+                ),
+            }
+            if ghost_labels:
+                col['ghost_labels'] = ghost_labels
+            if accent_labels:
+                col['accent_labels'] = accent_labels
+            cols.append(col)
+
+        bars_out.append({
+            'bar_index': idx,
+            'bar_number': int(bar.get('bar_index', idx)) + 1,
+            'start_tick': start_tick,
+            'duration_ticks': dur,
+            'numerator': num,
+            'denominator': den,
+            'start_seconds': None if start_sec is None else float(start_sec),
+            'end_seconds': None if end_sec is None else float(end_sec),
+            'subdivision': _infer_subdivision([c['bar_tick'] for c in cols]),
+            'events': cols,
+        })
+    return bars_out
+
+
+def _normalize_event_modifier_maps(
+    ev: dict[str, Any],
+    lbl_set: set[str],
+) -> tuple[dict[str, str], dict[str, list[str]], dict[str, int]]:
+    trem_out: dict[str, str] = {}
+    raw_trem = ev.get('tremolo_labels')
+    if isinstance(raw_trem, dict):
+        for k, v in raw_trem.items():
+            lbl = _REVISE_LABEL_ALIASES.get(str(k or ''), str(k or ''))
+            val = str(v or '').strip()
+            if lbl in lbl_set and val in _VALID_TREMOLO_MARKS:
+                trem_out[lbl] = val
+
+    art_out: dict[str, list[str]] = {}
+    raw_arts = ev.get('articulation_labels')
+    if isinstance(raw_arts, dict):
+        for k, vals in raw_arts.items():
+            lbl = _REVISE_LABEL_ALIASES.get(str(k or ''), str(k or ''))
+            if lbl not in lbl_set or not isinstance(vals, (list, tuple)):
+                continue
+            cleaned: list[str] = []
+            for a in vals:
+                at = str(a or '').strip()
+                if at in _VALID_ARTICULATION_MARKS and at not in cleaned:
+                    cleaned.append(at)
+            if cleaned:
+                art_out[lbl] = cleaned
+
+    grace_out: dict[str, int] = {}
+    raw_grace = ev.get('grace_labels')
+    if isinstance(raw_grace, dict):
+        for k, v in raw_grace.items():
+            lbl = _REVISE_LABEL_ALIASES.get(str(k or ''), str(k or ''))
+            if lbl not in lbl_set or isinstance(v, bool):
+                continue
+            try:
+                gc = int(v)
+            except (TypeError, ValueError):
+                continue
+            if gc in (1, 2):
+                grace_out[lbl] = gc
+
+    return trem_out, art_out, grace_out
+
+
+def _finite_float_or_none(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    return fv if bool(np.isfinite(fv)) else None
+
+
+def _normalize_alignment_fields(ev: dict[str, Any], lbl_set: set[str]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    tier_raw = ev.get('alignment_tier')
+    align_tier = str(tier_raw) if tier_raw in _VALID_ALIGNMENT_TIERS else None
+    if align_tier is not None:
+        out['alignment_tier'] = align_tier
+
+    aligned_t = _finite_float_or_none(ev.get('aligned_time_seconds'))
+    if aligned_t is not None and aligned_t >= 0.0:
+        out['aligned_time_seconds'] = round(aligned_t, 6)
+    elif 'aligned_time_seconds' in ev and align_tier == 'tier3_ignore':
+        out['aligned_time_seconds'] = None
+
+    conf = _finite_float_or_none(ev.get('alignment_confidence'))
+    if conf is not None:
+        out['alignment_confidence'] = round(max(0.0, min(1.0, conf)), 4)
+
+    delta_ms = _finite_float_or_none(ev.get('alignment_delta_ms'))
+    if delta_ms is not None:
+        out['alignment_delta_ms'] = round(delta_ms, 2)
+    elif 'alignment_delta_ms' in ev and align_tier == 'tier3_ignore':
+        out['alignment_delta_ms'] = None
+
+    raw_comp = ev.get('tremolo_companion')
+    if isinstance(raw_comp, dict):
+        comp_lbls = [lbl for lbl in _sort_labels(raw_comp.get('labels') or ()) if lbl in lbl_set]
+        comp_tier_raw = raw_comp.get('alignment_tier')
+        comp_tier = (
+            str(comp_tier_raw) if comp_tier_raw in _VALID_ALIGNMENT_TIERS else 'tier3_ignore'
+        )
+        comp_t = _finite_float_or_none(raw_comp.get('time_seconds'))
+        comp_conf = _finite_float_or_none(raw_comp.get('confidence'))
+        if comp_lbls:
+            out['tremolo_companion'] = {
+                'time_seconds': (
+                    round(comp_t, 6) if (comp_t is not None and comp_t >= 0.0) else None
+                ),
+                'labels': comp_lbls,
+                'alignment_tier': comp_tier,
+                'confidence': round(max(0.0, min(1.0, comp_conf)), 4)
+                if comp_conf is not None
+                else 0.0,
+            }
+
+    raw_fcomp = ev.get('flam_companion')
+    if isinstance(raw_fcomp, dict):
+        fcomp_lbls = [lbl for lbl in _sort_labels(raw_fcomp.get('labels') or ()) if lbl in lbl_set]
+        fcomp_tier_raw = raw_fcomp.get('alignment_tier')
+        fcomp_tier = (
+            str(fcomp_tier_raw) if fcomp_tier_raw in _VALID_ALIGNMENT_TIERS else 'tier3_ignore'
+        )
+        fcomp_t = _finite_float_or_none(raw_fcomp.get('time_seconds'))
+        fcomp_conf = _finite_float_or_none(raw_fcomp.get('confidence'))
+        fcomp_off = _finite_float_or_none(raw_fcomp.get('offset_ms'))
+        if fcomp_lbls:
+            out['flam_companion'] = {
+                'time_seconds': (
+                    round(fcomp_t, 6) if (fcomp_t is not None and fcomp_t >= 0.0) else None
+                ),
+                'labels': fcomp_lbls,
+                'alignment_tier': fcomp_tier,
+                'confidence': round(max(0.0, min(1.0, fcomp_conf)), 4)
+                if fcomp_conf is not None
+                else 0.0,
+                'offset_ms': round(fcomp_off, 2) if fcomp_off is not None else None,
+            }
+    return out
+
+
+def validate_and_normalize_bars(
+    raw_bars: Any, original_bars: Sequence[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Validate client-submitted bars against exact timing/metrics of `original_bars`."""
+    if not isinstance(raw_bars, list) or len(raw_bars) != len(original_bars):
+        raise ValueError(f'expected {len(original_bars)} bars')
+
+    orig_lookup: dict[str, dict[str, Any]] = {
+        ev['id']: ev for bar in original_bars for ev in bar['events']
+    }
+    normalized: list[dict[str, Any]] = []
+    for idx, (orig, client) in enumerate(zip(original_bars, raw_bars, strict=True)):
+        if not isinstance(client, dict):
+            raise ValueError(f'invalid bar payload at index {idx}')
+        dur = int(orig['duration_ticks'])
+        subdiv = int(client.get('subdivision', orig['subdivision']))
+        if subdiv not in (12, 16, 32):
+            subdiv = 16
+        raw_events = client.get('events') or []
+        if not isinstance(raw_events, list):
+            raise ValueError(f'invalid events list at bar {idx}')
+
+        seen_ticks: dict[int, dict[str, Any]] = {}
+        for ev in raw_events:
+            if not isinstance(ev, dict):
+                continue
+            tk = int(ev.get('bar_tick', 0))
+            if tk < 0 or tk >= dur:
+                raise ValueError(f'bar_tick {tk} out of range [0, {dur}) in bar {idx}')
+            labels = _sort_labels(ev.get('labels') or ())
+            if not labels:
+                continue
+            ev_id = str(ev.get('id') or f'h-{idx}-{tk}')[:120]
+            orig_ev = orig_lookup.get(ev_id)
+            origin = 'model' if orig_ev is not None else 'human'
+            src_time = orig_ev['source_time_seconds'] if orig_ev is not None else None
+            if orig_ev is None and ev.get('alignment_tier') == 'tier1_recovered':
+                recov_t = _finite_float_or_none(ev.get('source_time_seconds'))
+                if recov_t is not None and recov_t >= 0.0:
+                    origin = 'model'
+                    src_time = round(recov_t, 6)
+            vel = max(1, min(127, int(ev.get('velocity', 100 if origin == 'human' else 90))))
+            flam = bool(ev.get('flam', False)) and any(
+                EXTENDED_PERCUSSION_KIT.instruments[lbl].allow_flam for lbl in labels
+            )
+            lbl_set = set(labels)
+            ghost_list = [
+                lbl
+                for lbl in _sort_labels(ev.get('ghost_labels') or ())
+                if lbl in lbl_set
+            ]
+            ghost_set = set(ghost_list)
+            accent_list = [
+                lbl
+                for lbl in _sort_labels(ev.get('accent_labels') or ())
+                if lbl in lbl_set and lbl not in ghost_set
+            ]
+            trem_map, art_map, grace_map = _normalize_event_modifier_maps(ev, lbl_set)
+            align_fields = _normalize_alignment_fields(ev, lbl_set)
+            col: dict[str, Any] = {
+                'id': ev_id,
+                'bar_tick': tk,
+                'labels': labels,
+                'flam': flam,
+                'velocity': vel,
+                'origin': origin,
+                'source_time_seconds': src_time,
+                'grid_time_seconds': _grid_time_for_tick(orig, tk),
+            }
+            if ghost_list:
+                col['ghost_labels'] = ghost_list
+            if accent_list:
+                col['accent_labels'] = accent_list
+            if trem_map:
+                col['tremolo_labels'] = trem_map
+            if art_map:
+                col['articulation_labels'] = art_map
+            if grace_map:
+                col['grace_labels'] = grace_map
+            col.update(align_fields)
+            if tk in seen_ticks:
+                prev_col = seen_ticks[tk]
+                if src_time is not None and prev_col.get('source_time_seconds') is None:
+                    prev_col['source_time_seconds'] = src_time
+                    prev_col['origin'] = 'model'
+                merged = _sort_labels([*prev_col['labels'], *labels])
+                merged_set = set(merged)
+                merged_ghosts = [
+                    lbl
+                    for lbl in _sort_labels([
+                        *(prev_col.get('ghost_labels') or ()),
+                        *ghost_list,
+                    ])
+                    if lbl in merged_set
+                ]
+                merged_ghost_set = set(merged_ghosts)
+                merged_accents = [
+                    lbl
+                    for lbl in _sort_labels([
+                        *(prev_col.get('accent_labels') or ()),
+                        *accent_list,
+                    ])
+                    if lbl in merged_set and lbl not in merged_ghost_set
+                ]
+                prev_col['labels'] = merged
+                prev_col['flam'] = prev_col['flam'] or flam
+                if merged_ghosts:
+                    prev_col['ghost_labels'] = merged_ghosts
+                else:
+                    prev_col.pop('ghost_labels', None)
+                if merged_accents:
+                    prev_col['accent_labels'] = merged_accents
+                else:
+                    prev_col.pop('accent_labels', None)
+                merged_trem = {
+                    k: v
+                    for k, v in {**(prev_col.get('tremolo_labels') or {}), **trem_map}.items()
+                    if k in merged_set
+                }
+                if merged_trem:
+                    prev_col['tremolo_labels'] = merged_trem
+                else:
+                    prev_col.pop('tremolo_labels', None)
+                merged_art: dict[str, list[str]] = {}
+                for src_map in (prev_col.get('articulation_labels') or {}, art_map):
+                    for lbl, a_list in src_map.items():
+                        if lbl not in merged_set:
+                            continue
+                        dst_list = merged_art.setdefault(lbl, [])
+                        for a in a_list:
+                            if a not in dst_list:
+                                dst_list.append(a)
+                if merged_art:
+                    prev_col['articulation_labels'] = merged_art
+                else:
+                    prev_col.pop('articulation_labels', None)
+                merged_grace: dict[str, int] = {}
+                for src_map in (prev_col.get('grace_labels') or {}, grace_map):
+                    for lbl, gc in src_map.items():
+                        if lbl in merged_set:
+                            merged_grace[lbl] = max(merged_grace.get(lbl, 0), int(gc))
+                if merged_grace:
+                    prev_col['grace_labels'] = merged_grace
+                else:
+                    prev_col.pop('grace_labels', None)
+                prev_tier = str(prev_col.get('alignment_tier') or '')
+                cur_tier = str(align_fields.get('alignment_tier') or '')
+                if cur_tier and (
+                    not prev_tier
+                    or _TIER_PRIORITY.get(cur_tier, 99) < _TIER_PRIORITY.get(prev_tier, 99)
+                ):
+                    for ak in (
+                        'aligned_time_seconds',
+                        'alignment_tier',
+                        'alignment_confidence',
+                        'alignment_delta_ms',
+                    ):
+                        if ak in align_fields:
+                            prev_col[ak] = align_fields[ak]
+                        else:
+                            prev_col.pop(ak, None)
+                if 'tremolo_companion' in align_fields:
+                    comp_keep = dict(align_fields['tremolo_companion'])
+                    comp_keep['labels'] = [lbl for lbl in comp_keep['labels'] if lbl in merged_set]
+                    if comp_keep['labels']:
+                        prev_col['tremolo_companion'] = comp_keep
+                elif isinstance(prev_col.get('tremolo_companion'), dict):
+                    comp_keep = dict(prev_col['tremolo_companion'])
+                    comp_keep['labels'] = [lbl for lbl in comp_keep['labels'] if lbl in merged_set]
+                    if comp_keep['labels']:
+                        prev_col['tremolo_companion'] = comp_keep
+                    else:
+                        prev_col.pop('tremolo_companion', None)
+                if 'flam_companion' in align_fields:
+                    fcomp_keep = dict(align_fields['flam_companion'])
+                    fcomp_keep['labels'] = [
+                        lbl for lbl in fcomp_keep['labels'] if lbl in merged_set
+                    ]
+                    if fcomp_keep['labels']:
+                        prev_col['flam_companion'] = fcomp_keep
+                elif isinstance(prev_col.get('flam_companion'), dict):
+                    fcomp_keep = dict(prev_col['flam_companion'])
+                    fcomp_keep['labels'] = [
+                        lbl for lbl in fcomp_keep['labels'] if lbl in merged_set
+                    ]
+                    if fcomp_keep['labels']:
+                        prev_col['flam_companion'] = fcomp_keep
+                    else:
+                        prev_col.pop('flam_companion', None)
+            else:
+                seen_ticks[tk] = col
+
+        cols = [seen_ticks[tk] for tk in sorted(seen_ticks)]
+        normalized.append({
+            **orig,
+            'subdivision': subdiv,
+            'events': cols,
+        })
+    return normalized
+
+
+def normalize_system_breaks(
+    raw_breaks: Any, n_bars: int
+) -> list[int] | None:
+    if raw_breaks is None:
+        return None
+    if not isinstance(raw_breaks, list):
+        raise ValueError('system_breaks must be a list or null')
+    cleaned = sorted({int(x) for x in raw_breaks if 0 < int(x) < n_bars})
+    return cleaned
+
+
+def compute_revision_diff(
+    original_bars: Sequence[dict[str, Any]],
+    revised_bars: Sequence[dict[str, Any]],
+    auto_breaks: Sequence[int],
+    system_breaks: Sequence[int] | None,
+    *,
+    meta_changed: bool = False,
+) -> dict[str, Any]:
+    orig_map = {ev['id']: ev for bar in original_bars for ev in bar['events']}
+    cur_map = {ev['id']: ev for bar in revised_bars for ev in bar['events']}
+
+    deleted = sum(1 for eid in orig_map if eid not in cur_map)
+    added = sum(1 for eid in cur_map if eid not in orig_map)
+    modified = 0
+    for eid, orig in orig_map.items():
+        cur = cur_map.get(eid)
+        if cur is None:
+            continue
+        if (
+            cur['bar_tick'] != orig['bar_tick']
+            or cur['labels'] != orig['labels']
+            or bool(cur['flam']) != bool(orig['flam'])
+            or list(cur.get('ghost_labels') or ()) != list(orig.get('ghost_labels') or ())
+            or list(cur.get('accent_labels') or ()) != list(orig.get('accent_labels') or ())
+        ):
+            modified += 1
+
+    layout_changed = system_breaks is not None and list(system_breaks) != list(auto_breaks)
+    return {
+        'modified': modified,
+        'added': added,
+        'deleted': deleted,
+        'layout_changed': layout_changed,
+        'meta_changed': bool(meta_changed),
+    }
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def _clean_header_text(raw: Any, *, max_len: int = 160) -> str:
+    if raw is None:
+        return ''
+    return ' '.join(str(raw).split())[:max_len]
+
+
+def _resolve_header_meta(
+    raw_doc: dict[str, Any],
+    draft: dict[str, Any] | None,
+    *,
+    fallback_title: str | None = None,
+    fallback_byline: str | None = None,
+) -> tuple[str, str, str, str]:
+    meta = raw_doc.get('revision_meta') or {}
+    orig_title = (
+        _clean_header_text(meta.get('title') or fallback_title or raw_doc.get('title'))
+        or 'Untitled'
+    )
+    raw_orig_byline = meta.get('byline') if meta.get('byline') is not None else fallback_byline
+    orig_byline = _clean_header_text(raw_orig_byline)
+
+    draft_title = _clean_header_text((draft or {}).get('title'))
+    active_title = draft_title or orig_title
+
+    if draft is not None and isinstance(draft.get('byline'), str):
+        active_byline = _clean_header_text(draft.get('byline'))
+    else:
+        active_byline = orig_byline
+    return orig_title, orig_byline, active_title, active_byline
+
+
+def active_header_meta(
+    cache_dir: Path,
+    *,
+    fallback_title: str | None = None,
+    fallback_byline: str | None = None,
+) -> tuple[str, str]:
+    """Return `(active_title, active_byline)` merging `raw_prediction.json` and `draft.json`."""
+    raw_doc = _read_json(cache_dir / 'raw_prediction.json')
+    draft_path = cache_dir / 'draft.json'
+    draft = _read_json(draft_path) if draft_path.is_file() else None
+    _, _, active_title, active_byline = _resolve_header_meta(
+        raw_doc,
+        draft,
+        fallback_title=fallback_title,
+        fallback_byline=fallback_byline,
+    )
+    return active_title, active_byline
+
+
+def load_revision_state(
+    cache_dir: Path,
+    job_meta: dict[str, Any],
+    *,
+    offline: bool = False,
+) -> dict[str, Any]:
+    """Load merged initial prediction + draft state + MuseScore SVG layout for `/revise/<id>`."""
+    raw_doc = _read_json(cache_dir / 'raw_prediction.json')
+    meta = raw_doc.get('revision_meta') or {}
+    original_bars = initial_bars_from_prediction(raw_doc)
+    auto_breaks = list(meta.get('auto_system_breaks') or [])
+
+    draft_path = cache_dir / 'draft.json'
+    draft = _read_json(draft_path) if draft_path.is_file() else None
+    if draft is not None:
+        bars = validate_and_normalize_bars(draft.get('bars'), original_bars)
+        system_breaks = normalize_system_breaks(draft.get('system_breaks'), len(bars))
+        layout_approved = bool(draft.get('layout_approved', False))
+        updated_at = draft.get('updated_at')
+    else:
+        bars = original_bars
+        system_breaks = None
+        layout_approved = False
+        updated_at = None
+
+    orig_title, orig_byline, title, byline = _resolve_header_meta(
+        raw_doc,
+        draft,
+        fallback_title=job_meta.get('title') or job_meta.get('name'),
+        fallback_byline=job_meta.get('byline'),
+    )
+    render_info = render_revision_preview(
+        cache_dir,
+        name=str(job_meta.get('name') or title),
+        title=title,
+        byline=byline or None,
+        offline=offline,
+    )
+
+    meta_changed = (title != orig_title) or (byline != orig_byline)
+    diff = compute_revision_diff(
+        original_bars,
+        bars,
+        auto_breaks,
+        system_breaks,
+        meta_changed=meta_changed,
+    )
+    has_mix = (cache_dir / 'mix.mp3').is_file()
+    has_drums = (cache_dir / 'drums.mp3').is_file()
+
+    return {
+        'job_id': job_meta.get('id'),
+        'name': job_meta.get('name'),
+        'title': title,
+        'byline': byline,
+        'original_title': orig_title,
+        'original_byline': orig_byline,
+        'source_url': job_meta.get('source_url') or '',
+        'kind': meta.get('kind') or job_meta.get('kind') or 'song',
+        'purposes': list(job_meta.get('purposes') or ('read',)),
+        'out_dir': str(job_meta.get('out_dir') or ''),
+        'bpm': meta.get('bpm', 120.0),
+        'numerator': meta.get('numerator', 4),
+        'denominator': meta.get('denominator', 4),
+        'duration_seconds': meta.get('duration_seconds', 0.0),
+        'audio': {'mix': has_mix, 'drums': has_drums},
+        'kit': KIT_META,
+        'mutex_groups': [list(g) for g in MUTEX_GROUPS],
+        'auto_system_breaks': auto_breaks,
+        'system_breaks': system_breaks,
+        'bars': bars,
+        'original_bars': original_bars,
+        'diff': diff,
+        'layout_approved': layout_approved,
+        'updated_at': updated_at,
+        'revision': job_meta.get('revision') or {},
+        'render': render_info,
+        'contrib_endpoint': active_contrib_endpoint(),
+    }
+
+
+def save_revision_draft(
+    cache_dir: Path,
+    payload: dict[str, Any],
+    *,
+    fallback_title: str | None = None,
+    fallback_byline: str | None = None,
+) -> tuple[dict[str, Any], float]:
+    """Validate and atomically persist `draft.json`, returning `(diff, updated_at)`."""
+    raw_doc = _read_json(cache_dir / 'raw_prediction.json')
+    meta = raw_doc.get('revision_meta') or {}
+    original_bars = initial_bars_from_prediction(raw_doc)
+    auto_breaks = list(meta.get('auto_system_breaks') or [])
+
+    draft_path = cache_dir / 'draft.json'
+    prev_draft = _read_json(draft_path) if draft_path.is_file() else {}
+
+    if 'bars' in payload:
+        bars = validate_and_normalize_bars(payload['bars'], original_bars)
+    elif prev_draft.get('bars') is not None:
+        bars = validate_and_normalize_bars(prev_draft.get('bars'), original_bars)
+    else:
+        bars = copy.deepcopy(original_bars)
+    raw_breaks = (
+        payload['system_breaks'] if 'system_breaks' in payload else prev_draft.get('system_breaks')
+    )
+    system_breaks = normalize_system_breaks(raw_breaks, len(bars))
+    if 'layout_approved' in payload:
+        layout_approved = bool(payload.get('layout_approved'))
+    else:
+        layout_approved = bool(prev_draft.get('layout_approved', False))
+
+    if 'title' in payload:
+        draft_title: str | None = _clean_header_text(payload.get('title')) or None
+    else:
+        draft_title = _clean_header_text(prev_draft.get('title')) or None
+
+    if 'byline' in payload:
+        raw_b = payload.get('byline')
+        draft_byline: str | None = None if raw_b is None else _clean_header_text(raw_b)
+    elif isinstance(prev_draft.get('byline'), str):
+        draft_byline = _clean_header_text(prev_draft.get('byline'))
+    else:
+        draft_byline = None
+
+    draft_doc = {
+        'schema_version': 1,
+        'updated_at': time.time(),
+        'title': draft_title,
+        'byline': draft_byline,
+        'system_breaks': system_breaks,
+        'layout_approved': layout_approved,
+        'bars': bars,
+    }
+    orig_title, orig_byline, active_title, active_byline = _resolve_header_meta(
+        raw_doc,
+        draft_doc,
+        fallback_title=fallback_title,
+        fallback_byline=fallback_byline,
+    )
+    meta_changed = (active_title != orig_title) or (active_byline != orig_byline)
+    diff = compute_revision_diff(
+        original_bars,
+        bars,
+        auto_breaks,
+        system_breaks,
+        meta_changed=meta_changed,
+    )
+
+    atomic_write_json(draft_path, draft_doc)
+    return diff, float(draft_doc['updated_at'])
+
+
+def _to_score_bars(bars: Sequence[dict[str, Any]]) -> list[ScoreBar]:
+    out: list[ScoreBar] = []
+    for idx, bar in enumerate(bars):
+        notes: list[ScoreNote] = []
+        for col in bar['events']:
+            tk = int(col['bar_tick'])
+            vel = int(col.get('velocity', 90))
+            flam = bool(col.get('flam', False))
+            ghost_set = set(col.get('ghost_labels') or ())
+            accent_set = set(col.get('accent_labels') or ())
+            flam_applied = False
+            for lbl in col['labels']:
+                spec = EXTENDED_PERCUSSION_KIT.instruments.get(lbl)
+                if spec is None:
+                    continue
+                use_flam = False
+                if flam and spec.allow_flam and not flam_applied:
+                    use_flam = True
+                    flam_applied = True
+                note_vel = (
+                    GHOST_VELOCITY
+                    if lbl in ghost_set
+                    else (ACCENT_VELOCITY if lbl in accent_set else vel)
+                )
+                notes.append(
+                    ScoreNote(
+                        bar_tick=tk,
+                        label=lbl,
+                        duration_ticks=120,
+                        velocity=note_vel,
+                        flam=use_flam,
+                        note_id=col['id'],
+                    )
+                )
+        out.append(
+            ScoreBar(
+                bar_number=int(bar.get('bar_number', idx + 1)),
+                start_tick=int(bar['start_tick']),
+                duration_ticks=int(bar['duration_ticks']),
+                numerator=int(bar['numerator']),
+                denominator=int(bar['denominator']),
+                notes=tuple(notes),
+                start_seconds=bar.get('start_seconds'),
+                end_seconds=bar.get('end_seconds'),
+            )
+        )
+    return out
+
+
+def _engrave_config(system_breaks: Sequence[int] | None) -> EngraveConfig:
+    if system_breaks is not None:
+        return EngraveConfig(system_breaks=tuple(int(i) for i in system_breaks))
+    return EngraveConfig()
+
+
+def _load_active_revision(
+    cache_dir: Path,
+) -> tuple[
+    dict[str, Any],
+    dict[str, Any] | None,
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[int],
+    list[int] | None,
+    SwingSpec,
+]:
+    raw_doc = _read_json(cache_dir / 'raw_prediction.json')
+    meta = raw_doc.get('revision_meta') or {}
+    original_bars = initial_bars_from_prediction(raw_doc)
+    _, swing = _extract_source_score_bars(raw_doc)
+    auto_breaks = list(meta.get('auto_system_breaks') or [])
+
+    draft_path = cache_dir / 'draft.json'
+    draft = _read_json(draft_path) if draft_path.is_file() else None
+    if draft is not None:
+        bars = validate_and_normalize_bars(draft.get('bars'), original_bars)
+        system_breaks = normalize_system_breaks(draft.get('system_breaks'), len(bars))
+    else:
+        bars = original_bars
+        system_breaks = None
+    return raw_doc, draft, original_bars, bars, auto_breaks, system_breaks, swing
+
+
+_HEX_VERSION_RE = re.compile(r'^[0-9a-f]{8,64}$')
+_VIEWBOX_RE = re.compile(r'viewBox="([^"]+)"')
+_WIDTH_MM_RE = re.compile(r'width="([\d.]+)mm"')
+_PATH_TOKEN_RE = re.compile(r'[A-Za-z]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?')
+
+
+def _svg_path_bbox(d: str) -> tuple[float, float, float, float] | None:
+    tokens = _PATH_TOKEN_RE.findall(d)
+    if not tokens:
+        return None
+    xs: list[float] = []
+    ys: list[float] = []
+    cur_x = 0.0
+    cur_y = 0.0
+    cmd = ''
+    idx = 0
+
+    def _num(i: int) -> float:
+        return float(tokens[i])
+
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok.isalpha():
+            cmd = tok
+            idx += 1
+            continue
+        if cmd in ('H', 'h'):
+            val = _num(idx)
+            cur_x = val if cmd == 'H' else cur_x + val
+            xs.append(cur_x)
+            ys.append(cur_y)
+            idx += 1
+        elif cmd in ('V', 'v'):
+            val = _num(idx)
+            cur_y = val if cmd == 'V' else cur_y + val
+            xs.append(cur_x)
+            ys.append(cur_y)
+            idx += 1
+        elif cmd in ('C', 'c') and idx + 5 < len(tokens):
+            base_x = 0.0 if cmd == 'C' else cur_x
+            base_y = 0.0 if cmd == 'C' else cur_y
+            for off in (0, 2, 4):
+                xs.append(base_x + _num(idx + off))
+                ys.append(base_y + _num(idx + off + 1))
+            cur_x = xs[-1]
+            cur_y = ys[-1]
+            idx += 6
+        elif cmd in ('Q', 'q', 'S', 's') and idx + 3 < len(tokens):
+            base_x = 0.0 if cmd.isupper() else cur_x
+            base_y = 0.0 if cmd.isupper() else cur_y
+            for off in (0, 2):
+                xs.append(base_x + _num(idx + off))
+                ys.append(base_y + _num(idx + off + 1))
+            cur_x = xs[-1]
+            cur_y = ys[-1]
+            idx += 4
+        elif idx + 1 < len(tokens) and not tokens[idx + 1].isalpha():
+            base_x = 0.0 if cmd.isupper() else cur_x
+            base_y = 0.0 if cmd.isupper() else cur_y
+            cur_x = base_x + _num(idx)
+            cur_y = base_y + _num(idx + 1)
+            xs.append(cur_x)
+            ys.append(cur_y)
+            if cmd == 'M':
+                cmd = 'L'
+            elif cmd == 'm':
+                cmd = 'l'
+            idx += 2
+        else:
+            idx += 1
+
+    if not xs or not ys:
+        return None
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _parse_svg_header_boxes(
+    svg_path: Path,
+    vb_w: float,
+    vb_h: float,
+    first_measure_y: float | None,
+) -> dict[str, Any]:
+    title_boxes: list[tuple[float, float, float, float]] = []
+    byline_boxes: list[tuple[float, float, float, float]] = []
+    y_cap = vb_h * 0.122
+    if first_measure_y is not None:
+        y_cap = min(y_cap, first_measure_y - vb_h * 0.015)
+
+    try:
+        root = ET.parse(svg_path).getroot()
+    except ET.ParseError:
+        root = None
+
+    if root is not None:
+        for el in root.iter():
+            if el.attrib.get('class') != 'Text':
+                continue
+            d = el.attrib.get('d')
+            if not d:
+                continue
+            box = _svg_path_bbox(d)
+            if box is None:
+                continue
+            x0, y0, x1, y1 = box
+            cy = (y0 + y1) * 0.5
+            if cy <= 0 or cy >= y_cap:
+                continue
+            if cy < vb_h * 0.092:
+                title_boxes.append(box)
+            elif x1 > vb_w * 0.45:
+                byline_boxes.append(box)
+
+    if title_boxes:
+        tx0 = min(b[0] for b in title_boxes)
+        ty0 = min(b[1] for b in title_boxes)
+        tx1 = max(b[2] for b in title_boxes)
+        ty1 = max(b[3] for b in title_boxes)
+        pad_x = vb_w * 0.024
+        half_w = max(vb_w * 0.22, abs(tx1 - vb_w * 0.5) + pad_x, abs(vb_w * 0.5 - tx0) + pad_x)
+        half_w = min(half_w, vb_w * 0.44)
+        title_box = {
+            'x': round(vb_w * 0.5 - half_w, 2),
+            'y': round(max(vb_h * 0.02, ty0 - vb_h * 0.008), 2),
+            'w': round(half_w * 2.0, 2),
+            'h': round(max(vb_h * 0.038, (ty1 - ty0) + vb_h * 0.016), 2),
+        }
+    else:
+        title_box = {
+            'x': round(vb_w * 0.26, 2),
+            'y': round(vb_h * 0.044, 2),
+            'w': round(vb_w * 0.48, 2),
+            'h': round(vb_h * 0.038, 2),
+        }
+
+    right_anchor = vb_w * 0.929
+    if byline_boxes:
+        bx0 = min(b[0] for b in byline_boxes)
+        by0 = min(b[1] for b in byline_boxes)
+        bx1 = max(b[2] for b in byline_boxes)
+        by1 = max(b[3] for b in byline_boxes)
+        rx = min(vb_w * 0.955, max(right_anchor, bx1 + vb_w * 0.014))
+        lx = max(vb_w * 0.07, min(bx0 - vb_w * 0.018, rx - vb_w * 0.20))
+        byline_box = {
+            'x': round(lx, 2),
+            'y': round(min(by0 - vb_h * 0.005, vb_h * 0.095), 2),
+            'w': round(rx - lx, 2),
+            'h': round(max(vb_h * 0.022, (by1 - by0) + vb_h * 0.010), 2),
+        }
+    else:
+        w_def = vb_w * 0.20
+        byline_box = {
+            'x': round(right_anchor - w_def, 2),
+            'y': round(vb_h * 0.095, 2),
+            'w': round(w_def, 2),
+            'h': round(vb_h * 0.022, 2),
+        }
+
+    return {'page': 1, 'title': title_box, 'byline': byline_box}
+
+
+def _parse_svg_page_info(
+    svg_path: Path, page_num: int, *, mpos_dpi: float = 1200.0
+) -> dict[str, Any]:
+    with svg_path.open('r', encoding='utf-8', errors='replace') as fh:
+        head = fh.read(4096)
+    vb_w = 9921.26
+    vb_h = 14031.5
+    vb_match = _VIEWBOX_RE.search(head)
+    if vb_match:
+        nums = vb_match.group(1).replace(',', ' ').split()
+        if len(nums) == 4:
+            vb_w = float(nums[2])
+            vb_h = float(nums[3])
+    dpi_units = 12.0 * float(mpos_dpi)
+    mm_match = _WIDTH_MM_RE.search(head)
+    if mm_match and float(mm_match.group(1)) > 0:
+        w_mm = float(mm_match.group(1))
+        scale = vb_w / (w_mm / 25.4 * dpi_units)
+    else:
+        scale = vb_w / (210.0 / 25.4 * dpi_units)
+    return {
+        'page': page_num,
+        'file': svg_path.name,
+        'width': round(vb_w, 2),
+        'height': round(vb_h, 2),
+        'scale': scale,
+    }
+
+
+def _parse_pos_xml(path: Path) -> list[dict[str, float | int]]:
+    root = ET.parse(path).getroot()
+    elements: dict[str, dict[str, float | int]] = {}
+    for el in root.findall('./elements/element'):
+        el_id = el.attrib.get('id')
+        if el_id is None:
+            continue
+        elements[el_id] = {
+            'x': float(el.attrib.get('x', 0.0)),
+            'y': float(el.attrib.get('y', 0.0)),
+            'sx': float(el.attrib.get('sx', 0.0)),
+            'sy': float(el.attrib.get('sy', 0.0)),
+            'page': int(float(el.attrib.get('page', 0))),
+        }
+    items: list[dict[str, float | int]] = []
+    for ev in root.findall('./events/event'):
+        el_id = ev.attrib.get('elid')
+        if el_id is None or el_id not in elements:
+            continue
+        info = elements[el_id]
+        items.append(
+            {
+                **info,
+                'pos_ms': float(ev.attrib.get('position', 0.0)),
+            }
+        )
+    return items
+
+
+def _nominal_bar_starts(bars: Sequence[dict[str, Any]], bpm: float) -> tuple[list[float], float]:
+    eff_bpm = float(f'{max(20.0, float(bpm)):.3f}')
+    ms_per_tick = 60000.0 / (eff_bpm * TPQ)
+    starts: list[float] = [0.0]
+    acc = 0.0
+    for bar in bars:
+        acc += float(bar['duration_ticks']) * ms_per_tick
+        starts.append(acc)
+    return starts, ms_per_tick
+
+
+def _nearest_nom_bar(pos_ms: float, nom_bar_starts: Sequence[float]) -> int:
+    if not nom_bar_starts:
+        return 0
+    return min(range(len(nom_bar_starts)), key=lambda i: abs(nom_bar_starts[i] - pos_ms))
+
+
+def _snap_bar_tick(
+    raw_tick: float,
+    duration_ticks: int,
+    bar_events: Sequence[dict[str, Any]],
+) -> int:
+    if bar_events:
+        closest = min(
+            (int(ev['bar_tick']) for ev in bar_events),
+            key=lambda tk: abs(tk - raw_tick),
+        )
+        if abs(closest - raw_tick) <= 30.0:
+            return max(0, min(max(0, duration_ticks - 1), closest))
+    snapped = int(round(raw_tick / 20.0) * 20)
+    return max(0, min(max(0, duration_ticks - 1), snapped))
+
+
+def parse_musescore_layout(
+    svg_paths: Sequence[Path],
+    mpos_path: Path,
+    spos_path: Path,
+    bars: Sequence[dict[str, Any]],
+    bpm: float,
+    *,
+    mpos_dpi: float = 1200.0,
+) -> dict[str, Any]:
+    """Build exact SVG page dimensions, bar hit rects (`mpos`), and segment positions (`spos`)."""
+    raw_pages = [
+        _parse_svg_page_info(Path(p), idx + 1, mpos_dpi=mpos_dpi)
+        for idx, p in enumerate(svg_paths)
+    ]
+    page_by_num = {p['page']: p for p in raw_pages}
+    num_bars = len(bars)
+    nom_starts, ms_per_tick = _nominal_bar_starts(bars, bpm)
+
+    mpos_items = _parse_pos_xml(mpos_path)
+    spos_items = _parse_pos_xml(spos_path)
+
+    measures: list[dict[str, Any]] = []
+    for idx, item in enumerate(mpos_items):
+        page_num = max(1, min(len(raw_pages), int(item['page']) + 1)) if raw_pages else 1
+        scale = float(page_by_num.get(page_num, {}).get('scale', 1.0 / 12.0))
+        bar_start = _nearest_nom_bar(float(item['pos_ms']), nom_starts[:num_bars])
+        if idx + 1 < len(mpos_items):
+            next_bar = _nearest_nom_bar(float(mpos_items[idx + 1]['pos_ms']), nom_starts[:num_bars])
+            bar_end = max(bar_start + 1, min(num_bars, next_bar))
+        else:
+            bar_end = min(num_bars, bar_start + 1)
+
+        nom_s = nom_starts[bar_start]
+        nom_e = nom_starts[min(bar_end, len(nom_starts) - 1)]
+        x = round(float(item['x']) * scale, 2)
+        y = round(float(item['y']) * scale, 2)
+        w = round(float(item['sx']) * scale, 2)
+        h = round(float(item['sy']) * scale, 2)
+        measures.append(
+            {
+                'id': idx,
+                'page': page_num,
+                'x': x,
+                'y': y,
+                'w': w,
+                'h': h,
+                'bar_start': bar_start,
+                'bar_end': bar_end,
+                'is_multirest': (bar_end - bar_start) > 1,
+                'segments': [],
+                '_nom_start': nom_s,
+                '_nom_end': nom_e,
+                '_seen_ticks': set(),
+            }
+        )
+
+    for seg in spos_items:
+        if not measures:
+            break
+        page_num = max(1, min(len(raw_pages), int(seg['page']) + 1)) if raw_pages else 1
+        scale = float(page_by_num.get(page_num, {}).get('scale', 1.0 / 12.0))
+        sx = float(seg['x']) * scale
+        pos_ms = float(seg['pos_ms'])
+
+        target: dict[str, Any] | None = None
+        for m in measures:
+            if m['page'] == page_num and (m['_nom_start'] - 2.0 <= pos_ms < m['_nom_end'] - 2.0):
+                target = m
+                break
+        if target is None:
+            on_page = [m for m in measures if m['page'] == page_num]
+            pool = on_page or measures
+            target = min(
+                pool,
+                key=lambda m: (
+                    0 if m['x'] - 25.0 <= sx <= m['x'] + m['w'] + 25.0 else 1,
+                    abs((m['_nom_start'] + m['_nom_end']) * 0.5 - pos_ms),
+                ),
+            )
+        if target['is_multirest']:
+            continue
+
+        b_idx = target['bar_start']
+        bar = bars[b_idx]
+        dur_ticks = max(1, int(bar['duration_ticks']))
+        raw_tick = max(0.0, (pos_ms - target['_nom_start']) / ms_per_tick)
+        bar_tick = _snap_bar_tick(raw_tick, dur_ticks, bar['events'])
+        if bar_tick in target['_seen_ticks']:
+            continue
+        target['_seen_ticks'].add(bar_tick)
+        seg_x = round(max(target['x'], min(target['x'] + target['w'], sx)), 2)
+        seg_w = round(max(0.0, float(seg['sx']) * scale), 2)
+        target['segments'].append(
+            {
+                'x': seg_x,
+                'w': seg_w,
+                'bar_tick': bar_tick,
+                'frac': round(bar_tick / dur_ticks, 6),
+                'pos_ms': round(pos_ms, 2),
+            }
+        )
+
+    for m in measures:
+        m['segments'].sort(key=lambda s: int(s['bar_tick']))
+        m.pop('_nom_start', None)
+        m.pop('_nom_end', None)
+        m.pop('_seen_ticks', None)
+
+    ordered = sorted(measures, key=lambda m: (m['page'], m['y'], m['x']))
+    groups: list[list[dict[str, Any]]] = []
+    for m in ordered:
+        if (
+            groups
+            and groups[-1][0]['page'] == m['page']
+            and abs(m['y'] - groups[-1][0]['y'])
+            <= max(40.0, 0.35 * max(m['h'], groups[-1][0]['h']))
+        ):
+            groups[-1].append(m)
+        else:
+            groups.append([m])
+
+    rows: list[dict[str, Any]] = []
+    cell_cursor = 0
+    for r_idx, grp in enumerate(groups):
+        grp_sorted = sorted(grp, key=lambda m: m['x'])
+        bar_start = int(grp_sorted[0]['bar_start'])
+        bar_end = int(grp_sorted[-1]['bar_end'])
+        cell_count = len(grp_sorted)
+        rows.append(
+            {
+                'row_index': r_idx,
+                'page': int(grp_sorted[0]['page']),
+                'cell_start': cell_cursor,
+                'cell_end': cell_cursor + cell_count,
+                'bar_start': bar_start,
+                'bar_end': bar_end,
+                'count': cell_count,
+                'bar_count': bar_end - bar_start,
+                'y': round(min(float(m['y']) for m in grp_sorted), 2),
+                'h': round(max(float(m['h']) for m in grp_sorted), 2),
+                'right_x': round(max(float(m['x']) + float(m['w']) for m in grp_sorted), 2),
+            }
+        )
+        cell_cursor += cell_count
+
+    clean_pages = [
+        {'page': p['page'], 'file': p['file'], 'width': p['width'], 'height': p['height']}
+        for p in raw_pages
+    ]
+    header = None
+    if svg_paths and clean_pages:
+        first_p = clean_pages[0]
+        first_row_y = next((float(r['y']) for r in rows if int(r['page']) == 1), None)
+        header = _parse_svg_header_boxes(
+            Path(svg_paths[0]),
+            float(first_p['width']),
+            float(first_p['height']),
+            first_row_y,
+        )
+    return {
+        'pages': clean_pages,
+        'measures': ordered,
+        'rows': rows,
+        'header': header,
+    }
+
+
+def _prune_preview_cache(preview_root: Path, keep_version: str, max_keep: int = 2) -> None:
+    if not preview_root.is_dir():
+        return
+    dirs = [
+        p
+        for p in preview_root.iterdir()
+        if p.is_dir() and not p.name.startswith('.') and p.name != keep_version
+    ]
+    dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in dirs[max(0, max_keep - 1) :]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def _layout_matches_system_breaks(
+    layout: dict[str, Any], system_breaks: Sequence[int]
+) -> bool:
+    rows = layout.get('rows') or []
+    if not rows:
+        return True
+    max_bar = max(int(r['bar_end']) for r in rows)
+    expected = [int(b) for b in system_breaks if 0 < int(b) < max_bar]
+    actual = [int(r['bar_start']) for r in rows[1:]]
+    return actual == expected
+
+
+def render_revision_preview(
+    cache_dir: Path,
+    *,
+    name: str,
+    title: str | None,
+    byline: str | None,
+    offline: bool = False,
+) -> dict[str, Any]:
+    """Render current revision state with MuseScore 4 to exact SVGs + mpos/spos layout."""
+    raw_doc, draft, _orig_bars, bars, _auto_breaks, system_breaks, swing = _load_active_revision(
+        cache_dir
+    )
+    meta = raw_doc.get('revision_meta') or {}
+    _, _, active_title, active_byline = _resolve_header_meta(
+        raw_doc,
+        draft,
+        fallback_title=title or name,
+        fallback_byline=byline,
+    )
+    score_bars = _to_score_bars(bars)
+    score_meta = ScoreMetadata(
+        title=active_title,
+        artist=active_byline or None,
+        bpm=float(meta.get('bpm', 120.0)),
+        numerator=int(meta.get('numerator', 4)),
+        denominator=int(meta.get('denominator', 4)),
+    )
+    cfg = _engrave_config(system_breaks)
+    xml_bytes, auto_needs_lock = _build_musicxml_bytes_with_lock_hint(
+        score_bars,
+        metadata=score_meta,
+        swing=swing,
+        profile=EXTENDED_PERCUSSION_KIT,
+        config=cfg,
+    )
+    auto_lock = system_breaks is None and auto_needs_lock
+    cache_tag = b'\n--svg-preview-locked--' if auto_lock else b'\n--svg-preview--'
+    version = hashlib.sha256(xml_bytes + cache_tag).hexdigest()[:16]
+    preview_root = cache_dir / 'preview'
+    preview_root.mkdir(parents=True, exist_ok=True)
+    ver_dir = preview_root / version
+    layout_path = ver_dir / 'layout.json'
+
+    if layout_path.is_file():
+        layout = _read_json(layout_path)
+        pages = layout.get('pages') or []
+        if pages and all((ver_dir / p['file']).is_file() for p in pages):
+            (preview_root / 'current.txt').write_text(version, encoding='utf-8')
+            return {'version': version, 'layout': layout}
+
+    breaks_sig = '' if system_breaks is None else ','.join(str(b) for b in system_breaks)
+    lock_hint_path = preview_root / 'lock_hint.txt'
+    hinted_lock = (
+        bool(breaks_sig)
+        and lock_hint_path.is_file()
+        and lock_hint_path.read_text(encoding='utf-8').strip() == breaks_sig
+    )
+    initial_lock = auto_lock or hinted_lock
+
+    def _run_preview_pass(target_dir: Path, *, lock_breaks: bool) -> dict[str, Any]:
+        xml_path = target_dir / 'score.musicxml'
+        xml_path.write_bytes(xml_bytes)
+        report = render_mod.render_with_musescore(
+            xml_path,
+            target_dir,
+            formats=('svg', 'mpos', 'spos'),
+            export_thumbnail=False,
+            allow_download=not offline,
+            lock_system_breaks=lock_breaks,
+        )
+        svg_list = [Path(p) for p in report.pages.get('svg', ())]
+        mpos_str = report.outputs.get('mpos')
+        spos_str = report.outputs.get('spos')
+        if (
+            not report.available
+            or not svg_list
+            or not mpos_str
+            or not spos_str
+            or not Path(mpos_str).is_file()
+            or not Path(spos_str).is_file()
+        ):
+            reason = (
+                report.error or '; '.join(report.warnings) or 'MuseScore SVG/mpos render failed'
+            )
+            raise RuntimeError(f'MuseScore preview unavailable: {reason}')
+        return parse_musescore_layout(
+            svg_list,
+            Path(mpos_str),
+            Path(spos_str),
+            bars,
+            score_meta.bpm,
+        )
+
+    staging = Path(tempfile.mkdtemp(prefix='.render-', dir=preview_root))
+    try:
+        layout = _run_preview_pass(staging, lock_breaks=initial_lock)
+        if (
+            system_breaks is not None
+            and not hinted_lock
+            and not _layout_matches_system_breaks(layout, system_breaks)
+        ):
+            locked_staging = Path(tempfile.mkdtemp(prefix='.render-lock-', dir=preview_root))
+            try:
+                layout = _run_preview_pass(locked_staging, lock_breaks=True)
+            except Exception:
+                shutil.rmtree(locked_staging, ignore_errors=True)
+                raise
+            shutil.rmtree(staging, ignore_errors=True)
+            staging = locked_staging
+            lock_hint_path.write_text(breaks_sig, encoding='utf-8')
+        elif system_breaks is None or (not hinted_lock and lock_hint_path.is_file()):
+            lock_hint_path.unlink(missing_ok=True)
+        atomic_write_json(staging / 'layout.json', layout)
+        if ver_dir.exists():
+            shutil.rmtree(ver_dir, ignore_errors=True)
+        staging.rename(ver_dir)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    (preview_root / 'current.txt').write_text(version, encoding='utf-8')
+    _prune_preview_cache(preview_root, version, max_keep=2)
+    return {'version': version, 'layout': layout}
+
+
+def get_preview_svg_path(
+    cache_dir: Path,
+    page_num: int,
+    version: str | None = None,
+) -> Path | None:
+    """Resolve the cached MuseScore SVG file for 1-based `page_num` and `version`."""
+    preview_root = cache_dir / 'preview'
+    ver = (version or '').strip()
+    if not ver:
+        cur = preview_root / 'current.txt'
+        if not cur.is_file():
+            return None
+        ver = cur.read_text(encoding='utf-8').strip()
+    if not _HEX_VERSION_RE.fullmatch(ver):
+        return None
+    ver_dir = preview_root / ver
+    layout_path = ver_dir / 'layout.json'
+    if not layout_path.is_file():
+        return None
+    layout = _read_json(layout_path)
+    for p in layout.get('pages') or ():
+        if int(p.get('page', -1)) == page_num:
+            fname = str(p.get('file') or '')
+            if not fname or '/' in fname or '\\' in fname:
+                return None
+            target = ver_dir / fname
+            return target if target.is_file() else None
+    return None
+
+
+def finalize_score_artifacts(
+    artifacts: Any,
+    wanted: frozenset[str],
+    renders: Sequence[str],
+) -> tuple[list[Path], str | None, dict[str, Any]]:
+    """Keep only user-selected formats from `write_score_bundle` output and build warning/doc."""
+    files: list[Path] = []
+    warning: str | None = None
+    rendered = artifacts.musescore
+    render_failed = bool(renders) and (
+        rendered is None or not rendered.available or bool(rendered.error)
+    )
+    keep_xml = 'musicxml' in wanted or render_failed
+    score_doc = artifacts.to_dict()
+    if keep_xml:
+        files.append(artifacts.musicxml)
+    else:
+        artifacts.musicxml.unlink(missing_ok=True)
+        score_doc.pop('musicxml', None)
+    if 'mid' in wanted:
+        files.append(artifacts.midi)
+    else:
+        artifacts.midi.unlink(missing_ok=True)
+        score_doc.pop('midi', None)
+    if artifacts.mxl is not None:
+        files.append(artifacts.mxl)
+    if rendered is not None and rendered.available:
+        files += [Path(p) for fmt, p in rendered.outputs.items() if fmt != 'png']
+        files += [Path(p) for p in rendered.pages.get('png', ())]
+    if render_failed:
+        reason = 'not run' if rendered is None else rendered.error or 'unavailable'
+        warning = f'MuseScore rendering failed: {reason}'
+        if 'musicxml' not in wanted:
+            warning += '; the MusicXML was kept instead'
+    return files, warning, score_doc
+
+
+def re_engrave_revision(
+    cache_dir: Path,
+    out_dir: Path,
+    *,
+    name: str,
+    purposes: tuple[str, ...],
+    title: str | None,
+    byline: str | None,
+    offline: bool,
+    purpose_formats: dict[str, tuple[str, ...]],
+    musescore_formats: tuple[str, ...],
+    scrub_paths: bool = False,
+) -> tuple[list[Path], str | None, dict[str, Any]]:
+    """Regenerate PDF/PNG/MusicXML/MSCZ/MIDI in `out_dir` from current revised draft."""
+    raw_doc, draft, original_bars, bars, auto_breaks, system_breaks, swing = _load_active_revision(
+        cache_dir
+    )
+    meta = raw_doc.get('revision_meta') or {}
+    orig_title, orig_byline, active_title, active_byline = _resolve_header_meta(
+        raw_doc,
+        draft,
+        fallback_title=title or name,
+        fallback_byline=byline,
+    )
+    meta_changed = (active_title != orig_title) or (active_byline != orig_byline)
+    diff = compute_revision_diff(
+        original_bars,
+        bars,
+        auto_breaks,
+        system_breaks,
+        meta_changed=meta_changed,
+    )
+
+    score_bars = _to_score_bars(bars)
+    score_meta = ScoreMetadata(
+        title=active_title,
+        artist=active_byline or None,
+        bpm=float(meta.get('bpm', 120.0)),
+        numerator=int(meta.get('numerator', 4)),
+        denominator=int(meta.get('denominator', 4)),
+    )
+    wanted = frozenset(fmt for p in purposes for fmt in purpose_formats.get(p, ()))
+    if not wanted:
+        wanted = frozenset(purpose_formats['edit'])
+    renders = tuple(fmt for fmt in musescore_formats if fmt in wanted)
+    cfg = _engrave_config(system_breaks)
+
+    artifacts = write_score_bundle(
+        out_dir,
+        score_bars,
+        metadata=score_meta,
+        swing=swing,
+        profile=EXTENDED_PERCUSSION_KIT,
+        config=cfg,
+        export_mxl='mxl' in wanted,
+        export_musescore=bool(renders),
+        musescore_formats=renders or ('pdf',),
+        export_thumbnail='thumbnail' in wanted,
+        allow_download=not offline,
+        basename=name,
+    )
+    files, warning, _score_doc = finalize_score_artifacts(artifacts, wanted, renders)
+    if scrub_paths:
+        _score_doc = scrub_score_doc_paths(_score_doc)
+        if warning is not None:
+            warning = redact_local_paths(warning)
+
+    if 'json' in wanted:
+        out_raw = dict(raw_doc)
+        if scrub_paths:
+            out_raw['score'] = _score_doc
+        json_path = out_dir / f'{name}.json'
+        atomic_write_json(
+            json_path,
+            {
+                **out_raw,
+                'revision': {
+                    'title': active_title,
+                    'byline': active_byline,
+                    'system_breaks': system_breaks,
+                    'auto_system_breaks': auto_breaks,
+                    'diff': diff,
+                    'bars': bars,
+                },
+            },
+        )
+        files.insert(0, json_path)
+    return files, warning, diff
+
+
+def build_contrib_zip(
+    cache_dir: Path,
+    dst_path: Path,
+    *,
+    name: str,
+    title: str | None,
+    byline: str | None,
+    source_url: str | None,
+    contributor: str | None,
+    all_bars_verified: bool = False,
+) -> tuple[int, str, dict[str, Any], dict[str, str]]:
+    """Bundle features, MP3 drums, timeline, and labels into a ZIP at `dst_path`."""
+    raw_doc, draft, original_bars, bars, auto_breaks, system_breaks, swing = _load_active_revision(
+        cache_dir
+    )
+    rmeta = raw_doc.get('revision_meta') or {}
+    orig_title, orig_byline, active_title, active_byline = _resolve_header_meta(
+        raw_doc,
+        draft,
+        fallback_title=title or name,
+        fallback_byline=byline,
+    )
+    meta_changed = (active_title != orig_title) or (active_byline != orig_byline)
+    diff = compute_revision_diff(
+        original_bars,
+        bars,
+        auto_breaks,
+        system_breaks,
+        meta_changed=meta_changed,
+    )
+
+    score_meta = ScoreMetadata(
+        title=active_title,
+        artist=active_byline or None,
+        bpm=float(rmeta.get('bpm', 120.0)),
+        numerator=int(rmeta.get('numerator', 4)),
+        denominator=int(rmeta.get('denominator', 4)),
+    )
+    score_xml = build_musicxml_bytes(
+        _to_score_bars(bars),
+        score_meta,
+        profile=EXTENDED_PERCUSSION_KIT,
+        swing=swing,
+        config=_engrave_config(system_breaks),
+    )
+
+    consensus_path = cache_dir / 'consensus.json'
+    consensus_doc: dict[str, Any] | None = None
+    if consensus_path.is_file():
+        loaded_cons = _read_json(consensus_path)
+        if isinstance(loaded_cons, dict):
+            consensus_doc = loaded_cons
+
+    alignment_path = cache_dir / 'onset_alignment.json'
+    alignment_doc: dict[str, Any] | None = None
+    if alignment_path.is_file():
+        loaded_align = _read_json(alignment_path)
+        if isinstance(loaded_align, dict):
+            alignment_doc = loaded_align
+
+    labels_bars: list[dict[str, Any]] = bars
+    trusted_mask: list[bool] | None = None
+    if consensus_doc is not None:
+        raw_mask = consensus_doc.get('trusted_bar_mask')
+        if isinstance(raw_mask, list) and len(raw_mask) == len(bars):
+            trusted_mask = [bool(x) for x in raw_mask]
+            labels_bars = [
+                {**bar, 'trusted': trusted_mask[idx]} for idx, bar in enumerate(bars)
+            ]
+
+    revised_events: list[dict[str, Any]] = []
+    for bar in bars:
+        b_idx = bar['bar_index']
+        is_trusted = (
+            bool(trusted_mask[b_idx])
+            if (trusted_mask is not None and 0 <= b_idx < len(trusted_mask))
+            else True
+        )
+        for col in bar['events']:
+            ev_entry: dict[str, Any] = {
+                'id': col['id'],
+                'bar_index': b_idx,
+                'bar_tick': col['bar_tick'],
+                'grid_time_seconds': col.get('grid_time_seconds'),
+                'source_time_seconds': (
+                    col.get('source_time_seconds') if col.get('origin') == 'model' else None
+                ),
+                'labels': col['labels'],
+                'canonical_labels': project_canonical_9(col['labels']),
+                'ghost_labels': list(col.get('ghost_labels') or ()),
+                'accent_labels': list(col.get('accent_labels') or ()),
+                'velocity': int(col.get('velocity', 90)),
+                'flam': bool(col.get('flam', False)),
+                'origin': col.get('origin', 'human'),
+            }
+            if col.get('tremolo_labels'):
+                ev_entry['tremolo_labels'] = dict(col['tremolo_labels'])
+            if col.get('articulation_labels'):
+                ev_entry['articulation_labels'] = {
+                    k: list(v) for k, v in col['articulation_labels'].items()
+                }
+            if col.get('grace_labels'):
+                ev_entry['grace_labels'] = dict(col['grace_labels'])
+            for ak in (
+                'aligned_time_seconds',
+                'alignment_tier',
+                'alignment_confidence',
+                'alignment_delta_ms',
+            ):
+                if ak in col:
+                    ev_entry[ak] = col[ak]
+            if isinstance(col.get('tremolo_companion'), dict):
+                ev_entry['tremolo_companion'] = dict(col['tremolo_companion'])
+            if isinstance(col.get('flam_companion'), dict):
+                ev_entry['flam_companion'] = dict(col['flam_companion'])
+            if alignment_doc is not None or 'alignment_tier' in col:
+                tier = col.get('alignment_tier')
+                eff_aligned_t = col.get('aligned_time_seconds')
+                if (
+                    eff_aligned_t is None
+                    and tier is None
+                    and col.get('source_time_seconds') is not None
+                ):
+                    eff_aligned_t = col.get('source_time_seconds')
+                    tier = 'tier1_exact'
+                sup_valid = bool(
+                    is_trusted and tier != 'tier3_ignore' and eff_aligned_t is not None
+                )
+                ev_entry['supervise_onset'] = sup_valid
+                ev_entry['supervise_cls'] = sup_valid
+                if not sup_valid:
+                    ev_entry['onset_weight'] = 0.0
+                elif str(tier).startswith('tier2'):
+                    ev_entry['onset_weight'] = 0.7
+                else:
+                    ev_entry['onset_weight'] = 1.0
+            revised_events.append(ev_entry)
+
+    revised_labels_doc: dict[str, Any] = {
+        'schema_version': 1,
+        'profile': EXTENDED_PERCUSSION_KIT.name,
+        'canonical_vocabulary': list(CANONICAL_9_ORDER),
+        'bars': labels_bars,
+        'events': revised_events,
+    }
+    if consensus_doc is not None and trusted_mask is not None:
+        revised_labels_doc['trusted_bar_mask'] = trusted_mask
+        revised_labels_doc['dropped_bar_details'] = list(
+            consensus_doc.get('dropped_bar_details') or ()
+        )
+    if alignment_doc is not None:
+        revised_labels_doc['alignment_summary'] = (
+            alignment_doc.get('trusted_summary') or alignment_doc.get('summary')
+        )
+        revised_labels_doc['ignore_time_ranges'] = list(
+            alignment_doc.get('ignore_time_ranges') or ()
+        )
+
+    clean_contrib = ' '.join(str(contributor or '').split())[:120] or None
+    version = str(rmeta.get('model_version') or _autodrum_version())
+    meta_doc: dict[str, Any] = {
+        'schema_version': 1,
+        'autodrum_version': version,
+        'model': raw_doc.get('model') or 'DrumUNet',
+        'checkpoint_version': rmeta.get('checkpoint_version')
+        or raw_doc.get('checkpoint_version'),
+        'checkpoint_sha256': rmeta.get('checkpoint_sha256')
+        or raw_doc.get('checkpoint_sha256'),
+        'name': name,
+        'title': score_meta.title,
+        'byline': score_meta.artist,
+        'source_url': source_url or None,
+        'kind': rmeta.get('kind', 'song'),
+        'audio_sha256': rmeta.get('audio_sha256'),
+        'duration_seconds': rmeta.get('duration_seconds'),
+        'bpm': score_meta.bpm,
+        'meter': [score_meta.numerator, score_meta.denominator],
+        'bar_count': len(bars),
+        'auto_system_breaks': auto_breaks,
+        'system_breaks': system_breaks,
+        'diff': diff,
+        'contributor': clean_contrib,
+        'all_bars_verified': bool(all_bars_verified),
+        'privacy_notice': 'Only for improving AutoDrum; never redistributed.',
+        'exported_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+    }
+    if consensus_doc is not None:
+        meta_doc['consensus'] = {
+            'model_a': consensus_doc.get('model_a'),
+            'model_b': consensus_doc.get('model_b'),
+            'total_bars': consensus_doc.get('total_bars', len(bars)),
+            'trusted_bars': consensus_doc.get('trusted_bars'),
+            'dropped_bars': consensus_doc.get('dropped_bars'),
+            'trusted_ratio': consensus_doc.get('trusted_ratio'),
+            'min_trusted_ratio': consensus_doc.get('min_trusted_ratio'),
+            'song_accepted': consensus_doc.get('song_accepted'),
+            'acoustic_gate_active': consensus_doc.get('acoustic_gate_active'),
+        }
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f'.{dst_path.stem}-', suffix='.zip', dir=str(dst_path.parent)
+    )
+    os.close(fd)
+    tmp_zip = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            zf.writestr('meta.json', json.dumps(meta_doc, indent=2, ensure_ascii=False) + '\n')
+            zf.writestr(
+                'revised_labels.json',
+                json.dumps(revised_labels_doc, indent=2, ensure_ascii=False) + '\n',
+            )
+            if consensus_doc is not None:
+                zf.writestr(
+                    'consensus.json',
+                    json.dumps(consensus_doc, indent=2, ensure_ascii=False) + '\n',
+                )
+            if alignment_doc is not None and alignment_path.is_file():
+                zf.write(alignment_path, arcname='onset_alignment.json')
+            zf.writestr('revised_score.musicxml', score_xml)
+            contrib_raw = dict(raw_doc)
+            if isinstance(contrib_raw.get('score'), dict):
+                contrib_raw['score'] = scrub_score_doc_paths(contrib_raw['score'])
+            zf.writestr(
+                'raw_prediction.json',
+                json.dumps(contrib_raw, indent=2, ensure_ascii=False) + '\n',
+            )
+            mel_path = cache_dir / 'drum_logmel.npz'
+            if mel_path.is_file():
+                zf.write(mel_path, arcname='drum_logmel.npz')
+            drums_path = cache_dir / 'drums.mp3'
+            if drums_path.is_file():
+                zf.write(drums_path, arcname='drums.mp3', compress_type=zipfile.ZIP_STORED)
+        os.replace(tmp_zip, dst_path)
+    except Exception:
+        tmp_zip.unlink(missing_ok=True)
+        raise
+
+    size_bytes = dst_path.stat().st_size
+    sha256_hex = file_sha256(dst_path)
+    upload_meta = {
+        'version': version,
+        'title': score_meta.title,
+        'contributor': clean_contrib or '',
+        'audio_sha256': str(rmeta.get('audio_sha256') or ''),
+        'all_bars_verified': 'true' if all_bars_verified else 'false',
+    }
+    return size_bytes, sha256_hex, diff, upload_meta
+
+
+def upload_contrib_zip(
+    zip_path: Path,
+    *,
+    size_bytes: int,
+    sha256_hex: str,
+    upload_meta: dict[str, str],
+    endpoint: str | None = None,
+    timeout: float = CONTRIB_UPLOAD_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Stream a built contribution ZIP via HTTPS POST to the remote AutoDrum endpoint."""
+    url = (endpoint or active_contrib_endpoint()).strip()
+    version = upload_meta.get('version') or _autodrum_version()
+    headers = {
+        'Content-Type': 'application/zip',
+        'Content-Length': str(size_bytes),
+        'X-Content-SHA256': sha256_hex,
+        'X-AutoDrum-Version': version,
+        'X-AutoDrum-Title': urllib.parse.quote(upload_meta.get('title') or '', safe=''),
+        'User-Agent': f'AutoDrum/{version}',
+    }
+    contributor = upload_meta.get('contributor') or ''
+    if contributor:
+        headers['X-AutoDrum-Contributor'] = urllib.parse.quote(contributor, safe='')
+    audio_sha = upload_meta.get('audio_sha256') or ''
+    if audio_sha:
+        headers['X-AutoDrum-Audio-SHA256'] = audio_sha
+    verified = upload_meta.get('all_bars_verified')
+    if verified in ('true', 'false'):
+        headers['X-AutoDrum-All-Bars-Verified'] = verified
+
+    try:
+        with zip_path.open('rb') as fp:
+            req = urllib.request.Request(url, data=fp, headers=headers, method='POST')
+            with urllib.request.urlopen(
+                req,
+                timeout=timeout,
+                context=ssl.create_default_context(),
+            ) as resp:
+                raw_resp = resp.read()
+    except urllib.error.HTTPError as exc:
+        msg = f'Contribution upload failed (HTTP {exc.code})'
+        try:
+            err_payload = exc.read().decode('utf-8', errors='replace')
+            parsed = json.loads(err_payload)
+            if isinstance(parsed, dict) and parsed.get('error'):
+                msg = str(parsed['error'])
+        except (OSError, UnicodeDecodeError, ValueError):
+            pass
+        status = exc.code if 400 <= exc.code < 600 else 502
+        raise ContribUploadError(msg, status=status) from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, 'reason', exc)
+        raise ContribUploadError(f'Contribution upload failed: {reason}', status=502) from exc
+
+    try:
+        body = json.loads(raw_resp.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ContribUploadError('Invalid response from contribution server', status=502) from exc
+    if not isinstance(body, dict) or body.get('ok') is not True or not body.get('id'):
+        raise ContribUploadError('Contribution server did not confirm receipt', status=502)
+
+    return {
+        'id': str(body['id']),
+        'received_at': str(body.get('received_at') or ''),
+        'bytes': int(body.get('bytes') or size_bytes),
+    }

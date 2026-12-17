@@ -1,0 +1,2948 @@
+"""HTTP server, job queue and live updates behind `autodrum-web`."""
+from __future__ import annotations
+
+import ctypes
+import fnmatch
+import gc
+import html
+import io
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+import zipfile
+from collections.abc import Callable, Sequence
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path, PurePosixPath
+from typing import Any
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+from ..pipeline import MUSESCORE_FORMATS, STAGES, WARMUP_STEPS, Pipeline, RunOptions
+from . import fetch
+from .fetch import AUDIO_EXTENSIONS, FetchError
+from .revise import (
+    ContribUploadError,
+    _load_active_revision,
+    _read_json,
+    _resolve_header_meta,
+    active_header_meta,
+    atomic_write_json,
+    build_contrib_zip,
+    compute_revision_diff,
+    get_preview_svg_path,
+    load_revision_state,
+    normalize_system_breaks,
+    re_engrave_revision,
+    redact_local_paths,
+    render_revision_preview,
+    save_revision_draft,
+    upload_contrib_zip,
+)
+
+STATIC_DIR = Path(__file__).with_name('static')
+STATIC_TYPES = {
+    '/app.css': ('app.css', 'text/css; charset=utf-8'),
+    '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
+    '/revise.css': ('revise.css', 'text/css; charset=utf-8'),
+    '/revise.js': ('revise.js', 'text/javascript; charset=utf-8'),
+}
+_RANGE_RE = re.compile(r'^bytes=(\d*)-(\d*)$')
+_UNSET: Any = object()
+MAX_CACHED_JOBS = 20
+_UNSAFE_NAME_CHARS = str.maketrans({c: '_' for c in '<>:"/\\|?*'})
+SESSION_COOKIE = 'autodrum_sid'
+DEFAULT_HOSTED_MAX_UPLOAD_BYTES = 30 * 1024 * 1024
+DEFAULT_HOSTED_MAX_DURATION_SECONDS = 420.0
+HOSTED_JOB_TTL_SECONDS = 3600.0
+HOSTED_MAX_ACTIVE_JOBS = 3
+HOSTED_MAX_QUEUE_JOBS = 10
+HOSTED_RATE_WINDOW_SECONDS = 600.0
+HOSTED_RATE_MAX_UPLOADS = 6
+HOSTED_REVISE_WINDOW_SECONDS = 60.0
+HOSTED_REVISE_MAX_RENDERS = 30
+MAX_HOSTED_SESSIONS = 4096
+_FFMPEG_DURATION_RE = re.compile(r'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)')
+_FFMPEG_AUDIO_STREAM_RE = re.compile(r'Stream\s+#\d+:\d+[^\n]*Audio:')
+_FFMPEG_TIME_RE = re.compile(r'time=(\d+):(\d+):(\d+(?:\.\d+)?)')
+DOWNLOAD_MIME_TYPES: dict[str, str] = {
+    '.pdf': 'application/pdf',
+    '.png': 'image/png',
+    '.mscz': 'application/octet-stream',
+    '.musicxml': 'application/vnd.recordare.musicxml+xml; charset=utf-8',
+    '.mid': 'audio/midi',
+    '.json': 'application/json; charset=utf-8',
+    '.zip': 'application/zip',
+}
+DONATE_KEYS: tuple[str, ...] = ('wechat', 'alipay')
+DONATE_IMAGE_TYPES: tuple[tuple[str, str], ...] = (
+    ('.png', 'image/png'),
+    ('.jpg', 'image/jpeg'),
+    ('.jpeg', 'image/jpeg'),
+    ('.webp', 'image/webp'),
+)
+# The files each purpose on the page keeps (format names as in autodrum.pipeline).
+PURPOSES: dict[str, tuple[str, ...]] = {
+    'read': ('pdf', 'png', 'thumbnail'),
+    'edit': ('mscz', 'musicxml'),
+    'daw': ('mid',),
+    'dev': ('json',),
+}
+
+
+def _parse_hms_match(match: tuple[str, str, str]) -> float:
+    h, m, s = match
+    return int(h) * 3600 + int(m) * 60 + float(s)
+
+
+def _probe_audio_duration(
+    path: Path, *, max_probe_seconds: float | None = None
+) -> float | None:
+    """Return audio duration via soundfile, ffprobe, or ffmpeg (`ffmpeg -i` fallback)."""
+    try:
+        import soundfile as sf
+
+        info = sf.info(str(path))
+        if info.duration > 0:
+            return float(info.duration)
+    except Exception:
+        pass
+
+    ffmpeg: str | None = None
+    try:
+        from audioprep.decode import find_ffmpeg
+
+        ffmpeg = find_ffmpeg()
+    except Exception:
+        ffmpeg = shutil.which('ffmpeg')
+
+    ffprobe = shutil.which('ffprobe')
+    if ffprobe is None and ffmpeg:
+        candidate = Path(ffmpeg).with_name('ffprobe' + Path(ffmpeg).suffix)
+        if candidate.is_file():
+            ffprobe = str(candidate)
+    if ffprobe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe,
+                    '-v',
+                    'error',
+                    '-show_entries',
+                    'format=duration',
+                    '-of',
+                    'default=noprint_wrappers=1:nokey=1',
+                    str(path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                duration = float(proc.stdout.strip())
+                if duration > 0:
+                    return duration
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+
+    if ffmpeg:
+        try:
+            proc = subprocess.run(
+                [ffmpeg, '-hide_banner', '-i', str(path)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                stdin=subprocess.DEVNULL,
+            )
+            stderr = proc.stderr or ''
+            if _FFMPEG_AUDIO_STREAM_RE.search(stderr) is None:
+                return None
+            if dur_match := _FFMPEG_DURATION_RE.search(stderr):
+                duration = _parse_hms_match(
+                    (dur_match.group(1), dur_match.group(2), dur_match.group(3))
+                )
+                if duration > 0:
+                    return duration
+            cap = (
+                max_probe_seconds + 1.5
+                if (max_probe_seconds is not None and max_probe_seconds > 0)
+                else 600.0
+            )
+            proc_null = subprocess.run(
+                [
+                    ffmpeg,
+                    '-hide_banner',
+                    '-stats',
+                    '-i',
+                    str(path),
+                    '-vn',
+                    '-sn',
+                    '-dn',
+                    '-t',
+                    f'{cap:.3f}',
+                    '-f',
+                    'null',
+                    '-',
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                stdin=subprocess.DEVNULL,
+            )
+            times = _FFMPEG_TIME_RE.findall(proc_null.stderr or '')
+            if times:
+                duration = _parse_hms_match(times[-1])
+                if duration > 0:
+                    return duration
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    return None
+
+
+def _safe_attachment_name(name: str) -> str:
+    """Return an ASCII fallback filename for Content-Disposition headers."""
+    cleaned = re.sub(r'[^A-Za-z0-9._-]', '_', name).strip('._')
+    return cleaned or 'autodrum-result'
+
+
+def _content_disposition(filename: str) -> str:
+    fallback = _safe_attachment_name(filename)
+    return f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{quote(filename)}'
+
+
+def _clean_text(value: Any) -> str | None:
+    """Collapse runs of whitespace in free text and cap at 200 characters."""
+    text = ' '.join(str(value or '').split())
+    return text[:200] or None
+
+
+def _short_id(value: str | None) -> str | None:
+    return value[:8] if value else None
+
+
+def _release_hosted_gpu_cache() -> None:
+    """Release unused CUDA allocator slabs so co-resident GPU workloads keep VRAM."""
+    try:
+        import torch
+    except ImportError:
+        return
+    if torch.cuda.is_available():
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def _load_donate_assets(donate_dir: Path | str | None) -> dict[str, tuple[bytes, str]]:
+    """Load allowlisted wechat/alipay QR images into memory for --hosted display."""
+    if donate_dir is None:
+        return {}
+    root = Path(donate_dir).expanduser()
+    if not root.is_dir():
+        return {}
+    assets: dict[str, tuple[bytes, str]] = {}
+    for key in DONATE_KEYS:
+        for ext, mime in DONATE_IMAGE_TYPES:
+            candidate = root / f'{key}{ext}'
+            if not candidate.is_file():
+                continue
+            try:
+                data = candidate.read_bytes()
+            except OSError:
+                continue
+            if data:
+                assets[key] = (data, mime)
+                break
+    return assets
+
+
+def _safe_log_path(raw_target: str) -> str:
+    """Return URL path with embedded full job IDs shortened to 8 characters."""
+    path = urlsplit(raw_target).path or '/'
+    parts = path.split('/')
+    if len(parts) >= 3 and parts[1] == 'revise' and parts[2]:
+        parts[2] = parts[2][:8]
+    elif len(parts) >= 4 and parts[1] == 'api' and parts[2] in ('jobs', 'revise') and parts[3]:
+        parts[3] = parts[3][:8]
+    return '/'.join(parts)
+
+
+def _safe_log_value(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return f'{value:.1f}'
+    cleaned = re.sub(r'[\r\n\t\x00-\x1f\x7f]+', ' ', str(value))
+    collapsed = ' '.join(cleaned.split())[:120]
+    if not collapsed:
+        return None
+    if any(ch in collapsed for ch in (' ', '=', '"')):
+        return f'"{collapsed.replace(chr(34), chr(39))}"'
+    return collapsed
+
+
+def _format_bytes(size: int) -> str:
+    if size >= 1024 * 1024:
+        return f'{size / (1024 * 1024):.1f}MB'
+    return f'{max(1, round(size / 1024))}KB'
+
+
+def _trim_stem_bytes(stem: str, max_bytes: int = 160) -> str:
+    """Truncate `stem` on character boundaries so its UTF-8 byte length stays <= `max_bytes`."""
+    if len(stem.encode('utf-8')) <= max_bytes:
+        return stem
+    total = 0
+    chars: list[str] = []
+    for ch in stem:
+        ch_len = len(ch.encode('utf-8'))
+        if total + ch_len > max_bytes:
+            break
+        chars.append(ch)
+        total += ch_len
+    return ''.join(chars).rstrip(' .')
+
+
+def _default_revision() -> dict[str, Any]:
+    return {
+        'revisable': False,
+        'modified': 0,
+        'added': 0,
+        'deleted': 0,
+        'layout_changed': False,
+        'layout_approved': False,
+        'updated_at': None,
+        'exported_score': False,
+        'exported_contrib': False,
+        'latest_contrib_id': None,
+        'history': [],
+    }
+
+
+@dataclass
+class Job:
+    id: str
+    name: str
+    filename: str
+    upload: Path | None
+    kind: str
+    purposes: tuple[str, ...]
+    out_dir: Path
+    title: str | None = None
+    byline: str | None = None
+    source_url: str | None = None
+    owner_sid: str | None = None
+    expires_at: float | None = None
+    status: str = 'queued'
+    created: float = field(default_factory=time.time)
+    download_started: float | None = None
+    started: float | None = None
+    finished: float | None = None
+    stages: dict[str, dict[str, Any]] = field(
+        default_factory=lambda: {stage: {'state': 'waiting'} for stage in STAGES}
+    )
+    files: list[str] = field(default_factory=list)
+    error: str | None = None
+    warning: str | None = None
+    cache_dir: Path | None = None
+    revision: dict[str, Any] = field(default_factory=_default_revision)
+
+    def public(self, *, hosted: bool = False) -> dict[str, Any]:
+        raw_history = self.revision.get('history', ())
+        current_names = {Path(p).name for p in self.files}
+        history: list[dict[str, Any]] = []
+        for item in raw_history:
+            entry = dict(item)
+            if hosted:
+                raw_path = entry.pop('path', None)
+                if raw_path:
+                    fname = Path(raw_path).name
+                    entry['filename'] = fname
+                    if fname in current_names:
+                        entry['download_url'] = (
+                            f'/api/jobs/{quote(self.id)}/download?file={quote(fname)}'
+                        )
+            history.append(entry)
+
+        if hosted:
+            public_files = [Path(p).name for p in self.files]
+            download_files = [
+                {
+                    'name': name,
+                    'url': f'/api/jobs/{quote(self.id)}/download?file={quote(name)}',
+                }
+                for name in public_files
+            ]
+        else:
+            public_files = self.files
+            download_files = []
+
+        payload: dict[str, Any] = {
+            'id': self.id,
+            'name': self.name,
+            'filename': self.filename,
+            'title': self.title,
+            'byline': self.byline,
+            'source_url': self.source_url,
+            'kind': self.kind,
+            'purposes': list(self.purposes),
+            'out_dir': '' if hosted else str(self.out_dir),
+            'status': self.status,
+            'download_started': self.download_started,
+            'started': self.started,
+            'finished': self.finished,
+            'stages': self.stages,
+            'files': public_files,
+            'error': self.error,
+            'warning': self.warning,
+            'revision': {
+                **self.revision,
+                'history': history,
+            },
+        }
+        if hosted and self.status == 'done' and public_files:
+            payload['download_url'] = f'/api/jobs/{quote(self.id)}/download'
+            payload['download_files'] = download_files
+        return payload
+
+
+class App:
+    """State shared by request threads, the downloader thread, and the model worker thread."""
+
+    def __init__(
+        self,
+        make_pipeline: Callable[[], Pipeline],
+        output_dir: Path,
+        *,
+        offline: bool = False,
+        hosted: bool = False,
+        allow_url_downloads: bool | None = None,
+        max_upload_bytes: int | None = _UNSET,
+        max_duration_seconds: float | None = _UNSET,
+        allowed_hosts: Sequence[str] = (),
+        job_ttl_seconds: float = HOSTED_JOB_TTL_SECONDS,
+        rate_max_uploads: int = HOSTED_RATE_MAX_UPLOADS,
+        rate_window_seconds: float = HOSTED_RATE_WINDOW_SECONDS,
+        max_queue_jobs: int = HOSTED_MAX_QUEUE_JOBS,
+        revise_max_renders: int = HOSTED_REVISE_MAX_RENDERS,
+        revise_window_seconds: float = HOSTED_REVISE_WINDOW_SECONDS,
+        log_file: Path | str | None = None,
+        event_log: Callable[[str], None] | None = None,
+        donate_dir: Path | str | None = None,
+    ) -> None:
+        from scorecraft import find_musescore
+
+        self.make_pipeline = make_pipeline
+        self.output_dir = output_dir
+        self.offline = offline
+        self.hosted = hosted
+        self.allow_url_downloads = (
+            (not hosted) if allow_url_downloads is None else allow_url_downloads
+        )
+        if max_upload_bytes is _UNSET:
+            self.max_upload_bytes: int | None = DEFAULT_HOSTED_MAX_UPLOAD_BYTES if hosted else None
+        elif max_upload_bytes is not None and max_upload_bytes <= 0:
+            self.max_upload_bytes = None
+        else:
+            self.max_upload_bytes = max_upload_bytes
+
+        if max_duration_seconds is _UNSET:
+            self.max_duration_seconds: float | None = (
+                DEFAULT_HOSTED_MAX_DURATION_SECONDS if hosted else None
+            )
+        elif max_duration_seconds is not None and max_duration_seconds <= 0:
+            self.max_duration_seconds = None
+        else:
+            self.max_duration_seconds = max_duration_seconds
+        self.job_ttl_seconds = job_ttl_seconds
+        self.rate_max_uploads = rate_max_uploads
+        self.rate_window_seconds = rate_window_seconds
+        self.max_queue_jobs = max_queue_jobs
+        self.revise_max_renders = revise_max_renders
+        self.revise_window_seconds = revise_window_seconds
+        self.configured_allowed_hosts = tuple(
+            item.strip().lower() for item in allowed_hosts if item.strip()
+        )
+        self.token = secrets.token_urlsafe(18)
+        self.upload_dir = Path(tempfile.mkdtemp(prefix='autodrum-uploads-'))
+        self.revise_dir = Path(tempfile.mkdtemp(prefix='autodrum-revise-'))
+        self._hosted_out_root = (
+            Path(tempfile.mkdtemp(prefix='autodrum-hosted-out-')) if hosted else None
+        )
+        self.musescore = find_musescore() is not None
+        self.allowed_hosts: set[str] = set()
+        self.jobs: dict[str, Job] = {}
+        self.written: set[Path] = set()
+        self.warmup: dict[str, Any] = {
+            'state': 'loading',
+            'step': None,
+            'done': 0,
+            'total': len(WARMUP_STEPS),
+            'device': None,
+            'error': None,
+        }
+        self._lock = threading.Lock()
+        self._revise_locks: dict[str, threading.Lock] = {}
+        self.batch_order: list[str] = []
+        self.batch_manifest_path: Path | None = None
+        self._manifest_lock = threading.Lock()
+        self._sessions: dict[str, str] = {}
+        self._ip_uploads: dict[str, list[float]] = {}
+        self._session_renders: dict[str, list[float]] = {}
+        self._queue: queue.Queue[str] = queue.Queue()
+        self._download_queue: queue.Queue[str] = queue.Queue()
+        self._closed = False
+        self._listeners: list[tuple[queue.Queue[str], str | None]] = []
+        self._log_file = Path(log_file).expanduser() if log_file is not None else None
+        self._event_log = event_log
+        self._log_lock = threading.Lock()
+        self._donate_dir = (
+            Path(donate_dir).expanduser() if (hosted and donate_dir is not None) else None
+        )
+        self._donate_assets: dict[str, tuple[bytes, str]] = (
+            _load_donate_assets(self._donate_dir) if hosted else {}
+        )
+
+    def log_event(self, event: str, **fields: Any) -> None:
+        """Emit one compact key=value line for `--hosted` traffic without holding `_lock`."""
+        if not (self.hosted or self._log_file is not None or self._event_log is not None):
+            return
+        ts = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())
+        mode = 'hosted' if self.hosted else 'local'
+        parts = [f'{ts} [{mode}] {event}']
+        for key, val in fields.items():
+            formatted = _safe_log_value(val)
+            if formatted is not None:
+                parts.append(f'{key}={formatted}')
+        line = ' '.join(parts)
+        with self._log_lock:
+            if self._event_log is not None:
+                self._event_log(line)
+            elif self.hosted:
+                print(line, flush=True)
+            if self._log_file is not None:
+                try:
+                    self._log_file.parent.mkdir(parents=True, exist_ok=True)
+                    with self._log_file.open('a', encoding='utf-8') as fp:
+                        fp.write(line + '\n')
+                except OSError:
+                    pass
+
+    # Sessions & hosted limits ------------------------------------------------------------------
+
+    def ensure_session(
+        self, candidate_sid: str | None, *, client_ip: str | None = None
+    ) -> tuple[str, str]:
+        created = False
+        sessions_count = 0
+        with self._lock:
+            if candidate_sid and candidate_sid in self._sessions:
+                return candidate_sid, self._sessions[candidate_sid]
+            sid = secrets.token_urlsafe(18)
+            token = secrets.token_urlsafe(18)
+            if len(self._sessions) >= MAX_HOSTED_SESSIONS:
+                active_sids = {j.owner_sid for j in self.jobs.values() if j.owner_sid}
+                evict = next(
+                    (s for s in self._sessions if s not in active_sids),
+                    next(iter(self._sessions)),
+                )
+                self._sessions.pop(evict, None)
+                self._session_renders.pop(evict, None)
+            self._sessions[sid] = token
+            created = True
+            sessions_count = len(self._sessions)
+        if created and self.hosted:
+            self.log_event(
+                'session.new',
+                sid=_short_id(sid),
+                ip=client_ip,
+                sessions=sessions_count,
+            )
+        return sid, token
+
+    def session_token(self, sid: str | None) -> str | None:
+        if not sid:
+            return None
+        with self._lock:
+            return self._sessions.get(sid)
+
+    def owns_session(self, owner_sid: str | None, req_sid: str | None) -> bool:
+        if not self.hosted:
+            return True
+        if not owner_sid or not req_sid:
+            return False
+        with self._lock:
+            return secrets.compare_digest(req_sid, owner_sid) and req_sid in self._sessions
+
+    def public_text(self, text: str | None) -> str | None:
+        if not self.hosted or text is None:
+            return text
+        roots: list[Path] = [self.upload_dir, self.revise_dir, self.output_dir]
+        if self._hosted_out_root is not None:
+            roots.append(self._hosted_out_root)
+        if self._donate_dir is not None:
+            roots.append(self._donate_dir)
+        return redact_local_paths(text, extra_roots=roots)
+
+    def public_error(self, exc: BaseException, *, fallback: str = 'internal error') -> str:
+        raw = str(exc).strip() or type(exc).__name__
+        if not self.hosted:
+            return raw
+        return self.public_text(raw) or fallback
+
+    def host_allowed(self, host_header: str) -> bool:
+        host = host_header.strip().lower()
+        if not host:
+            return False
+        hostname = host.rsplit(':', 1)[0] if (':' in host and not host.endswith(']')) else host
+        for pattern in self.allowed_hosts:
+            pat = pattern.lower()
+            if pat == '*' or fnmatch.fnmatch(host, pat):
+                return True
+            if self.hosted and ':' not in pat and fnmatch.fnmatch(hostname, pat):
+                return True
+        return False
+
+    def check_hosted_quota(self, sid: str, client_ip: str) -> tuple[HTTPStatus, str] | None:
+        if not self.hosted:
+            return None
+        self.prune_expired_jobs()
+        now = time.time()
+        cutoff = now - self.rate_window_seconds
+        with self._lock:
+            total_active = sum(
+                1
+                for j in self.jobs.values()
+                if j.status in ('queued', 'downloading', 'running')
+            )
+            if self.max_queue_jobs > 0 and total_active >= self.max_queue_jobs:
+                return (
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    'server is busy; please try again in a minute',
+                )
+            active = sum(
+                1
+                for j in self.jobs.values()
+                if j.owner_sid == sid and j.status in ('queued', 'downloading', 'running')
+            )
+            if active >= HOSTED_MAX_ACTIVE_JOBS:
+                return (
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    f'too many active jobs in this session (max {HOSTED_MAX_ACTIVE_JOBS})',
+                )
+            recent = [ts for ts in self._ip_uploads.get(client_ip, ()) if ts > cutoff]
+            if recent:
+                self._ip_uploads[client_ip] = recent
+            else:
+                self._ip_uploads.pop(client_ip, None)
+            if self.rate_max_uploads > 0 and len(recent) >= self.rate_max_uploads:
+                return (
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    'upload rate limit exceeded; please wait a few minutes and try again',
+                )
+        return None
+
+    def check_hosted_revise_quota(self, sid: str | None) -> tuple[HTTPStatus, str] | None:
+        if not self.hosted or not sid or self.revise_max_renders <= 0:
+            return None
+        now = time.time()
+        cutoff = now - self.revise_window_seconds
+        with self._lock:
+            recent = [ts for ts in self._session_renders.get(sid, ()) if ts > cutoff]
+            if len(recent) >= self.revise_max_renders:
+                self._session_renders[sid] = recent
+                return (
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    'too many score renders; please wait a few seconds',
+                )
+            recent.append(now)
+            self._session_renders[sid] = recent
+        return None
+
+    def record_hosted_upload(self, client_ip: str) -> None:
+        if not self.hosted:
+            return
+        with self._lock:
+            self._ip_uploads.setdefault(client_ip, []).append(time.time())
+
+    def prune_expired_jobs(self) -> None:
+        if not self.hosted or self.job_ttl_seconds <= 0:
+            return
+        now = time.time()
+        expired_events: list[tuple[str, str | None]] = []
+        rm_dirs: list[Path] = []
+        rm_files: list[Path] = []
+        remaining_jobs = 0
+        with self._lock:
+            expired_ids = [
+                jid
+                for jid, job in self.jobs.items()
+                if job.status in ('done', 'error', 'removed')
+                and job.expires_at is not None
+                and now >= job.expires_at
+            ]
+            for jid in expired_ids:
+                job = self.jobs.pop(jid)
+                self._revise_locks.pop(jid, None)
+                if job.upload is not None:
+                    rm_files.append(job.upload)
+                if job.cache_dir is not None:
+                    rm_dirs.append(job.cache_dir)
+                if (
+                    self._hosted_out_root is not None
+                    and job.out_dir.parent == self._hosted_out_root
+                ):
+                    rm_dirs.append(job.out_dir)
+                for fp in job.files:
+                    resolved = Path(fp).resolve()
+                    self.written.discard(resolved)
+                    rm_files.append(resolved)
+                expired_events.append((jid, job.owner_sid))
+            remaining_jobs = sum(1 for j in self.jobs.values() if j.status != 'removed')
+        for fp in rm_files:
+            fp.unlink(missing_ok=True)
+        for directory in rm_dirs:
+            shutil.rmtree(directory, ignore_errors=True)
+        for jid, owner_sid in expired_events:
+            self._publish({'type': 'remove', 'id': jid}, target_sid=owner_sid)
+        if expired_events:
+            self.log_event('job.expired', count=len(expired_events), remaining=remaining_jobs)
+
+    def _job_message(self, job: Job) -> dict[str, Any]:
+        return {'type': 'job', 'job': job.public(hosted=self.hosted)}
+
+    # Live updates ------------------------------------------------------------------------------
+
+    def subscribe(self, sid: str | None = None) -> queue.Queue[str]:
+        listener: queue.Queue[str] = queue.Queue()
+        with self._lock:
+            self._listeners.append((listener, sid))
+        return listener
+
+    def unsubscribe(self, listener: queue.Queue[str]) -> None:
+        with self._lock:
+            self._listeners = [pair for pair in self._listeners if pair[0] is not listener]
+
+    def _publish(self, message: dict[str, Any], *, target_sid: str | None = None) -> None:
+        text = json.dumps(message, ensure_ascii=False)
+        with self._lock:
+            listeners = list(self._listeners)
+        for listener, listener_sid in listeners:
+            if self.hosted and target_sid is not None and listener_sid != target_sid:
+                continue
+            listener.put(text)
+
+    def snapshot(self, sid: str | None = None) -> dict[str, Any]:
+        self.prune_expired_jobs()
+        with self._lock:
+            if self.hosted:
+                jobs = (
+                    [
+                        job.public(hosted=True)
+                        for job in self.jobs.values()
+                        if job.status != 'removed' and job.owner_sid == sid
+                    ]
+                    if sid
+                    else []
+                )
+            else:
+                jobs = [job.public() for job in self.jobs.values() if job.status != 'removed']
+            return {
+                'now': time.time(),
+                'warmup': dict(self.warmup),
+                'musescore': self.musescore,
+                'offline': self.offline,
+                'hosted': self.hosted,
+                'url_downloads': self.allow_url_downloads and not self.offline,
+                'max_upload_bytes': self.max_upload_bytes,
+                'max_duration_seconds': self.max_duration_seconds,
+                'session_ok': bool(sid and sid in self._sessions) if self.hosted else True,
+                'output_dir': '' if self.hosted else str(self.output_dir),
+                'donate': [key for key in DONATE_KEYS if key in self._donate_assets],
+                'jobs': jobs,
+            }
+
+    # Jobs --------------------------------------------------------------------------------------
+
+    def add_job(
+        self, job_id: str, filename: str, upload: Path, *, kind: str,
+        purposes: tuple[str, ...], out_dir: Path, title: str | None = None,
+        byline: str | None = None, owner_sid: str | None = None,
+        client_ip: str | None = None, size_bytes: int | None = None,
+        duration_seconds: float | None = None,
+    ) -> Job:
+        with self._lock:
+            job = Job(
+                id=job_id,
+                name=self._unique_name(filename, out_dir, title),
+                filename=filename,
+                upload=upload,
+                kind=kind,
+                purposes=purposes,
+                out_dir=out_dir,
+                title=title,
+                byline=byline,
+                owner_sid=owner_sid,
+            )
+            self.jobs[job_id] = job
+            active_queue = sum(
+                1 for j in self.jobs.values() if j.status in ('queued', 'downloading', 'running')
+            )
+            message = self._job_message(job)
+        self._queue.put(job_id)
+        self._publish(message, target_sid=owner_sid)
+        if self.hosted:
+            self.log_event(
+                'job.queued',
+                job=_short_id(job_id),
+                sid=_short_id(owner_sid),
+                ip=client_ip,
+                kind=kind,
+                ext=PurePosixPath(filename).suffix.lower() or None,
+                size=_format_bytes(size_bytes) if size_bytes is not None else None,
+                duration=f'{round(duration_seconds)}s' if duration_seconds is not None else None,
+                purposes=','.join(purposes),
+                queue=active_queue,
+            )
+        return job
+
+    def add_url_job(
+        self, job_id: str, url: str, *, kind: str, purposes: tuple[str, ...],
+        out_dir: Path, title: str | None = None, byline: str | None = None,
+        owner_sid: str | None = None, client_ip: str | None = None,
+    ) -> Job:
+        display = title or fetch.url_fallback_name(url)
+        with self._lock:
+            job = Job(
+                id=job_id,
+                name=self._unique_name(display, out_dir, title),
+                filename=display,
+                upload=None,
+                kind=kind,
+                purposes=purposes,
+                out_dir=out_dir,
+                title=title,
+                byline=byline,
+                source_url=url,
+                owner_sid=owner_sid,
+            )
+            self.jobs[job_id] = job
+            active_queue = sum(
+                1 for j in self.jobs.values() if j.status in ('queued', 'downloading', 'running')
+            )
+            message = self._job_message(job)
+        self._download_queue.put(job_id)
+        self._publish(message, target_sid=owner_sid)
+        if self.hosted:
+            self.log_event(
+                'job.queued',
+                job=_short_id(job_id),
+                sid=_short_id(owner_sid),
+                ip=client_ip,
+                kind=kind,
+                source='url',
+                purposes=','.join(purposes),
+                queue=active_queue,
+            )
+        return job
+
+    def _unique_name(
+        self, filename: str, out_dir: Path, title: str | None = None,
+        *, exclude_id: str | None = None,
+    ) -> str:
+        # Folders often hold many files with the same name (e.g. every song is `audio.mp3`).
+        path = PurePosixPath(filename)
+        raw_stem = (title or path.stem).translate(_UNSAFE_NAME_CHARS).strip(' .') or 'song'
+        stem = _trim_stem_bytes(raw_stem, 160) or 'song'
+        taken = {
+            job.name for job in self.jobs.values()
+            if job.id != exclude_id and job.out_dir == out_dir and job.status != 'removed'
+        }
+        if stem not in taken:
+            return stem
+        parent = path.parent.name.translate(_UNSAFE_NAME_CHARS)
+        if parent:
+            prefixed = _trim_stem_bytes(f'{parent}_{raw_stem}', 160) or stem
+            if prefixed not in taken:
+                return prefixed
+        base = _trim_stem_bytes(stem, 150) or 'song'
+        n = 2
+        while f'{base}-{n}' in taken:
+            n += 1
+        return f'{base}-{n}'
+
+    def remove_job(self, job_id: str, *, owner_sid: str | None = None) -> bool:
+        with self._lock:
+            job = self.jobs.get(job_id)
+            if job is None or job.status != 'queued':
+                return False
+            if self.hosted and job.owner_sid != owner_sid:
+                return False
+            job.status = 'removed'
+            if self.hosted:
+                job.expires_at = time.time() + self.job_ttl_seconds
+            job_owner = job.owner_sid
+        if job.upload is not None:
+            job.upload.unlink(missing_ok=True)
+        self._publish({'type': 'remove', 'id': job_id}, target_sid=job_owner)
+        if self.hosted:
+            self.log_event('job.removed', job=_short_id(job_id), sid=_short_id(job_owner))
+        return True
+
+    def mount_revision(
+        self,
+        cache_dir: Path | str,
+        *,
+        out_dir: Path | None = None,
+        name: str | None = None,
+        job_id: str | None = None,
+        batch: bool = False,
+    ) -> Job:
+        """Mount a persistent disk revision workspace as a done job without running models."""
+        resolved = Path(cache_dir).resolve()
+        if not (resolved / 'raw_prediction.json').is_file():
+            raise FileNotFoundError(f'missing raw_prediction.json in {resolved}')
+        raw_doc, draft, original_bars, bars, auto_breaks, system_breaks, _swing = (
+            _load_active_revision(resolved)
+        )
+        rmeta = raw_doc.get('revision_meta') or {}
+        orig_title, orig_byline, active_title, active_byline = _resolve_header_meta(
+            raw_doc,
+            draft,
+            fallback_title=name or resolved.stem,
+        )
+        meta_changed = (active_title != orig_title) or (active_byline != orig_byline)
+        diff = compute_revision_diff(
+            original_bars,
+            bars,
+            auto_breaks,
+            system_breaks,
+            meta_changed=meta_changed,
+        )
+        raw_stem = (
+            (name or active_title or resolved.stem).translate(_UNSAFE_NAME_CHARS).strip(' .')
+        )
+        job_name = _trim_stem_bytes(raw_stem, 160) or 'score'
+        target_out = (out_dir if out_dir is not None else resolved.parent).resolve()
+        jid = job_id or uuid.uuid4().hex[:8]
+        kind = str(rmeta.get('kind') or 'song')
+        rev = {
+            **_default_revision(),
+            'revisable': True,
+            'modified': diff['modified'],
+            'added': diff['added'],
+            'deleted': diff['deleted'],
+            'layout_changed': bool(diff['layout_changed']),
+            'layout_approved': bool((draft or {}).get('layout_approved', False)),
+            'meta_changed': bool(diff.get('meta_changed')),
+            'updated_at': (draft or {}).get('updated_at'),
+        }
+        job = Job(
+            id=jid,
+            name=job_name,
+            filename=f'{job_name}.json',
+            upload=None,
+            kind=kind,
+            purposes=('read', 'edit', 'daw', 'dev'),
+            out_dir=target_out,
+            title=orig_title,
+            byline=orig_byline or None,
+            status='done',
+            finished=time.time(),
+            stages={stage: {'state': 'done'} for stage in STAGES},
+            cache_dir=resolved,
+            revision=rev,
+        )
+        with self._lock:
+            self.jobs[jid] = job
+            self._revise_locks.setdefault(jid, threading.Lock())
+            if batch and jid not in self.batch_order:
+                self.batch_order.append(jid)
+            if self.warmup.get('state') == 'loading':
+                self.warmup.update({'state': 'ready', 'step': None, 'done': len(WARMUP_STEPS)})
+        return job
+
+    def batch_summary(self) -> dict[str, Any]:
+        """Return ordered metadata and layout approval state for mounted batch workspaces."""
+        with self._lock:
+            order = list(self.batch_order)
+            entries = [
+                (jid, self.jobs.get(jid), self._revise_locks.get(jid))
+                for jid in order
+            ]
+            manifest_path = (
+                str(self.batch_manifest_path) if self.batch_manifest_path is not None else None
+            )
+
+        items: list[dict[str, Any]] = []
+        for jid, job, lock in entries:
+            if job is None or job.cache_dir is None:
+                continue
+            cache_dir = job.cache_dir
+            raw_path = cache_dir / 'raw_prediction.json'
+            if not raw_path.is_file():
+                continue
+
+            draft_p = cache_dir / 'draft.json'
+            with lock if lock is not None else nullcontext():
+                raw_doc = _read_json(raw_path)
+                draft = _read_json(draft_p) if draft_p.is_file() else None
+
+            rmeta = raw_doc.get('revision_meta') or {}
+            q_bars = (raw_doc.get('quantized') or {}).get('score_bars')
+            bar_count = len(
+                q_bars
+                if isinstance(q_bars, list)
+                else (raw_doc.get('bars') or (draft or {}).get('bars') or ())
+            )
+            auto_breaks = list(rmeta.get('auto_system_breaks') or ())
+            sys_breaks = (
+                normalize_system_breaks(draft.get('system_breaks'), bar_count)
+                if draft is not None
+                else None
+            )
+            eff_breaks = list(auto_breaks) if sys_breaks is None else list(sys_breaks)
+            _orig_t, _orig_b, active_title, active_byline = _resolve_header_meta(
+                raw_doc,
+                draft,
+                fallback_title=job.title or job.name,
+                fallback_byline=job.byline,
+            )
+            items.append({
+                'id': jid,
+                'title': active_title,
+                'byline': active_byline,
+                'bar_count': bar_count,
+                'layout_approved': bool((draft or {}).get('layout_approved', False)),
+                'layout_changed': sys_breaks is not None and list(sys_breaks) != auto_breaks,
+                'auto_system_breaks': auto_breaks,
+                'system_breaks': list(sys_breaks) if sys_breaks is not None else None,
+                'effective_system_breaks': eff_breaks,
+                'updated_at': (draft or {}).get('updated_at'),
+            })
+        approved_count = sum(1 for item in items if item['layout_approved'])
+        return {
+            'items': items,
+            'approved_count': approved_count,
+            'total_count': len(items),
+            'manifest_path': manifest_path,
+        }
+
+    def sync_batch_manifest(self) -> dict[str, Any]:
+        """Recompute batch summary and atomically persist `layout_ground_truth.json`."""
+        with self._manifest_lock:
+            summary = self.batch_summary()
+            if self.batch_manifest_path is not None and summary['items']:
+                atomic_write_json(
+                    self.batch_manifest_path,
+                    {
+                        'version': 1,
+                        'updated_at': time.time(),
+                        'approved_count': summary['approved_count'],
+                        'total_count': summary['total_count'],
+                        'songs': {item['id']: item for item in summary['items']},
+                    },
+                )
+            return summary
+
+    def revise_target(self, job_id: str) -> tuple[Job, Path, threading.Lock] | None:
+        with self._lock:
+            job = self.jobs.get(job_id)
+            if (
+                job is None
+                or job.status != 'done'
+                or job.cache_dir is None
+                or not (job.cache_dir / 'raw_prediction.json').is_file()
+            ):
+                return None
+            lock = self._revise_locks.setdefault(job_id, threading.Lock())
+            return job, job.cache_dir, lock
+
+    def _prune_revise_cache(self) -> None:
+        revise_root = self.revise_dir.resolve()
+        with self._lock:
+            cached = [
+                j
+                for j in self.jobs.values()
+                if j.cache_dir is not None
+                and j.revision.get('revisable')
+                and j.cache_dir.resolve().parent == revise_root
+            ]
+            if len(cached) <= MAX_CACHED_JOBS:
+                return
+            candidates = sorted(
+                (
+                    j
+                    for j in cached
+                    if j.revision.get('modified', 0) == 0
+                    and j.revision.get('added', 0) == 0
+                    and j.revision.get('deleted', 0) == 0
+                    and not j.revision.get('layout_changed')
+                    and not j.revision.get('history')
+                ),
+                key=lambda item: item.finished or item.created,
+            )
+            evict_dirs: list[Path] = []
+            excess = len(cached) - MAX_CACHED_JOBS
+            for victim in candidates[:excess]:
+                if (
+                    victim.cache_dir is not None
+                    and victim.cache_dir.resolve().parent == revise_root
+                ):
+                    evict_dirs.append(victim.cache_dir)
+                    victim.cache_dir = None
+                    victim.revision['revisable'] = False
+        for directory in evict_dirs:
+            shutil.rmtree(directory, ignore_errors=True)
+
+    # Worker ------------------------------------------------------------------------------------
+
+    def start(self) -> None:
+        threading.Thread(target=self._work, name='autodrum-worker', daemon=True).start()
+        threading.Thread(
+            target=self._download_work, name='autodrum-downloader', daemon=True
+        ).start()
+
+    def close(self) -> None:
+        self._closed = True
+        if self.hosted:
+            self.log_event('server.stop')
+        shutil.rmtree(self.upload_dir, ignore_errors=True)
+        shutil.rmtree(self.revise_dir, ignore_errors=True)
+        if self._hosted_out_root is not None:
+            shutil.rmtree(self._hosted_out_root, ignore_errors=True)
+
+    def _download_work(self) -> None:
+        while True:
+            job_id = self._download_queue.get()
+            with self._lock:
+                job = self.jobs.get(job_id)
+                if (
+                    self._closed
+                    or job is None
+                    or job.status != 'queued'
+                    or job.source_url is None
+                ):
+                    continue
+                job.status = 'downloading'
+                job.download_started = time.time()
+                source_url = job.source_url
+                owner_sid = job.owner_sid
+                message = self._job_message(job)
+            self._publish(message, target_sid=owner_sid)
+
+            try:
+                media = fetch.download_media(source_url, self.upload_dir, job_id)
+            except Exception as exc:
+                self._finish(job, error=self.public_error(exc, fallback='download failed'))
+                continue
+
+            if self.hosted:
+                problem: str | None = None
+                try:
+                    size = media.path.stat().st_size
+                except OSError:
+                    size = 0
+                if self.max_upload_bytes is not None and size > self.max_upload_bytes:
+                    limit_mb = self.max_upload_bytes / (1024 * 1024)
+                    problem = f'downloaded media too large (max {limit_mb:g} MB)'
+                elif self.max_duration_seconds is not None:
+                    duration = _probe_audio_duration(
+                        media.path, max_probe_seconds=self.max_duration_seconds
+                    )
+                    if duration is None:
+                        problem = 'could not read audio duration; upload a valid audio file'
+                    elif duration > self.max_duration_seconds:
+                        problem = (
+                            f'audio too long ({duration:.0f}s; '
+                            f'max {self.max_duration_seconds:.0f}s)'
+                        )
+                if problem is not None:
+                    media.path.unlink(missing_ok=True)
+                    self._finish(job, error=problem)
+                    continue
+
+            with self._lock:
+                if self._closed or job.status == 'removed':
+                    media.path.unlink(missing_ok=True)
+                    continue
+                job.upload = media.path
+                job.download_started = None
+                job.status = 'queued'
+                if job.title is None and media.title:
+                    cleaned_title = _clean_text(media.title)
+                    if cleaned_title:
+                        job.title = cleaned_title
+                        job.filename = cleaned_title
+                        job.name = self._unique_name(
+                            job.filename, job.out_dir, job.title, exclude_id=job.id
+                        )
+                message = self._job_message(job)
+            self._publish(message, target_sid=owner_sid)
+            self._queue.put(job_id)
+
+    def _set_warmup(self, **changes: Any) -> None:
+        with self._lock:
+            self.warmup.update(changes)
+            message = {'type': 'warmup', 'warmup': dict(self.warmup)}
+        self._publish(message)
+
+    def _on_warmup(self, step: str, state: str) -> None:
+        with self._lock:
+            if state == 'running':
+                self.warmup['step'] = step
+            else:
+                self.warmup['done'] += 1
+            message = {'type': 'warmup', 'warmup': dict(self.warmup)}
+        self._publish(message)
+
+    def _work(self) -> None:
+        pipeline: Pipeline | None = None
+        t0 = time.perf_counter()
+        try:
+            pipeline = self.make_pipeline()
+            pipeline.warmup(self._on_warmup)
+            dev = pipeline.transcriber.device.type
+            if self.hosted:
+                _release_hosted_gpu_cache()
+            self._set_warmup(state='ready', step=None, device=dev)
+            if self.hosted:
+                self.log_event(
+                    'warmup.ready', device=dev, elapsed=f'{time.perf_counter() - t0:.1f}s'
+                )
+        except Exception as exc:
+            pipeline = None
+            if self.hosted:
+                _release_hosted_gpu_cache()
+            err_msg = self.public_error(exc, fallback='models failed to load')
+            self._set_warmup(state='error', error=err_msg)
+            if self.hosted:
+                self.log_event('warmup.error', error=err_msg)
+        while True:
+            job = self.jobs.get(self._queue.get())
+            if job is None or job.status != 'queued':
+                continue
+            if pipeline is None:
+                self._finish(job, error=f"models failed to load: {self.warmup['error']}")
+                continue
+            self._run(pipeline, job)
+
+    def _run(self, pipeline: Pipeline, job: Job) -> None:
+        with self._lock:
+            job.status = 'running'
+            job.started = time.time()
+            wait_s = max(0.0, job.started - job.created)
+            owner_sid = job.owner_sid
+            message = self._job_message(job)
+        self._publish(message, target_sid=owner_sid)
+        if self.hosted:
+            self.log_event(
+                'job.start',
+                job=_short_id(job.id),
+                sid=_short_id(owner_sid),
+                kind=job.kind,
+                wait=f'{wait_s:.1f}s',
+            )
+
+        def report(stage: str, state: str, info: dict[str, Any]) -> None:
+            now = time.time()
+            clean_info = info
+            if self.hosted and isinstance(info, dict) and isinstance(info.get('warning'), str):
+                clean_info = {**info, 'warning': self.public_text(info['warning'])}
+            with self._lock:
+                prev = job.stages.get(stage, {})
+                entry: dict[str, Any] = {'state': state}
+                if state == 'running':
+                    entry['started'] = prev.get('started') or now
+                    if clean_info:
+                        entry['info'] = clean_info
+                else:
+                    started = prev.get('started')
+                    entry['info'] = clean_info
+                    entry['seconds'] = clean_info.get('seconds') or (
+                        now - started if started else None
+                    )
+                job.stages[stage] = entry
+                message = self._job_message(job)
+            self._publish(message, target_sid=owner_sid)
+
+        kind = 'drums' if job.kind == 'drums' else 'song'
+        formats = frozenset(fmt for purpose in job.purposes for fmt in PURPOSES[purpose])
+        job_cache = self.revise_dir / job.id
+        options = RunOptions(
+            kind=kind,
+            formats=formats,
+            title=job.title,
+            byline=job.byline,
+            cache_dir=job_cache,
+            scrub_paths=self.hosted,
+            max_duration_seconds=self.max_duration_seconds if self.hosted else None,
+        )
+        try:
+            assert job.upload is not None
+            run = pipeline.run(job.upload, job.out_dir, options, name=job.name, report=report)
+        except Exception as exc:
+            shutil.rmtree(job_cache, ignore_errors=True)
+            self._finish(job, error=self.public_error(exc, fallback='transcription failed'))
+        else:
+            if not self.musescore:
+                from scorecraft import find_musescore
+
+                if find_musescore() is not None:
+                    with self._lock:
+                        self.musescore = True
+            if (job_cache / 'raw_prediction.json').is_file():
+                self._finish(job, files=run.files, warning=run.warning, cache_dir=job_cache)
+                self._prune_revise_cache()
+            else:
+                shutil.rmtree(job_cache, ignore_errors=True)
+                self._finish(job, files=run.files, warning=run.warning)
+        finally:
+            if job.upload is not None:
+                job.upload.unlink(missing_ok=True)
+            if self.hosted:
+                _release_hosted_gpu_cache()
+        self.prune_expired_jobs()
+
+    def _finish(
+        self, job: Job, *, error: str | None = None, files: list[Path] | None = None,
+        warning: str | None = None, cache_dir: Path | None = None,
+    ) -> None:
+        with self._lock:
+            job.status = 'error' if error else 'done'
+            job.error = self.public_text(error)
+            job.warning = self.public_text(warning)
+            job.download_started = None
+            job.finished = time.time()
+            if self.hosted:
+                job.expires_at = job.finished + self.job_ttl_seconds
+            job.files = [str(p) for p in files or []]
+            job.cache_dir = cache_dir
+            if cache_dir is not None:
+                job.revision['revisable'] = True
+            self.written.update(p.resolve() for p in files or [])
+            owner_sid = job.owner_sid
+            clean_err = job.error
+            clean_warn = job.warning
+            n_files = len(job.files)
+            elapsed_s = max(0.0, job.finished - (job.started or job.created))
+            job_id = job.id
+            message = self._job_message(job)
+        self._publish(message, target_sid=owner_sid)
+        if self.hosted:
+            if clean_err:
+                self.log_event(
+                    'job.error',
+                    job=_short_id(job_id),
+                    sid=_short_id(owner_sid),
+                    elapsed=f'{elapsed_s:.1f}s',
+                    error=clean_err,
+                )
+            else:
+                self.log_event(
+                    'job.done',
+                    job=_short_id(job_id),
+                    sid=_short_id(owner_sid),
+                    elapsed=f'{elapsed_s:.1f}s',
+                    files=n_files,
+                    warning=clean_warn,
+                )
+
+
+def pick_folder(initial: str | None = None) -> tuple[str, str | None]:
+    """Show the system folder dialog on this machine; returns (ok|cancelled|unsupported, path)."""
+    start = initial if initial and Path(initial).is_dir() else None
+    if sys.platform == 'darwin':
+        script = 'POSIX path of (choose folder'
+        if start:
+            escaped = start.replace('\\', '\\\\').replace('"', '\\"')
+            script += f' default location (POSIX file "{escaped}")'
+        cmd = ['osascript', '-e', script + ')']
+    elif sys.platform == 'win32':
+        preset = f"$d.SelectedPath = '{start.replace(chr(39), chr(39) * 2)}';" if start else ''
+        cmd = [
+            'powershell', '-NoProfile', '-STA', '-Command',
+            'Add-Type -AssemblyName System.Windows.Forms;'
+            '$d = New-Object System.Windows.Forms.FolderBrowserDialog;'
+            f"{preset}if ($d.ShowDialog() -eq 'OK') {{ $d.SelectedPath }}",
+        ]
+    elif shutil.which('zenity'):
+        cmd = ['zenity', '--file-selection', '--directory']
+        if start:
+            cmd.append(f'--filename={start}/')
+    elif shutil.which('kdialog'):
+        cmd = ['kdialog', '--getexistingdirectory', start or str(Path.home())]
+    else:
+        return 'unsupported', None
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    except (OSError, subprocess.TimeoutExpired):
+        return 'unsupported', None
+    chosen = done.stdout.strip()
+    if done.returncode != 0 or not chosen:
+        return 'cancelled', None
+    return 'ok', chosen.rstrip('/\\') or chosen
+
+
+def _is_windows_interactive_desktop() -> bool:
+    """Return False when running in Windows Session 0 or an isolated non-default desktop."""
+    windll = getattr(ctypes, 'windll', None)
+    if windll is None:
+        return True
+    try:
+        user32 = windll.user32
+        kernel32 = windll.kernel32
+        kernel32.GetCurrentThreadId.argtypes = []
+        kernel32.GetCurrentThreadId.restype = ctypes.c_uint32
+        user32.GetProcessWindowStation.argtypes = []
+        user32.GetProcessWindowStation.restype = ctypes.c_void_p
+        user32.GetThreadDesktop.argtypes = [ctypes.c_uint32]
+        user32.GetThreadDesktop.restype = ctypes.c_void_p
+        user32.GetUserObjectInformationW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        user32.GetUserObjectInformationW.restype = ctypes.c_bool
+
+        def _uoi_name(handle: Any) -> str | None:
+            if not handle:
+                return None
+            buf = ctypes.create_unicode_buffer(256)
+            needed = ctypes.c_uint32(0)
+            ok = user32.GetUserObjectInformationW(
+                handle, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)
+            )
+            return buf.value if ok else None
+
+        winsta = _uoi_name(user32.GetProcessWindowStation())
+        desktop = _uoi_name(user32.GetThreadDesktop(kernel32.GetCurrentThreadId()))
+        if winsta is None or desktop is None:
+            return True
+        return winsta.lower() == 'winsta0' and desktop.lower() == 'default'
+    except (AttributeError, OSError):
+        return True
+
+
+def _is_wsl() -> bool:
+    if os.environ.get('WSL_DISTRO_NAME') or os.environ.get('WSL_INTEROP'):
+        return True
+    if not sys.platform.startswith('linux'):
+        return False
+    try:
+        version = Path('/proc/version').read_text(encoding='utf-8', errors='ignore')
+    except OSError:
+        return False
+    return 'microsoft' in version.lower()
+
+
+def _reveal_wsl(path: Path) -> bool:
+    """Open or select `path` in the host Windows Explorer when running under WSL."""
+    explorer = shutil.which('explorer.exe')
+    wslpath = shutil.which('wslpath')
+    if explorer is None or wslpath is None:
+        return False
+    target = path if path.exists() else path.parent
+    if not target.exists():
+        return False
+
+    def _to_win(p: Path) -> str | None:
+        try:
+            done = subprocess.run(
+                [wslpath, '-w', str(p)], capture_output=True, text=True, timeout=5
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        out = done.stdout.strip()
+        return out if done.returncode == 0 and out else None
+
+    win_target = _to_win(target)
+    if not win_target:
+        return False
+    try:
+        if target.is_file() and not any(ch in win_target for ch in (' ', ',', '"')):
+            subprocess.Popen([explorer, f'/select,{win_target}'])
+            return True
+        folder = path if path.is_dir() else path.parent
+        win_folder = win_target if target == folder else _to_win(folder)
+        if not win_folder:
+            return False
+        subprocess.Popen([explorer, win_folder])
+        return True
+    except OSError:
+        return False
+
+
+def _reveal_windows(path: Path) -> bool:
+    """Select `path` in Explorer via Win32 Shell API (handles spaces, commas, Unicode)."""
+    windll = getattr(ctypes, 'windll', None)
+    if windll is None:
+        return False
+    ole32 = windll.ole32
+    shell32 = windll.shell32
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoUninitialize.argtypes = []
+    ole32.CoUninitialize.restype = None
+    shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
+    shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+    shell32.SHOpenFolderAndSelectItems.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    ]
+    shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+    shell32.ILFree.argtypes = [ctypes.c_void_p]
+    shell32.ILFree.restype = None
+
+    coinit_apartmentthreaded = 0x2
+    hr_init = int(ole32.CoInitializeEx(None, coinit_apartmentthreaded))
+    com_init = hr_init in (0, 1)
+    pidl = None
+    try:
+        pidl = shell32.ILCreateFromPathW(os.path.normpath(str(path)))
+        if not pidl:
+            return False
+        hr_open = int(shell32.SHOpenFolderAndSelectItems(ctypes.c_void_p(pidl), 0, None, 0))
+        return hr_open >= 0
+    finally:
+        if pidl:
+            shell32.ILFree(ctypes.c_void_p(pidl))
+        if com_init:
+            ole32.CoUninitialize()
+
+
+def reveal(path: Path) -> str:
+    """Select `path` in Finder / Explorer, or open its folder; returns `ok` or `unsupported`."""
+    if sys.platform == 'darwin':
+        if shutil.which('open') is None:
+            return 'unsupported'
+        if path.exists():
+            cmd = ['open', '-R', str(path)]
+        elif path.parent.is_dir():
+            cmd = ['open', str(path.parent)]
+        else:
+            return 'unsupported'
+        try:
+            subprocess.Popen(cmd)
+        except OSError:
+            return 'unsupported'
+        return 'ok'
+    if sys.platform == 'win32':
+        if not _is_windows_interactive_desktop():
+            return 'unsupported'
+        if path.exists():
+            if _reveal_windows(path):
+                return 'ok'
+            target = os.path.normpath(str(path))
+            if ',' not in target and '"' not in target:
+                try:
+                    subprocess.Popen(f'explorer.exe /select,"{target}"')
+                    return 'ok'
+                except OSError:
+                    pass
+        folder = path if path.is_dir() else path.parent
+        if not folder.is_dir():
+            return 'unsupported'
+        folder_str = os.path.normpath(str(folder))
+        try:
+            if hasattr(os, 'startfile'):
+                os.startfile(folder_str)
+            else:
+                subprocess.Popen(['explorer.exe', folder_str])
+        except OSError:
+            return 'unsupported'
+        return 'ok'
+    if _is_wsl() and _reveal_wsl(path):
+        return 'ok'
+    if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+        return 'unsupported'
+    if shutil.which('xdg-open') is None:
+        return 'unsupported'
+    folder = path if path.is_dir() else path.parent
+    if not folder.is_dir():
+        return 'unsupported'
+    try:
+        subprocess.Popen(['xdg-open', str(folder)])
+    except OSError:
+        return 'unsupported'
+    return 'ok'
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    app: App
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: Server
+    server_version = 'AutoDrum'
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return None
+
+    # Plumbing ----------------------------------------------------------------------------------
+
+    @property
+    def app(self) -> App:
+        return self.server.app
+
+    def _send(
+        self,
+        status: int,
+        body: bytes = b'',
+        content_type: str = 'application/json',
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+
+    def _json(self, status: int, payload: dict[str, Any]) -> None:
+        self._send(status, json.dumps(payload, ensure_ascii=False).encode('utf-8'))
+
+    def _query_param(self, name: str) -> str | None:
+        values = parse_qs(urlsplit(self.path).query).get(name)
+        if not values:
+            return None
+        val = values[0].strip()
+        return val or None
+
+    def _cookie_sid(self) -> str | None:
+        raw = self.headers.get('Cookie', '')
+        if not raw:
+            return None
+        try:
+            jar = SimpleCookie()
+            jar.load(raw)
+        except Exception:
+            return None
+        morsel = jar.get(SESSION_COOKIE)
+        return morsel.value.strip() if morsel and morsel.value else None
+
+    def _request_sid(self) -> str | None:
+        hdr = self.headers.get('X-Session', '').strip()
+        if hdr:
+            return hdr
+        qsid = self._query_param('sid')
+        if qsid:
+            return qsid
+        return self._cookie_sid()
+
+    def _session_cookie_header(self, sid: str) -> dict[str, str]:
+        proto = self.headers.get('X-Forwarded-Proto', '').split(',')[0].strip().lower()
+        attrs = 'Path=/; HttpOnly; SameSite=None; Secure' if proto == 'https' else (
+            'Path=/; HttpOnly; SameSite=Lax'
+        )
+        return {'Set-Cookie': f'{SESSION_COOKIE}={sid}; {attrs}'}
+
+    def _client_ip(self) -> str:
+        if self.app.hosted:
+            cf_ip = self.headers.get('CF-Connecting-IP', '').strip()
+            if cf_ip:
+                return cf_ip
+            forwarded = self.headers.get('X-Forwarded-For', '')
+            if forwarded:
+                first = forwarded.split(',')[0].strip()
+                if first:
+                    return first
+            real_ip = self.headers.get('X-Real-IP', '').strip()
+            if real_ip:
+                return real_ip
+        return self.client_address[0]
+
+    def _log_hosted(self, event: str, **fields: Any) -> None:
+        if self.app.hosted:
+            self.app.log_event(event, **fields)
+
+    def _host_ok(self) -> bool:
+        # Rejecting foreign Host headers keeps DNS-rebinding pages away from the API.
+        if self.app.host_allowed(self.headers.get('Host', '')):
+            return True
+        self._log_hosted(
+            'reject.host',
+            host=self.headers.get('Host', ''),
+            ip=self._client_ip(),
+            path=_safe_log_path(self.path),
+        )
+        self._json(HTTPStatus.FORBIDDEN, {'error': 'host not allowed'})
+        return False
+
+    def _owns_sid(self, owner_sid: str | None) -> bool:
+        return self.app.owns_session(owner_sid, self._request_sid())
+
+    def _token_ok(self) -> bool:
+        token = self.headers.get('X-Token', '')
+        if not self.app.hosted:
+            if secrets.compare_digest(token, self.app.token):
+                return True
+        else:
+            expected = self.app.session_token(self._request_sid())
+            if expected is not None and secrets.compare_digest(token, expected):
+                return True
+        self._log_hosted(
+            'reject.auth',
+            path=_safe_log_path(self.path),
+            ip=self._client_ip(),
+            status=403,
+            reason='token',
+        )
+        self._json(HTTPStatus.FORBIDDEN, {'error': 'reload the page'})
+        return False
+
+    def _text_header(self, name: str) -> str | None:
+        # One line of free text such as a score title; line breaks and runs of spaces collapse.
+        return _clean_text(unquote(self.headers.get(name, '')))
+
+    def _read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get('Content-Length') or 0)
+        if not length:
+            return {}
+        try:
+            data = json.loads(self.rfile.read(length) or b'{}')
+        except json.JSONDecodeError as exc:
+            raise FetchError('invalid JSON payload') from exc
+        return data if isinstance(data, dict) else {}
+
+    def _drain(self, length: int) -> None:
+        while length > 0:
+            chunk = self.rfile.read(min(length, 1 << 20))
+            if not chunk:
+                break
+            length -= len(chunk)
+
+    # Routes ------------------------------------------------------------------------------------
+
+    def do_HEAD(self) -> None:
+        if not self._host_ok():
+            return
+        parts = [p for p in urlsplit(self.path).path.split('/') if p]
+        if len(parts) == 5 and parts[:2] == ['api', 'revise'] and parts[3] == 'audio':
+            self._serve_revise_audio(parts[2], parts[4], head_only=True)
+        else:
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.end_headers()
+
+    def do_GET(self) -> None:
+        path = urlsplit(self.path).path
+        if path == '/health':
+            with self.app._lock:
+                warmup = dict(self.app.warmup)
+            self._json(
+                HTTPStatus.OK,
+                {
+                    'ok': True,
+                    'hosted': self.app.hosted,
+                    'ready': warmup.get('state') == 'ready',
+                    'warmup': warmup,
+                },
+            )
+            return
+        if not self._host_ok():
+            return
+        parts = [p for p in path.split('/') if p]
+        if path in ('/', '/index.html'):
+            page = (STATIC_DIR / 'index.html').read_text(encoding='utf-8')
+            if self.app.hosted:
+                sid, csrf = self.app.ensure_session(
+                    self._request_sid(), client_ip=self._client_ip()
+                )
+                body = (
+                    page.replace('{{TOKEN}}', html.escape(csrf, quote=True))
+                    .replace('{{SESSION}}', html.escape(sid, quote=True))
+                    .encode('utf-8')
+                )
+                extra = self._session_cookie_header(sid)
+            else:
+                body = (
+                    page.replace('{{TOKEN}}', self.app.token)
+                    .replace('{{SESSION}}', '')
+                    .encode('utf-8')
+                )
+                extra = None
+            self._send(HTTPStatus.OK, body, 'text/html; charset=utf-8', extra_headers=extra)
+        elif path in STATIC_TYPES:
+            name, content_type = STATIC_TYPES[path]
+            self._send(HTTPStatus.OK, (STATIC_DIR / name).read_bytes(), content_type)
+        elif path == '/api/state':
+            sid = self._request_sid() if self.app.hosted else None
+            if self.app.hosted and self.app.session_token(sid) is None:
+                sid = None
+            self._json(HTTPStatus.OK, self.app.snapshot(sid))
+        elif path == '/api/events':
+            self._events()
+        elif len(parts) == 3 and parts[:2] == ['api', 'donate']:
+            self._serve_donate_image(parts[2])
+        elif len(parts) == 4 and parts[:2] == ['api', 'jobs'] and parts[3] == 'download':
+            self._serve_job_download(parts[2])
+        elif len(parts) == 2 and parts[0] == 'revise':
+            self._serve_revise_page(parts[1])
+        elif path == '/api/revise/batch':
+            self._get_revise_batch()
+        elif len(parts) == 3 and parts[:2] == ['api', 'revise']:
+            self._get_revise_state(parts[2])
+        elif len(parts) == 5 and parts[:2] == ['api', 'revise'] and parts[3] == 'audio':
+            self._serve_revise_audio(parts[2], parts[4], head_only=False)
+        elif (
+            len(parts) == 5
+            and parts[:2] == ['api', 'revise']
+            and parts[3] == 'page'
+            and parts[4].endswith('.svg')
+        ):
+            self._serve_revise_page_svg(parts[2], parts[4])
+        else:
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'not found'})
+
+    def do_POST(self) -> None:
+        if not self._host_ok() or not self._token_ok():
+            return
+        path = urlsplit(self.path).path
+        parts = [p for p in path.split('/') if p]
+        if path == '/api/jobs':
+            self._upload()
+        elif path == '/api/resolve':
+            self._resolve()
+        elif path == '/api/jobs/url':
+            self._add_url_job()
+        elif path == '/api/pick-folder':
+            if self.app.hosted:
+                self._log_hosted(
+                    'reject.blocked', path=path, ip=self._client_ip(), status=403
+                )
+                self._json(
+                    HTTPStatus.FORBIDDEN, {'error': 'folder picker is disabled in hosted mode'}
+                )
+                return
+            status, chosen = pick_folder(self._read_json().get('initial'))
+            self._json(HTTPStatus.OK, {'status': status, 'path': chosen})
+        elif path == '/api/reveal':
+            if self.app.hosted:
+                self._log_hosted(
+                    'reject.blocked', path=path, ip=self._client_ip(), status=403
+                )
+                self._json(
+                    HTTPStatus.FORBIDDEN, {'error': 'local file reveal is disabled in hosted mode'}
+                )
+                return
+            target = Path(str(self._read_json().get('path', ''))).resolve()
+            if target not in self.app.written:
+                self._json(HTTPStatus.FORBIDDEN, {'error': 'not a result file'})
+                return
+            status = reveal(target)
+            if status is None:
+                status = 'ok'
+            self._json(HTTPStatus.OK, {'status': status, 'path': str(target.parent)})
+        elif len(parts) == 4 and parts[:2] == ['api', 'revise'] and parts[3] == 'draft':
+            self._post_revise_draft(parts[2])
+        elif len(parts) == 4 and parts[:2] == ['api', 'revise'] and parts[3] == 'approve':
+            self._post_revise_approve(parts[2])
+        elif len(parts) == 4 and parts[:2] == ['api', 'revise'] and parts[3] == 'engrave':
+            self._post_revise_engrave(parts[2])
+        elif len(parts) == 4 and parts[:2] == ['api', 'revise'] and parts[3] == 'contrib':
+            self._post_revise_contrib(parts[2])
+        else:
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'not found'})
+
+    def _serve_donate_image(self, key: str) -> None:
+        if not self.app.hosted:
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'not found'})
+            return
+        asset = self.app._donate_assets.get(key)
+        if asset is None:
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'not found'})
+            return
+        body, content_type = asset
+        self._send(HTTPStatus.OK, body, content_type)
+
+    def _serve_job_download(self, job_id: str) -> None:
+        self.app.prune_expired_jobs()
+        with self.app._lock:
+            job = self.app.jobs.get(job_id)
+            if job is None or job.status != 'done':
+                self._json(HTTPStatus.NOT_FOUND, {'error': 'job results not available'})
+                return
+            owner_sid = job.owner_sid
+            job_name = job.name
+            by_name = {
+                Path(p).name: Path(p).resolve()
+                for p in job.files
+                if Path(p).is_file()
+            }
+        if self.app.hosted and not self._owns_sid(owner_sid):
+            self._log_hosted(
+                'reject.auth',
+                job=_short_id(job_id),
+                path=_safe_log_path(self.path),
+                ip=self._client_ip(),
+                status=403,
+                reason='session',
+            )
+            self._json(HTTPStatus.FORBIDDEN, {'error': 'reload the page'})
+            return
+        if self.app.hosted:
+            with self.app._lock:
+                if job_id in self.app.jobs:
+                    self.app.jobs[job_id].expires_at = time.time() + self.app.job_ttl_seconds
+        if not by_name:
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'no result files available'})
+            return
+
+        req_file = self._query_param('file')
+        if req_file is not None:
+            if '/' in req_file or '\\' in req_file or req_file != Path(req_file).name:
+                self._json(HTTPStatus.NOT_FOUND, {'error': 'file not found'})
+                return
+            file_path = by_name.get(req_file)
+            if file_path is None or not file_path.is_file():
+                self._json(HTTPStatus.NOT_FOUND, {'error': 'file not found'})
+                return
+            mime = DOWNLOAD_MIME_TYPES.get(file_path.suffix.lower(), 'application/octet-stream')
+            data = file_path.read_bytes()
+            self._log_hosted(
+                'job.download',
+                job=_short_id(job_id),
+                sid=_short_id(owner_sid),
+                ip=self._client_ip(),
+                mode='single',
+                ext=file_path.suffix.lower() or None,
+            )
+            self._send(
+                HTTPStatus.OK,
+                data,
+                mime,
+                extra_headers={'Content-Disposition': _content_disposition(file_path.name)},
+            )
+            return
+
+        if len(by_name) == 1:
+            only_name, only_path = next(iter(by_name.items()))
+            mime = DOWNLOAD_MIME_TYPES.get(only_path.suffix.lower(), 'application/octet-stream')
+            self._log_hosted(
+                'job.download',
+                job=_short_id(job_id),
+                sid=_short_id(owner_sid),
+                ip=self._client_ip(),
+                mode='single',
+                ext=only_path.suffix.lower() or None,
+            )
+            self._send(
+                HTTPStatus.OK,
+                only_path.read_bytes(),
+                mime,
+                extra_headers={'Content-Disposition': _content_disposition(only_name)},
+            )
+            return
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname, fpath in by_name.items():
+                zf.write(fpath, arcname=fname)
+        zip_name = f'{job_name}.zip'
+        self._log_hosted(
+            'job.download',
+            job=_short_id(job_id),
+            sid=_short_id(owner_sid),
+            ip=self._client_ip(),
+            mode='zip',
+            files=len(by_name),
+        )
+        self._send(
+            HTTPStatus.OK,
+            buf.getvalue(),
+            DOWNLOAD_MIME_TYPES['.zip'],
+            extra_headers={'Content-Disposition': _content_disposition(zip_name)},
+        )
+
+    # Revision handlers -------------------------------------------------------------------------
+
+    def _serve_revise_page(self, job_id: str) -> None:
+        target = self._revise_owned_target(job_id)
+        if target is None:
+            return
+        job, _cache_dir, _lock = target
+        if self.app.hosted:
+            assert job.owner_sid is not None
+            sid = job.owner_sid
+            token = self.app.session_token(sid) or ''
+            extra = self._session_cookie_header(sid)
+        else:
+            sid = ''
+            token = self.app.token
+            extra = None
+        page = (STATIC_DIR / 'revise.html').read_text(encoding='utf-8')
+        body = (
+            page.replace('{{TOKEN}}', html.escape(token, quote=True))
+            .replace('{{SESSION}}', html.escape(sid, quote=True))
+            .replace('{{JOB_ID}}', html.escape(job_id, quote=True))
+            .encode('utf-8')
+        )
+        self._send(HTTPStatus.OK, body, 'text/html; charset=utf-8', extra_headers=extra)
+        self._log_hosted(
+            'revise.open', job=_short_id(job_id), sid=_short_id(sid), ip=self._client_ip()
+        )
+
+    def _get_revise_batch(self) -> None:
+        if self.app.hosted:
+            self._json(
+                HTTPStatus.OK,
+                {'items': [], 'approved_count': 0, 'total_count': 0, 'manifest_path': None},
+            )
+            return
+        self._json(HTTPStatus.OK, self.app.batch_summary())
+
+    def _get_revise_state(self, job_id: str) -> None:
+        target = self._revise_owned_target(job_id)
+        if target is None:
+            return
+        job, cache_dir, lock = target
+        with self.app._lock:
+            job_meta = job.public(hosted=self.app.hosted)
+        try:
+            with lock:
+                state = load_revision_state(cache_dir, job_meta, offline=self.app.offline)
+        except RuntimeError as exc:
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {'error': self.app.public_error(exc, fallback='revision preview unavailable')},
+            )
+            return
+        state['hosted'] = self.app.hosted
+        if self.app.hosted:
+            state['out_dir'] = ''
+            state['download_url'] = f'/api/jobs/{quote(job.id)}/download'
+        self._json(HTTPStatus.OK, state)
+
+    def _serve_revise_page_svg(self, job_id: str, filename: str) -> None:
+        stem = filename[:-4]
+        if not stem.isdigit():
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'invalid SVG page number'})
+            return
+        page_num = int(stem)
+        if page_num < 1:
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'invalid SVG page number'})
+            return
+        target = self._revise_owned_target(job_id)
+        if target is None:
+            return
+        _job, cache_dir, lock = target
+        version = parse_qs(urlsplit(self.path).query).get('v', [None])[0]
+        with lock:
+            svg_path = get_preview_svg_path(cache_dir, page_num, version)
+        if svg_path is None:
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'SVG preview page not found'})
+            return
+        body = svg_path.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header('Content-Type', 'image/svg+xml; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header(
+            'Cache-Control',
+            'private, max-age=3600' if version else 'no-store',
+        )
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+
+    def _serve_revise_audio(self, job_id: str, track: str, *, head_only: bool) -> None:
+        if track not in ('mix', 'drums'):
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'unknown track'})
+            return
+        target = self._revise_owned_target(job_id)
+        if target is None:
+            return
+        _job, cache_dir, _lock = target
+        audio_path = cache_dir / f'{track}.mp3'
+        if not audio_path.is_file():
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'audio track not cached'})
+            return
+
+        total = audio_path.stat().st_size
+        range_hdr = self.headers.get('Range')
+        start = 0
+        end = total - 1
+        status = HTTPStatus.OK
+        if range_hdr:
+            m = _RANGE_RE.match(range_hdr.strip())
+            if m is None or (not m.group(1) and not m.group(2)):
+                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                self.send_header('Content-Range', f'bytes */{total}')
+                self.end_headers()
+                return
+            if not m.group(1):
+                suffix = int(m.group(2))
+                start = max(0, total - suffix)
+                end = total - 1
+            else:
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else total - 1
+            if total == 0 or start >= total or end < start:
+                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                self.send_header('Content-Range', f'bytes */{total}')
+                self.end_headers()
+                return
+            end = min(end, total - 1)
+            status = HTTPStatus.PARTIAL_CONTENT
+
+        length = max(0, end - start + 1)
+        self.send_response(status)
+        self.send_header('Content-Type', 'audio/mpeg')
+        self.send_header('Accept-Ranges', 'bytes')
+        self.send_header('Cache-Control', 'no-store')
+        if status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header('Content-Range', f'bytes {start}-{end}/{total}')
+        self.send_header('Content-Length', str(length))
+        self.end_headers()
+        if head_only or length == 0:
+            return
+        try:
+            with audio_path.open('rb') as fp:
+                fp.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fp.read(min(remaining, 1 << 18))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _update_job_revision(
+        self,
+        job: Job,
+        *,
+        diff: dict[str, Any],
+        updated_at: float | None = None,
+        layout_approved: bool | None = None,
+        history_entry: dict[str, Any] | None = None,
+        written_files: list[Path] | None = None,
+        replace_files: bool = False,
+        contrib_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self.app._lock:
+            rev = job.revision
+            rev['modified'] = diff['modified']
+            rev['added'] = diff['added']
+            rev['deleted'] = diff['deleted']
+            rev['layout_changed'] = bool(diff['layout_changed'])
+            rev['meta_changed'] = bool(diff.get('meta_changed'))
+            if layout_approved is not None:
+                rev['layout_approved'] = bool(layout_approved)
+            if updated_at is not None:
+                rev['updated_at'] = updated_at
+            if history_entry is not None:
+                history = list(rev.get('history') or ())
+                history.append(history_entry)
+                rev['history'] = history[-50:]
+                rev['updated_at'] = history_entry['timestamp']
+                if history_entry['action'] == 'engrave':
+                    rev['exported_score'] = True
+                elif history_entry['action'] == 'contrib':
+                    rev['exported_contrib'] = True
+            if written_files:
+                self.app.written.update(p.resolve() for p in written_files)
+                if replace_files:
+                    job.files = [str(p) for p in written_files]
+            if contrib_id is not None:
+                rev['latest_contrib_id'] = contrib_id
+            if self.app.hosted:
+                job.expires_at = time.time() + self.app.job_ttl_seconds
+            owner_sid = job.owner_sid
+            payload = job.public(hosted=self.app.hosted)
+        self.app._publish({'type': 'job', 'job': payload}, target_sid=owner_sid)
+        return payload['revision']
+
+    def _revise_owned_target(self, job_id: str) -> tuple[Job, Path, threading.Lock] | None:
+        self.app.prune_expired_jobs()
+        target = self.app.revise_target(job_id)
+        if target is None:
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'revision session not available'})
+            return None
+        job, cache_dir, lock = target
+        if self.app.hosted and not self._owns_sid(job.owner_sid):
+            self._log_hosted(
+                'reject.auth',
+                job=_short_id(job_id),
+                path=_safe_log_path(self.path),
+                ip=self._client_ip(),
+                status=403,
+                reason='session',
+            )
+            self._json(HTTPStatus.FORBIDDEN, {'error': 'reload the page'})
+            return None
+        return job, cache_dir, lock
+
+    def _post_revise_draft(self, job_id: str) -> None:
+        target = self._revise_owned_target(job_id)
+        if target is None:
+            return
+        job, cache_dir, lock = target
+        if quota_err := self.app.check_hosted_revise_quota(job.owner_sid):
+            length = int(self.headers.get('Content-Length') or 0)
+            if length > 0 and length <= (1 << 20):
+                self._drain(length)
+            self._log_hosted(
+                'reject.quota',
+                sid=_short_id(job.owner_sid),
+                ip=self._client_ip(),
+                status=quota_err[0].value,
+                reason='revise rate limit',
+            )
+            self._json(quota_err[0], {'error': quota_err[1]})
+            return
+        try:
+            data = self._read_json()
+            with lock:
+                diff, updated_at = save_revision_draft(
+                    cache_dir,
+                    data,
+                    fallback_title=job.title or job.name,
+                    fallback_byline=job.byline,
+                )
+                active_title, active_byline = active_header_meta(
+                    cache_dir,
+                    fallback_title=job.title or job.name,
+                    fallback_byline=job.byline,
+                )
+                render_info = render_revision_preview(
+                    cache_dir,
+                    name=job.name,
+                    title=job.title,
+                    byline=job.byline,
+                    offline=self.app.offline,
+                )
+        except (FetchError, ValueError) as exc:
+            self._json(HTTPStatus.BAD_REQUEST, {'error': str(exc)})
+            return
+        except RuntimeError as exc:
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {'error': self.app.public_error(exc, fallback='revision preview unavailable')},
+            )
+            return
+        layout_approved_opt = (
+            bool(data['layout_approved']) if 'layout_approved' in data else None
+        )
+        rev = self._update_job_revision(
+            job, diff=diff, updated_at=updated_at, layout_approved=layout_approved_opt
+        )
+        if self.app.batch_manifest_path is not None:
+            self.app.sync_batch_manifest()
+        self._json(
+            HTTPStatus.OK,
+            {
+                'diff': diff,
+                'updated_at': updated_at,
+                'title': active_title,
+                'byline': active_byline,
+                'revision': rev,
+                'render': render_info,
+            },
+        )
+
+    def _post_revise_approve(self, job_id: str) -> None:
+        if self.app.hosted:
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {'error': 'batch layout approval is disabled in hosted mode'},
+            )
+            return
+        target = self._revise_owned_target(job_id)
+        if target is None:
+            return
+        job, cache_dir, lock = target
+        try:
+            data = self._read_json()
+            approved = bool(data.get('approved', True))
+            with lock:
+                diff, updated_at = save_revision_draft(
+                    cache_dir,
+                    {'layout_approved': approved},
+                    fallback_title=job.title or job.name,
+                    fallback_byline=job.byline,
+                )
+        except (FetchError, ValueError) as exc:
+            self._json(HTTPStatus.BAD_REQUEST, {'error': str(exc)})
+            return
+        rev = self._update_job_revision(
+            job, diff=diff, updated_at=updated_at, layout_approved=approved
+        )
+        summary = self.app.sync_batch_manifest()
+        items = summary['items']
+        ids = [item['id'] for item in items]
+        next_id: str | None = None
+        next_unapproved_id: str | None = None
+        if job_id in ids:
+            idx = ids.index(job_id)
+            ordered = items[idx + 1 :] + items[:idx]
+            if ordered:
+                next_id = ordered[0]['id']
+                for item in ordered:
+                    if not item['layout_approved']:
+                        next_unapproved_id = item['id']
+                        break
+        self._json(
+            HTTPStatus.OK,
+            {
+                'layout_approved': approved,
+                'updated_at': updated_at,
+                'revision': rev,
+                'approved_count': summary['approved_count'],
+                'total_count': summary['total_count'],
+                'next_unapproved_id': next_unapproved_id,
+                'next_id': next_id,
+            },
+        )
+
+    def _post_revise_engrave(self, job_id: str) -> None:
+        target = self._revise_owned_target(job_id)
+        if target is None:
+            return
+        job, cache_dir, lock = target
+        if quota_err := self.app.check_hosted_revise_quota(job.owner_sid):
+            length = int(self.headers.get('Content-Length') or 0)
+            if length > 0 and length <= (1 << 20):
+                self._drain(length)
+            self._log_hosted(
+                'reject.quota',
+                sid=_short_id(job.owner_sid),
+                ip=self._client_ip(),
+                status=quota_err[0].value,
+                reason='revise rate limit',
+            )
+            self._json(quota_err[0], {'error': quota_err[1]})
+            return
+        try:
+            data = self._read_json()
+            chosen_purposes = job.purposes
+            if 'purposes' in data and data['purposes'] is not None:
+                raw_purposes = data['purposes']
+                if not isinstance(raw_purposes, list) or not raw_purposes:
+                    raise ValueError('choose at least one export purpose')
+                cleaned = tuple(
+                    dict.fromkeys(str(p).strip() for p in raw_purposes if str(p).strip())
+                )
+                if not cleaned:
+                    raise ValueError('choose at least one export purpose')
+                if unknown := [p for p in cleaned if p not in PURPOSES]:
+                    raise ValueError(f'unknown export purpose: {", ".join(unknown)}')
+                chosen_purposes = cleaned
+            render_info: dict[str, Any] | None = None
+            with lock:
+                updated_at: float | None = None
+                if 'bars' in data or 'title' in data or 'byline' in data:
+                    _diff, updated_at = save_revision_draft(
+                        cache_dir,
+                        data,
+                        fallback_title=job.title or job.name,
+                        fallback_byline=job.byline,
+                    )
+                files, warning, diff = re_engrave_revision(
+                    cache_dir,
+                    job.out_dir,
+                    name=job.name,
+                    purposes=chosen_purposes,
+                    title=job.title,
+                    byline=job.byline,
+                    offline=self.app.offline,
+                    purpose_formats=PURPOSES,
+                    musescore_formats=MUSESCORE_FORMATS,
+                    scrub_paths=self.app.hosted,
+                )
+                try:
+                    render_info = render_revision_preview(
+                        cache_dir,
+                        name=job.name,
+                        title=job.title,
+                        byline=job.byline,
+                        offline=self.app.offline,
+                    )
+                except RuntimeError:
+                    render_info = None
+        except (FetchError, ValueError) as exc:
+            self._json(HTTPStatus.BAD_REQUEST, {'error': str(exc)})
+            return
+        except Exception as exc:
+            self._json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {'error': self.app.public_error(exc, fallback='score export failed')},
+            )
+            return
+
+        warning = self.app.public_text(warning)
+
+        with self.app._lock:
+            job.purposes = chosen_purposes
+        primary = next((p for p in files if p.suffix == '.pdf'), None) or (
+            next((p for p in files if p.suffix != '.json'), files[0]) if files else None
+        )
+        entry = {
+            'action': 'engrave',
+            'timestamp': time.time(),
+            'purposes': list(chosen_purposes),
+            'diff': diff,
+            'path': str(primary) if primary else None,
+            'warning': warning,
+        }
+        rev = self._update_job_revision(
+            job,
+            diff=diff,
+            updated_at=updated_at,
+            history_entry=entry,
+            written_files=files,
+            replace_files=True,
+        )
+        payload: dict[str, Any] = {
+            'files': [p.name for p in files] if self.app.hosted else [str(p) for p in files],
+            'path': (primary.name if primary else None)
+            if self.app.hosted
+            else (str(primary) if primary else None),
+            'purposes': list(chosen_purposes),
+            'warning': warning,
+            'diff': diff,
+            'revision': rev,
+            'render': render_info,
+        }
+        if self.app.hosted and files:
+            payload['download_url'] = f'/api/jobs/{quote(job.id)}/download'
+            if primary is not None:
+                payload['primary_download_url'] = (
+                    f'/api/jobs/{quote(job.id)}/download?file={quote(primary.name)}'
+                )
+        self._log_hosted(
+            'revise.engrave',
+            job=_short_id(job_id),
+            sid=_short_id(job.owner_sid),
+            ip=self._client_ip(),
+            purposes=','.join(chosen_purposes),
+            files=len(files),
+        )
+        self._json(HTTPStatus.OK, payload)
+
+    def _post_revise_contrib(self, job_id: str) -> None:
+        if self.app.offline:
+            self._json(
+                HTTPStatus.BAD_REQUEST,
+                {'error': 'Contribution upload is disabled in offline mode'},
+            )
+            return
+        target = self._revise_owned_target(job_id)
+        if target is None:
+            return
+        job, cache_dir, lock = target
+        try:
+            data = self._read_json()
+            contributor = data.get('contributor')
+            all_bars_verified = bool(data.get('all_bars_verified', False))
+            clean_contrib = ' '.join(str(contributor or '').split())[:120] or None
+            with tempfile.TemporaryDirectory(prefix='autodrum-contrib-') as tmp_dir:
+                tmp_zip = Path(tmp_dir) / f'{job.name}_autodrum_contrib.zip'
+                with lock:
+                    updated_at: float | None = None
+                    if 'bars' in data or 'title' in data or 'byline' in data:
+                        _diff, updated_at = save_revision_draft(
+                            cache_dir,
+                            data,
+                            fallback_title=job.title or job.name,
+                            fallback_byline=job.byline,
+                        )
+                    size_bytes, sha256_hex, diff, upload_meta = build_contrib_zip(
+                        cache_dir,
+                        tmp_zip,
+                        name=job.name,
+                        title=job.title,
+                        byline=job.byline,
+                        source_url=job.source_url,
+                        contributor=contributor,
+                        all_bars_verified=all_bars_verified,
+                    )
+                submission = upload_contrib_zip(
+                    tmp_zip,
+                    size_bytes=size_bytes,
+                    sha256_hex=sha256_hex,
+                    upload_meta=upload_meta,
+                )
+        except (FetchError, ValueError) as exc:
+            self._json(HTTPStatus.BAD_REQUEST, {'error': str(exc)})
+            return
+        except ContribUploadError as exc:
+            err_msg = self.app.public_error(exc, fallback='contribution upload failed')
+            self._log_hosted(
+                'revise.contrib_error',
+                job=_short_id(job_id),
+                sid=_short_id(job.owner_sid),
+                ip=self._client_ip(),
+                status=exc.status,
+                error=err_msg,
+            )
+            self._json(exc.status, {'error': err_msg})
+            return
+        except Exception as exc:
+            err_msg = self.app.public_error(exc, fallback='contribution upload failed')
+            self._log_hosted(
+                'revise.contrib_error',
+                job=_short_id(job_id),
+                sid=_short_id(job.owner_sid),
+                ip=self._client_ip(),
+                status=500,
+                error=err_msg,
+            )
+            self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {'error': err_msg})
+            return
+
+        entry = {
+            'action': 'contrib',
+            'timestamp': time.time(),
+            'diff': diff,
+            'submission_id': submission['id'],
+            'size_bytes': size_bytes,
+            'contributor': clean_contrib,
+            'all_bars_verified': all_bars_verified,
+        }
+        rev = self._update_job_revision(
+            job,
+            diff=diff,
+            updated_at=updated_at,
+            history_entry=entry,
+            contrib_id=submission['id'],
+        )
+        self._log_hosted(
+            'revise.contrib',
+            job=_short_id(job_id),
+            sid=_short_id(job.owner_sid),
+            ip=self._client_ip(),
+            id=_short_id(submission['id']),
+            bytes=size_bytes,
+            verified=all_bars_verified,
+        )
+        self._json(
+            HTTPStatus.OK,
+            {
+                'id': submission['id'],
+                'received_at': submission['received_at'],
+                'size_bytes': size_bytes,
+                'diff': diff,
+                'all_bars_verified': all_bars_verified,
+                'revision': rev,
+            },
+        )
+
+    def do_DELETE(self) -> None:
+        if not self._host_ok() or not self._token_ok():
+            return
+        parts = urlsplit(self.path).path.strip('/').split('/')
+        sid = self._request_sid() if self.app.hosted else None
+        if (
+            len(parts) == 3
+            and parts[:2] == ['api', 'jobs']
+            and self.app.remove_job(parts[2], owner_sid=sid)
+        ):
+            self._json(HTTPStatus.OK, {})
+        else:
+            self._json(HTTPStatus.CONFLICT, {'error': 'only waiting songs can be removed'})
+
+    def _validate_job_options(
+        self, kind: str, purposes: tuple[str, ...], raw_out_dir: str, *, job_id: str
+    ) -> tuple[Path | None, str | None]:
+        if kind not in ('song', 'drums'):
+            return None, f'unknown input kind: {kind}'
+        if not purposes:
+            return None, 'choose at least one purpose'
+        if unknown := [p for p in purposes if p not in PURPOSES]:
+            return None, f'unknown purpose: {", ".join(unknown)}'
+        if self.app.hosted:
+            assert self.app._hosted_out_root is not None
+            out_dir = (self.app._hosted_out_root / job_id).resolve()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            return out_dir, None
+        out_dir = Path(raw_out_dir.strip() or self.app.output_dir).expanduser()
+        if not out_dir.is_absolute():
+            return None, f'save folder must be an absolute path: {out_dir}'
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return None, f'cannot use save folder {out_dir}: {exc.strerror or exc}'
+        return out_dir.resolve(), None
+
+    def _new_job_id(self) -> str:
+        if self.app.hosted:
+            return secrets.token_urlsafe(18)
+        return uuid.uuid4().hex[:12]
+
+    def _url_downloads_disabled_error(self) -> str | None:
+        if self.app.offline:
+            return 'offline mode disables URL downloads'
+        if not self.app.allow_url_downloads:
+            return 'URL downloads are disabled in hosted mode'
+        return None
+
+    def _resolve(self) -> None:
+        if reason := self._url_downloads_disabled_error():
+            self._json(HTTPStatus.BAD_REQUEST, {'error': reason})
+            return
+        try:
+            data = self._read_json()
+            media = fetch.resolve_media(str(data.get('url') or ''))
+        except FetchError as exc:
+            self._json(exc.status, {'error': str(exc)})
+            return
+        self._json(HTTPStatus.OK, {
+            'url': media.url,
+            'title': media.title,
+            'duration': media.duration,
+            'source': media.source,
+            'direct': media.direct,
+        })
+
+    def _add_url_job(self) -> None:
+        if reason := self._url_downloads_disabled_error():
+            self._json(HTTPStatus.BAD_REQUEST, {'error': reason})
+            return
+        try:
+            data = self._read_json()
+            url = fetch.extract_url(str(data.get('url') or ''))
+            fetch.check_public_host(url)
+        except FetchError as exc:
+            self._json(exc.status, {'error': str(exc)})
+            return
+        kind = str(data.get('kind') or 'song')
+        raw_purposes = data.get('purposes')
+        if isinstance(raw_purposes, list):
+            purposes = tuple(str(p).strip() for p in raw_purposes if str(p).strip())
+        else:
+            purposes = tuple(p.strip() for p in str(raw_purposes or '').split(',') if p.strip())
+        sid = self._request_sid() if self.app.hosted else None
+        client_ip = self._client_ip()
+        if self.app.hosted:
+            assert sid is not None
+            if quota_err := self.app.check_hosted_quota(sid, client_ip):
+                self._log_hosted(
+                    'reject.quota',
+                    sid=_short_id(sid),
+                    ip=client_ip,
+                    status=quota_err[0].value,
+                    reason=quota_err[1],
+                )
+                self._json(quota_err[0], {'error': quota_err[1]})
+                return
+        job_id = self._new_job_id()
+        out_dir, problem = self._validate_job_options(
+            kind, purposes, str(data.get('out_dir') or ''), job_id=job_id
+        )
+        if problem is not None or out_dir is None:
+            self._json(HTTPStatus.BAD_REQUEST, {'error': problem})
+            return
+        self.app.record_hosted_upload(client_ip)
+        job = self.app.add_url_job(
+            job_id,
+            url,
+            kind=kind,
+            purposes=purposes,
+            out_dir=out_dir,
+            title=_clean_text(data.get('title')),
+            byline=_clean_text(data.get('byline')),
+            owner_sid=sid,
+            client_ip=client_ip,
+        )
+        self._json(HTTPStatus.CREATED, {'id': job.id, 'name': job.name})
+
+    def _reject_oversized_upload(self, length: int) -> None:
+        if length <= (1 << 20):
+            self._drain(length)
+        else:
+            self.close_connection = True
+        assert self.app.max_upload_bytes is not None
+        limit_mb = self.app.max_upload_bytes / (1024 * 1024)
+        client_ip = self._client_ip()
+        self.app.record_hosted_upload(client_ip)
+        raw_name = unquote(self.headers.get('X-File-Name', '')).strip()
+        self._log_hosted(
+            'reject.upload',
+            sid=_short_id(self._request_sid()),
+            ip=client_ip,
+            status=413,
+            ext=PurePosixPath(raw_name).suffix.lower() or None,
+            size=_format_bytes(length),
+            reason='file too large',
+        )
+        self._json(
+            HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            {'error': f'file too large (max {limit_mb:g} MB)'},
+        )
+
+    def _upload(self) -> None:
+        try:
+            length = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            self._log_hosted(
+                'reject.upload',
+                sid=_short_id(self._request_sid()),
+                ip=self._client_ip(),
+                status=400,
+                reason='invalid Content-Length',
+            )
+            self._json(HTTPStatus.BAD_REQUEST, {'error': 'invalid Content-Length'})
+            return
+        if length < 0:
+            self._log_hosted(
+                'reject.upload',
+                sid=_short_id(self._request_sid()),
+                ip=self._client_ip(),
+                status=400,
+                reason='invalid Content-Length',
+            )
+            self._json(HTTPStatus.BAD_REQUEST, {'error': 'invalid Content-Length'})
+            return
+        if (
+            self.app.hosted
+            and self.app.max_upload_bytes is not None
+            and length > self.app.max_upload_bytes
+        ):
+            self._reject_oversized_upload(length)
+            return
+
+        sid = self._request_sid() if self.app.hosted else None
+        client_ip = self._client_ip()
+        if self.app.hosted:
+            assert sid is not None
+            if quota_err := self.app.check_hosted_quota(sid, client_ip):
+                if length <= (1 << 20):
+                    self._drain(length)
+                else:
+                    self.close_connection = True
+                self._log_hosted(
+                    'reject.quota',
+                    sid=_short_id(sid),
+                    ip=client_ip,
+                    status=quota_err[0].value,
+                    reason=quota_err[1],
+                )
+                self._json(quota_err[0], {'error': quota_err[1]})
+                return
+
+        filename = unquote(self.headers.get('X-File-Name', '')).strip()
+        suffix = PurePosixPath(filename).suffix.lower()
+        kind = self.headers.get('X-Kind', 'song')
+        purposes = tuple(p for p in self.headers.get('X-Purposes', '').split(',') if p)
+        raw_out_dir = unquote(self.headers.get('X-Out-Dir', ''))
+        job_id = self._new_job_id()
+        if not filename or suffix not in AUDIO_EXTENSIONS:
+            out_dir, problem = None, f'not an audio file: {filename}'
+            reason_log = 'unsupported file type'
+        else:
+            out_dir, problem = self._validate_job_options(
+                kind, purposes, raw_out_dir, job_id=job_id
+            )
+            reason_log = problem or 'invalid options'
+        if problem is not None or out_dir is None:
+            self._drain(length)
+            if self.app.hosted:
+                self.app.record_hosted_upload(client_ip)
+            self._log_hosted(
+                'reject.upload',
+                sid=_short_id(sid),
+                ip=client_ip,
+                status=400,
+                ext=suffix or None,
+                size=_format_bytes(length),
+                reason=reason_log,
+            )
+            self._json(HTTPStatus.BAD_REQUEST, {'error': problem})
+            return
+        upload = self.app.upload_dir / f'{job_id}{suffix}'
+        remaining = length
+        written_bytes = 0
+        with upload.open('wb') as fp:
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 1 << 20))
+                if not chunk:
+                    break
+                written_bytes += len(chunk)
+                if (
+                    self.app.hosted
+                    and self.app.max_upload_bytes is not None
+                    and written_bytes > self.app.max_upload_bytes
+                ):
+                    fp.close()
+                    upload.unlink(missing_ok=True)
+                    if remaining - len(chunk) <= (1 << 20):
+                        self._drain(remaining - len(chunk))
+                    else:
+                        self.close_connection = True
+                    self.app.record_hosted_upload(client_ip)
+                    limit_mb = self.app.max_upload_bytes / (1024 * 1024)
+                    self._log_hosted(
+                        'reject.upload',
+                        sid=_short_id(sid),
+                        ip=client_ip,
+                        status=413,
+                        ext=suffix or None,
+                        size=_format_bytes(written_bytes),
+                        reason='file too large',
+                    )
+                    self._json(
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                        {'error': f'file too large (max {limit_mb:g} MB)'},
+                    )
+                    return
+                fp.write(chunk)
+                remaining -= len(chunk)
+        if remaining:
+            upload.unlink(missing_ok=True)
+            self._log_hosted(
+                'reject.upload',
+                sid=_short_id(sid),
+                ip=client_ip,
+                status=400,
+                ext=suffix or None,
+                reason='upload was cut off',
+            )
+            self._json(HTTPStatus.BAD_REQUEST, {'error': 'upload was cut off'})
+            return
+        duration: float | None = None
+        if self.app.hosted and self.app.max_duration_seconds is not None:
+            duration = _probe_audio_duration(
+                upload, max_probe_seconds=self.app.max_duration_seconds
+            )
+            if duration is None or duration > self.app.max_duration_seconds:
+                upload.unlink(missing_ok=True)
+                if (
+                    self.app._hosted_out_root is not None
+                    and out_dir.parent == self.app._hosted_out_root
+                ):
+                    shutil.rmtree(out_dir, ignore_errors=True)
+                self.app.record_hosted_upload(client_ip)
+                if duration is None:
+                    self._log_hosted(
+                        'reject.upload',
+                        sid=_short_id(sid),
+                        ip=client_ip,
+                        status=400,
+                        ext=suffix or None,
+                        size=_format_bytes(written_bytes),
+                        reason='unreadable audio',
+                    )
+                    self._json(
+                        HTTPStatus.BAD_REQUEST,
+                        {'error': 'could not read audio duration; upload a valid audio file'},
+                    )
+                else:
+                    self._log_hosted(
+                        'reject.upload',
+                        sid=_short_id(sid),
+                        ip=client_ip,
+                        status=400,
+                        ext=suffix or None,
+                        size=_format_bytes(written_bytes),
+                        duration=f'{round(duration)}s',
+                        reason='audio too long',
+                    )
+                    self._json(
+                        HTTPStatus.BAD_REQUEST,
+                        {
+                            'error': (
+                                f'audio too long ({duration:.0f}s; '
+                                f'max {self.app.max_duration_seconds:.0f}s)'
+                            )
+                        },
+                    )
+                return
+        self.app.record_hosted_upload(client_ip)
+        job = self.app.add_job(
+            job_id, filename, upload, kind=kind, purposes=purposes, out_dir=out_dir,
+            title=self._text_header('X-Title'), byline=self._text_header('X-Byline'),
+            owner_sid=sid, client_ip=client_ip, size_bytes=written_bytes,
+            duration_seconds=duration,
+        )
+        self._json(HTTPStatus.CREATED, {'id': job.id, 'name': job.name})
+
+    def _events(self) -> None:
+        sid = self._request_sid() if self.app.hosted else None
+        if self.app.hosted and self.app.session_token(sid) is None:
+            sid = None
+        listener = self.app.subscribe(sid)
+        self.send_response(HTTPStatus.OK)
+        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        try:
+            first = json.dumps(
+                {'type': 'state', 'state': self.app.snapshot(sid)},
+                ensure_ascii=False,
+            )
+            self.wfile.write(f'data: {first}\n\n'.encode())
+            self.wfile.flush()
+            while True:
+                try:
+                    chunk = f'data: {listener.get(timeout=15)}\n\n'
+                except queue.Empty:
+                    chunk = ': keep-alive\n\n'
+                self.wfile.write(chunk.encode('utf-8'))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.app.unsubscribe(listener)
+
+
+def make_server(app: App, host: str = '127.0.0.1', port: int = 8765, tries: int = 20) -> Server:
+    """Bind `host:port`, moving to the next ports while they are taken."""
+    error: OSError | None = None
+    for candidate in [port] if port == 0 else range(port, port + tries):
+        try:
+            server = Server((host, candidate), Handler)
+        except OSError as exc:
+            error = exc
+            continue
+        server.app = app
+        bound = server.server_port
+        allowed = {
+            f'127.0.0.1:{bound}',
+            f'localhost:{bound}',
+            f'[::1]:{bound}',
+            f'{host}:{bound}',
+            *app.configured_allowed_hosts,
+        }
+        if app.hosted:
+            allowed.update(
+                {
+                    '127.0.0.1',
+                    'localhost',
+                    '[::1]',
+                    '*.hf.space',
+                    'huggingface.co',
+                    '*.huggingface.co',
+                    '*.ms.show',
+                    'modelscope.cn',
+                    '*.modelscope.cn',
+                    '*.modelscope.ai',
+                    '*.modelscope.net',
+                    '*.data.aliyun.com',
+                }
+            )
+        app.allowed_hosts = allowed
+        return server
+    raise OSError(f'no free port from {port} to {port + tries - 1}') from error

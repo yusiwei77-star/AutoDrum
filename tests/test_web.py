@@ -1,0 +1,3312 @@
+"""Tests for the `autodrum-web` server and the shared five-stage pipeline it drives."""
+from __future__ import annotations
+
+import http.client
+import http.server
+import json
+import os
+import re
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from urllib.parse import quote
+
+import numpy as np
+import pytest
+
+import autodrum.web.fetch as fetch_mod
+import autodrum.web.server as server_mod
+from audioprep import PreparedTrack, RawBeatEvidence
+from autodrum.pipeline import STAGES, WARMUP_STEPS, Pipeline, RunOptions, RunResult
+from autodrum.web.fetch import FetchError, check_public_host, extract_url
+from autodrum.web.revise import (
+    build_contrib_zip,
+    re_engrave_revision,
+    redact_local_paths,
+    scrub_score_doc_paths,
+)
+from autodrum.web.server import PURPOSES, App, make_server, pick_folder, reveal
+from tests.test_drumunet import _save_dummy_drumunet_ckpt, _tiny_cfg
+
+
+class FakePipeline:
+    """Runs the five stages instantly and writes placeholder results."""
+
+    def __init__(self, gate: threading.Event | None = None) -> None:
+        self.gate = gate
+        self.ran: list[str] = []
+        self.options: list[RunOptions] = []
+        self.transcriber = SimpleNamespace(device=SimpleNamespace(type='cpu'))
+
+    def warmup(self, report: Callable[[str, str], None]) -> None:
+        for step in WARMUP_STEPS:
+            report(step, 'running')
+            report(step, 'done')
+
+    def run(self, source: Path, out_dir: Path, options: RunOptions, *, name: str,
+            report: Callable[[str, str, dict[str, Any]], None]) -> RunResult:
+        if self.gate is not None:
+            self.gate.wait(10)
+        self.ran.append(name)
+        self.options.append(options)
+        for stage in STAGES:
+            report(stage, 'running', {})
+            report(stage, 'done', {'seconds': 0.01})
+        files = [out_dir / f'{name}.json', out_dir / f'{name}.musicxml']
+        for path in files:
+            path.write_text('placeholder', encoding='utf-8')
+        return RunResult(result={}, files=files, meter_bpm=None, warning=None)
+
+
+@pytest.fixture
+def serve(tmp_path: Path) -> Iterator[Callable[..., tuple[App, int]]]:
+    running: list[tuple[Any, App]] = []
+
+    def start(
+        make_pipeline: Callable[[], Any], *, offline: bool = False, **app_kwargs: Any
+    ) -> tuple[App, int]:
+        app = App(make_pipeline, tmp_path / 'default-out', offline=offline, **app_kwargs)
+        server = make_server(app, '127.0.0.1', 0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        app.start()
+        running.append((server, app))
+        return app, server.server_port
+
+    yield start
+    for server, app in running:
+        server.shutdown()
+        server.server_close()
+        app.close()
+
+
+def call(port: int, method: str, path: str, body: bytes | None = None,
+         headers: dict[str, str] | None = None) -> tuple[int, Any]:
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn.request(method, path, body=body, headers=headers or {})
+    response = conn.getresponse()
+    data = response.read()
+    conn.close()
+    if response.getheader('Content-Type', '').startswith('application/json'):
+        return response.status, json.loads(data)
+    return response.status, data
+
+
+def upload(port: int, token: str, filename: str, out_dir: Path | str, kind: str = 'song',
+           purposes: str = 'read', data: bytes = b'audio', title: str | None = None,
+           byline: str | None = None) -> tuple[int, Any]:
+    headers = {
+        'X-Token': token,
+        'X-File-Name': quote(filename),
+        'X-Kind': kind,
+        'X-Purposes': purposes,
+        'X-Out-Dir': quote(str(out_dir)),
+        'Content-Type': 'application/octet-stream',
+    }
+    if title is not None:
+        headers['X-Title'] = quote(title)
+    if byline is not None:
+        headers['X-Byline'] = quote(byline)
+    return call(port, 'POST', '/api/jobs', data, headers)
+
+
+def wait_for(port: int, check: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        _status, state = call(port, 'GET', '/api/state')
+        if check(state):
+            return state
+        time.sleep(0.05)
+    raise AssertionError(f'timed out, last state: {state}')
+
+
+def test_page_upload_and_results_named_after_songs(serve, tmp_path: Path) -> None:
+    app, port = serve(FakePipeline)
+    status, page = call(port, 'GET', '/')
+    assert status == 200 and app.token.encode() in page and b'{{TOKEN}}' not in page
+    assert call(port, 'GET', '/app.js')[0] == 200 and call(port, 'GET', '/app.css')[0] == 200
+    state = wait_for(port, lambda s: s['warmup']['state'] == 'ready')
+    assert state['warmup']['device'] == 'cpu' and state['warmup']['done'] == len(WARMUP_STEPS)
+
+    out = tmp_path / 'chosen'
+    status, first = upload(port, app.token, 'set/one.mp3', out)
+    assert status == 201 and first['name'] == 'one'
+    status, second = upload(port, app.token, 'other/one.mp3', out)
+    assert status == 201 and second['name'] == 'other_one'
+
+    state = wait_for(
+        port, lambda s: len(s['jobs']) == 2 and all(j['status'] == 'done' for j in s['jobs'])
+    )
+    for job in state['jobs']:
+        assert {stage['state'] for stage in job['stages'].values()} == {'done'}
+        assert all(Path(p).is_file() for p in job['files'])
+    assert (out / 'one.musicxml').is_file() and (out / 'other_one.json').is_file()
+
+
+def test_page_accepts_the_same_file_types_as_the_server() -> None:
+    script = (server_mod.STATIC_DIR / 'app.js').read_text(encoding='utf-8')
+    listed = re.search(r'const EXTENSIONS = \[(.*?)\];', script, re.S)
+    assert listed is not None
+    page = {f'.{ext}' for ext in re.findall(r"'(\w+)'", listed.group(1))}
+    assert page == set(server_mod.AUDIO_EXTENSIONS)
+
+
+def test_rejects_foreign_hosts_missing_tokens_and_bad_uploads(serve, tmp_path: Path) -> None:
+    app, port = serve(FakePipeline)
+    assert call(port, 'GET', '/', headers={'Host': 'evil.example:80'})[0] == 403
+    assert call(port, 'POST', '/api/jobs', b'x', {'X-File-Name': 'a.mp3'})[0] == 403
+
+    status, reply = upload(port, app.token, 'notes.txt', tmp_path)
+    assert status == 400 and 'not an audio file' in reply['error']
+    status, reply = upload(port, app.token, 'a.mp3', 'relative/folder')
+    assert status == 400 and 'absolute' in reply['error']
+    status, reply = upload(port, app.token, 'a.mp3', tmp_path, kind='video')
+    assert status == 400 and 'kind' in reply['error']
+    # Videos are accepted for their audio track, whatever the case of the extension.
+    assert upload(port, app.token, 'live/take.MOV', tmp_path / 'out')[0] == 201
+
+    assert call(port, 'DELETE', '/api/jobs/missing', headers={'X-Token': app.token})[0] == 409
+    secret = json.dumps({'path': str(Path.home() / '.ssh' / 'id_rsa')}).encode()
+    assert call(port, 'POST', '/api/reveal', secret, {'X-Token': app.token})[0] == 403
+
+
+def test_purposes_pick_the_files_each_song_keeps(serve, tmp_path: Path) -> None:
+    fake = FakePipeline()
+    app, port = serve(lambda: fake)
+    out = tmp_path / 'out'
+    status, reply = upload(port, app.token, 'a.mp3', out, purposes='')
+    assert status == 400 and reply['error'] == 'choose at least one purpose'
+    status, reply = upload(port, app.token, 'a.mp3', out, purposes='read,print')
+    assert status == 400 and reply['error'] == 'unknown purpose: print'
+
+    assert upload(port, app.token, 'a.mp3', out, purposes='daw,dev')[0] == 201
+    assert upload(port, app.token, 'b.mp3', out, kind='drums', purposes='read,edit')[0] == 201
+    wait_for(port, lambda s: len(s['jobs']) == 2 and all(j['status'] == 'done' for j in s['jobs']))
+    assert [(options.kind, sorted(options.formats)) for options in fake.options] == [
+        ('song', ['json', 'mid']),
+        ('drums', ['mscz', 'musicxml', 'pdf', 'png', 'thumbnail']),
+    ]
+
+
+def test_titles_and_bylines_reach_the_score(serve, tmp_path: Path) -> None:
+    fake = FakePipeline()
+    app, port = serve(lambda: fake)
+    out = tmp_path / 'out'
+    first = upload(port, app.token, 'live/audio.mp3', out, title='Sugar: Live\nTake 2',
+                   byline='扒谱  张三')[1]
+    second = upload(port, app.token, 'demo/audio.mp3', out, title='Sugar: Live\nTake 2')[1]
+    third = upload(port, app.token, 'demo/plain.mp3', out, title='  ', byline='')[1]
+    # File names drop characters that are not allowed in them; repeats get the folder name.
+    assert [first['name'], second['name'], third['name']] == [
+        'Sugar_ Live Take 2', 'demo_Sugar_ Live Take 2', 'plain',
+    ]
+    wait_for(port, lambda s: len(s['jobs']) == 3 and all(j['status'] == 'done' for j in s['jobs']))
+    assert [(o.title, o.byline) for o in fake.options] == [
+        ('Sugar: Live Take 2', '扒谱 张三'), ('Sugar: Live Take 2', None), (None, None),
+    ]
+
+
+def test_waiting_song_can_be_removed_and_reveal_is_limited_to_results(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = threading.Event()
+    fake = FakePipeline(gate)
+    app, port = serve(lambda: fake)
+    out = tmp_path / 'out'
+    first = upload(port, app.token, 'a.mp3', out)[1]['id']
+    second = upload(port, app.token, 'b.mp3', out)[1]['id']
+    wait_for(port, lambda s: s['jobs'][0]['status'] == 'running')
+
+    token = {'X-Token': app.token}
+    assert call(port, 'DELETE', f'/api/jobs/{first}', headers=token)[0] == 409
+    assert call(port, 'DELETE', f'/api/jobs/{second}', headers=token)[0] == 200
+    gate.set()
+    state = wait_for(port, lambda s: s['jobs'][0]['status'] == 'done')
+    assert [job['id'] for job in state['jobs']] == [first] and fake.ran == ['a']
+
+    revealed: list[Path] = []
+    monkeypatch.setattr(server_mod, 'reveal', revealed.append)
+    body = json.dumps({'path': str(out / 'a.musicxml')}).encode()
+    assert call(port, 'POST', '/api/reveal', body, token)[0] == 200
+    assert revealed == [(out / 'a.musicxml').resolve()]
+
+
+def test_event_stream_pushes_stage_progress(serve, tmp_path: Path) -> None:
+    app, port = serve(FakePipeline)
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn.request('GET', '/api/events')
+    stream = conn.getresponse()
+    assert stream.getheader('Content-Type', '').startswith('text/event-stream')
+
+    def next_event() -> dict[str, Any]:
+        while True:
+            line = stream.fp.readline()
+            assert line, 'stream closed'
+            if line.startswith(b'data: '):
+                return json.loads(line[6:])
+
+    assert next_event()['type'] == 'state'
+    upload(port, app.token, 'song.flac', tmp_path / 'out')
+    seen: list[tuple[str, str]] = []
+    while True:
+        event = next_event()
+        if event['type'] != 'job':
+            continue
+        job = event['job']
+        seen += [(name, stage['state']) for name, stage in job['stages'].items()
+                 if stage['state'] != 'waiting']
+        if job['status'] == 'done':
+            break
+    conn.close()
+    assert ('AudioPrep', 'running') in seen and ('ScoreCraft', 'done') in seen
+
+
+def test_model_load_failure_is_shown_and_fails_songs(serve, tmp_path: Path) -> None:
+    def broken() -> Any:
+        raise RuntimeError('weights missing')
+
+    app, port = serve(broken)
+    state = wait_for(port, lambda s: s['warmup']['state'] == 'error')
+    assert state['warmup']['error'] == 'weights missing'
+    upload(port, app.token, 'song.wav', tmp_path / 'out')
+    state = wait_for(port, lambda s: s['jobs'] and s['jobs'][0]['status'] == 'error')
+    assert 'models failed to load: weights missing' in state['jobs'][0]['error']
+
+
+def test_pick_folder_uses_the_system_dialog_of_each_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+    replies = iter([(0, '/Users/me/Scores/\n'), (0, 'C:\\Scores\n'), (0, '/home/me/scores\n'),
+                    (1, '')])
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        calls.append(cmd)
+        code, out = next(replies)
+        return SimpleNamespace(returncode=code, stdout=out)
+
+    monkeypatch.setattr(server_mod.subprocess, 'run', fake_run)
+    monkeypatch.setattr(server_mod.sys, 'platform', 'darwin')
+    assert pick_folder(str(tmp_path)) == ('ok', '/Users/me/Scores')
+    assert calls[-1][0] == 'osascript' and str(tmp_path) in calls[-1][2]
+
+    monkeypatch.setattr(server_mod.sys, 'platform', 'win32')
+    assert pick_folder() == ('ok', 'C:\\Scores') and calls[-1][0] == 'powershell'
+
+    monkeypatch.setattr(server_mod.sys, 'platform', 'linux')
+    monkeypatch.setattr(
+        server_mod.shutil, 'which', lambda name: '/usr/bin/zenity' if name == 'zenity' else None
+    )
+    assert pick_folder() == ('ok', '/home/me/scores') and calls[-1][0] == 'zenity'
+    assert pick_folder() == ('cancelled', None)
+
+    monkeypatch.setattr(server_mod.shutil, 'which', lambda _name: None)
+    assert pick_folder() == ('unsupported', None)
+
+
+class _StubFrontend:
+    """Stands in for BS-RoFormer-SW + Beat This!: 2 s bars, 0.5 s beats, noise as audio."""
+
+    def __init__(self, **_kwargs: Any) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.separator = SimpleNamespace(warmup=lambda: None)
+        self.beat_this = SimpleNamespace(warmup=lambda: None)
+
+    def prepare_file(self, _path: Path, *, run_separation: bool = True,
+                     run_beat_tracking: bool = True) -> PreparedTrack:
+        audio = np.random.default_rng(5).normal(0.0, 0.08, size=(2, 44100 * 6)).astype(np.float32)
+        downbeats = np.array([0.0, 2.0, 4.0])
+        logits = np.full(350, -4.0, dtype=np.float32)
+        logits[[0, 100, 200]] = 4.0
+        return PreparedTrack(
+            mix_stereo=audio,
+            mix_mono=audio.mean(axis=0),
+            drums_stereo=audio if run_separation else None,
+            beat_evidence=RawBeatEvidence(
+                raw_beats=np.arange(0.0, 5.6, 0.5), raw_downbeats=downbeats,
+                beat_logits=logits, downbeat_logits=logits, frame_rate_hz=50.0,
+            ) if run_beat_tracking else None,
+            sample_rate=44100,
+            duration_seconds=6.0,
+            separation_ms=1200.0 if run_separation else 0.0,
+            beat_this_ms=300.0,
+        )
+
+
+def _tiny_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pipeline:
+    import audioprep
+
+    monkeypatch.setattr(audioprep, 'AudioFrontend', _StubFrontend)
+    ckpt = tmp_path / 'tiny.pt'
+    _save_dummy_drumunet_ckpt(ckpt, _tiny_cfg(), seed=21, threshold=0.58)
+    return Pipeline(ckpt, device='cpu', precision='fp32', offline=True)
+
+
+@pytest.mark.parametrize('kind', ['song', 'drums'])
+def test_pipeline_reports_five_stages_with_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    events: list[tuple[str, str, dict[str, Any]]] = []
+    run = _tiny_pipeline(tmp_path, monkeypatch).run(
+        tmp_path / 'input.wav', tmp_path / 'out', RunOptions(kind=kind), name='take one',
+        report=lambda stage, state, info: events.append((stage, state, info)),
+    )
+    assert [(stage, state) for stage, state, _ in events] == [
+        (stage, state) for stage in STAGES for state in ('running', 'done')
+    ]
+    info = {stage: data for stage, state, data in events if state == 'done'}
+    assert info['AudioPrep']['duration'] == 6.0
+    assert (info['AudioPrep']['separation'] is None) == (kind == 'drums')
+    assert info['BarDecoder']['meter'] == [4, 4] and info['BarDecoder']['bars'] == 3
+    assert info['DrumUNet']['hits'] == len(run.result['events'])
+    assert sum(info['DrumUNet']['instruments'].values()) >= info['DrumUNet']['hits']
+    assert info['RhythmQuant']['notes'] >= 0
+    assert info['RhythmQuant']['swing'] in ('NONE', 'SW16', 'SW8')
+    names = ['take one.json', 'take one.musicxml', 'take one.mid']
+    assert info['ScoreCraft']['files'] == names and info['ScoreCraft']['valid'] is True
+    assert [p.name for p in run.files] == names
+    assert all(p.is_file() for p in run.files)
+
+
+def test_pipeline_prints_the_title_and_byline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / 'out'
+    _tiny_pipeline(tmp_path, monkeypatch).run(
+        tmp_path / 'input.wav', out, RunOptions(title='Sugar (Live)', byline='扒谱 张三'),
+        name='take one',
+    )
+    score = (out / 'take one.musicxml').read_text(encoding='utf-8')
+    assert '<work-title>Sugar (Live)</work-title>' in score and '扒谱 张三' in score
+
+
+def test_pipeline_keeps_only_the_chosen_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / 'out'
+    run = _tiny_pipeline(tmp_path, monkeypatch).run(
+        tmp_path / 'input.wav', out, RunOptions(formats=frozenset(PURPOSES['daw'])),
+        name='take one',
+    )
+    assert [p.name for p in run.files] == ['take one.mid'] and run.warning is None
+    assert sorted(p.name for p in out.iterdir()) == ['take one.mid']
+    assert 'musicxml' not in run.result['score'] and 'midi' in run.result['score']
+
+
+def test_pipeline_renders_reading_files_and_keeps_musicxml_when_musescore_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scorecraft.engraver as engraver
+    from scorecraft.types import RenderReport
+
+    def fake_render(musicxml: Path, output_dir: Path, *, export_thumbnail: bool,
+                    **_kwargs: Any) -> RenderReport:
+        stem = Path(musicxml).stem
+        pages = tuple(str(Path(output_dir) / f'{stem}-{n}.png') for n in (1, 2))
+        outputs = {'pdf': str(Path(output_dir) / f'{stem}.pdf'), 'png': pages[0]}
+        if export_thumbnail:
+            outputs['thumbnail'] = str(Path(output_dir) / f'{stem}-thumbnail.png')
+        for path in {*outputs.values(), *pages}:
+            Path(path).write_bytes(b'render')
+        return RenderReport(available=True, outputs=outputs, pages={'png': pages})
+
+    pipeline = _tiny_pipeline(tmp_path, monkeypatch)
+    reading = RunOptions(formats=frozenset(PURPOSES['read']))
+    monkeypatch.setattr(engraver, 'render_with_musescore', fake_render)
+    out = tmp_path / 'read'
+    run = pipeline.run(tmp_path / 'input.wav', out, reading, name='take one')
+    names = ['take one.pdf', 'take one-thumbnail.png', 'take one-1.png', 'take one-2.png']
+    assert [p.name for p in run.files] == names and run.warning is None
+    assert sorted(p.name for p in out.iterdir()) == sorted(names)
+
+    monkeypatch.setattr(
+        engraver, 'render_with_musescore',
+        lambda *_args, **_kwargs: RenderReport(available=False, error='MuseScore not installed'),
+    )
+    out = tmp_path / 'fallback'
+    run = pipeline.run(tmp_path / 'input.wav', out, reading, name='take one')
+    assert [p.name for p in run.files] == ['take one.musicxml']
+    assert sorted(p.name for p in out.iterdir()) == ['take one.musicxml']
+    assert run.warning == (
+        'MuseScore rendering failed: MuseScore not installed; the MusicXML was kept instead'
+    )
+
+
+def post_json(port: int, token: str, path: str, payload: dict[str, Any]) -> tuple[int, Any]:
+    return call(
+        port,
+        'POST',
+        path,
+        json.dumps(payload).encode('utf-8'),
+        {'X-Token': token, 'Content-Type': 'application/json'},
+    )
+
+
+def test_extract_url_and_public_host_checks() -> None:
+    assert (
+        extract_url('https://www.youtube.com/watch?v=dQw4w9WgXcQ')
+        == 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
+    )
+    assert (
+        extract_url('【架子鼓翻奏】 https://b23.tv/abc123）】')
+        == 'https://b23.tv/abc123'
+    )
+    assert (
+        extract_url('  https://cdn.example.com/music/beat.mp3。 ')
+        == 'https://cdn.example.com/music/beat.mp3'
+    )
+
+    for bad in ('', '   ', 'not a link', 'file:///etc/passwd', 'ftp://example.com/a.mp3'):
+        with pytest.raises(FetchError):
+            extract_url(bad)
+
+    for local_url in (
+        'http://127.0.0.1/a.mp3',
+        'http://localhost/a.mp3',
+        'http://192.168.1.1/a.mp3',
+        'http://169.254.169.254/latest',
+        'http://198.18.0.1/a.mp3',
+    ):
+        with pytest.raises(FetchError, match='local or private'):
+            check_public_host(local_url)
+
+
+def test_fake_ip_proxy_domain_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        'getaddrinfo',
+        lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('198.18.0.144', 0))
+        ],
+    )
+    check_public_host('https://www.youtube.com/watch?v=dQw4w9WgXcQ')
+
+
+def test_direct_audio_url_resolve_download_and_limits(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _AudioHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+        def do_HEAD(self) -> None:
+            if self.path == '/go':
+                self.send_response(302)
+                self.send_header('Location', '/redirected.mp3')
+                self.end_headers()
+            elif self.path == '/ssrf':
+                self.send_response(302)
+                self.send_header('Location', 'http://192.168.1.1/evil.mp3')
+                self.end_headers()
+            elif self.path in ('/track.mp3', '/redirected.mp3'):
+                self.send_response(200)
+                self.send_header('Content-Type', 'audio/mpeg')
+                self.send_header('Content-Length', '9')
+                self.end_headers()
+            elif self.path == '/huge.mp3':
+                self.send_response(200)
+                self.send_header('Content-Type', 'audio/mpeg')
+                self.send_header('Content-Length', str(fetch_mod.MAX_DOWNLOAD_BYTES + 1))
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_GET(self) -> None:
+            if self.path == '/go':
+                self.send_response(302)
+                self.send_header('Location', '/redirected.mp3')
+                self.end_headers()
+            elif self.path in ('/track.mp3', '/redirected.mp3'):
+                self.send_response(200)
+                self.send_header('Content-Type', 'audio/mpeg')
+                self.send_header('Content-Length', '9')
+                self.end_headers()
+                self.wfile.write(b'ID3-audio')
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    real_check = fetch_mod.check_public_host
+    monkeypatch.setattr(
+        fetch_mod,
+        'check_public_host',
+        lambda u: None if '127.0.0.1' in u else real_check(u),
+    )
+
+    httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _AudioHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        base = f'http://127.0.0.1:{httpd.server_port}'
+        fake = FakePipeline()
+        app, port = serve(lambda: fake)
+
+        status, resolved = post_json(port, app.token, '/api/resolve', {'url': f'{base}/track.mp3'})
+        assert status == 200 and resolved['direct'] is True and resolved['source'] == 'direct'
+        assert resolved['title'] == 'track'
+
+        status, redirected = post_json(port, app.token, '/api/resolve', {'url': f'{base}/go'})
+        assert status == 200 and redirected['title'] == 'redirected'
+
+        status, ssrf = post_json(port, app.token, '/api/resolve', {'url': f'{base}/ssrf'})
+        assert status == 400 and 'local or private' in ssrf['error']
+
+        status, huge = post_json(port, app.token, '/api/resolve', {'url': f'{base}/huge.mp3'})
+        assert status == 400 and 'too large' in huge['error']
+
+        out = tmp_path / 'out'
+        status, queued = post_json(
+            port,
+            app.token,
+            '/api/jobs/url',
+            {
+                'url': f'{base}/go',
+                'kind': 'song',
+                'purposes': ['edit'],
+                'title': 'Direct Track',
+                'out_dir': str(out),
+            },
+        )
+        assert status == 201 and queued['name'] == 'Direct Track'
+        state = wait_for(port, lambda s: s['jobs'] and s['jobs'][0]['status'] == 'done')
+        assert state['jobs'][0]['source_url'] == f'{base}/go'
+        assert (out / 'Direct Track.musicxml').is_file()
+        assert list(app.upload_dir.iterdir()) == []
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def _install_fake_ytdlp(
+    monkeypatch: pytest.MonkeyPatch, handler: Callable[[dict[str, Any], str, bool], dict[str, Any]]
+) -> None:
+    class _FakeYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.opts = opts
+
+        def __enter__(self) -> _FakeYDL:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def prepare_filename(self, info: dict[str, Any]) -> str:
+            ext = info.get('ext') or 'm4a'
+            return str(self.opts['outtmpl']).replace('%(ext)s', ext)
+
+        def extract_info(self, url: str, download: bool = True) -> dict[str, Any]:
+            return handler(self.opts, url, download)
+
+    monkeypatch.setitem(sys.modules, 'yt_dlp', SimpleNamespace(YoutubeDL=_FakeYDL))
+
+
+def test_ytdlp_resolve_validation_and_error_translation(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_handler(_opts: dict[str, Any], url: str, _download: bool) -> dict[str, Any]:
+        if 'bilibili' in url or 'b23.tv' in url:
+            return {
+                'title': '架子鼓演示',
+                'duration': 185,
+                'extractor_key': 'BiliBili',
+                'ext': 'm4a',
+            }
+        if 'playlist' in url:
+            return {'_type': 'playlist', 'entries': [{'title': 'A'}, {'title': 'B'}]}
+        if 'live' in url:
+            return {'title': 'Live Jam', 'is_live': True, 'duration': None}
+        if 'toolong' in url:
+            return {'title': '2 Hour Set', 'duration': 1500, 'extractor_key': 'Youtube'}
+        if 'bot' in url:
+            raise RuntimeError("ERROR: Sign in to confirm you're not a bot")
+        return {'title': 'Drum Solo', 'duration': 95, 'extractor_key': 'Youtube', 'ext': 'webm'}
+
+    _install_fake_ytdlp(monkeypatch, fake_handler)
+    monkeypatch.setattr(fetch_mod, 'check_public_host', lambda _url: None)
+    app, port = serve(FakePipeline)
+
+    status, bili = post_json(
+        port, app.token, '/api/resolve', {'url': '【推荐】 https://b23.tv/BV1xx411c7mD'}
+    )
+    assert status == 200
+    assert bili == {
+        'url': 'https://b23.tv/BV1xx411c7mD',
+        'title': '架子鼓演示',
+        'duration': 185.0,
+        'source': 'bilibili',
+        'direct': False,
+    }
+
+    status, yt = post_json(
+        port, app.token, '/api/resolve', {'url': 'https://www.youtube.com/watch?v=abc'}
+    )
+    assert status == 200 and yt['source'] == 'youtube' and yt['title'] == 'Drum Solo'
+
+    for bad_url, expected in (
+        ('https://www.youtube.com/playlist?list=PL123', 'playlist'),
+        ('https://www.youtube.com/watch?v=live', 'live streams'),
+        ('https://www.youtube.com/watch?v=toolong', 'too long'),
+        ('https://www.youtube.com/watch?v=bot', 'Bilibili'),
+    ):
+        status, reply = post_json(port, app.token, '/api/resolve', {'url': bad_url})
+        assert status in (400, 502) and expected in reply['error']
+
+
+def test_ytdlp_download_failure_and_queue_removal(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    download_gate = threading.Event()
+    calls: list[str] = []
+
+    def fake_handler(opts: dict[str, Any], url: str, download: bool) -> dict[str, Any]:
+        calls.append(url)
+        if 'fail' in url:
+            raise RuntimeError("ERROR: Sign in to confirm you're not a bot")
+        if download:
+            if 'hold' in url:
+                download_gate.wait(10)
+            target = Path(str(opts['outtmpl']).replace('%(ext)s', 'm4a'))
+            target.write_bytes(b'm4a-bytes')
+            return {
+                'title': 'Resolved Title',
+                'duration': 120,
+                'extractor_key': 'BiliBili',
+                'ext': 'm4a',
+                'requested_downloads': [{'filepath': str(target)}],
+            }
+        return {
+            'title': 'Resolved Title',
+            'duration': 120,
+            'extractor_key': 'BiliBili',
+            'ext': 'm4a',
+        }
+
+    _install_fake_ytdlp(monkeypatch, fake_handler)
+    monkeypatch.setattr(fetch_mod, 'check_public_host', lambda _url: None)
+
+    fake = FakePipeline()
+    app, port = serve(lambda: fake)
+    out = tmp_path / 'out'
+
+    # Queue first job (held in downloader) and second job (removed before download starts).
+    s1, first = post_json(
+        port,
+        app.token,
+        '/api/jobs/url',
+        {'url': 'https://www.bilibili.com/video/BVhold', 'purposes': ['edit'], 'out_dir': str(out)},
+    )
+    s2, second = post_json(
+        port,
+        app.token,
+        '/api/jobs/url',
+        {'url': 'https://www.bilibili.com/video/BVskip', 'purposes': ['edit'], 'out_dir': str(out)},
+    )
+    assert s1 == 201 and s2 == 201
+    wait_for(port, lambda s: s['jobs'][0]['status'] == 'downloading')
+    del_second = call(port, 'DELETE', f"/api/jobs/{second['id']}", headers={'X-Token': app.token})
+    del_first = call(port, 'DELETE', f"/api/jobs/{first['id']}", headers={'X-Token': app.token})
+    assert del_second[0] == 200 and del_first[0] == 409
+    download_gate.set()
+
+    # Third job simulates a download error.
+    s3, third = post_json(
+        port,
+        app.token,
+        '/api/jobs/url',
+        {'url': 'https://www.youtube.com/watch?v=fail', 'purposes': ['edit'], 'out_dir': str(out)},
+    )
+    assert s3 == 201
+    state = wait_for(
+        port,
+        lambda s: len(s['jobs']) == 2
+        and s['jobs'][0]['status'] == 'done'
+        and s['jobs'][1]['status'] == 'error',
+    )
+    assert state['jobs'][0]['name'] == 'Resolved Title'
+    assert (out / 'Resolved Title.musicxml').is_file()
+    assert state['jobs'][1]['id'] == third['id'] and 'not a bot' in state['jobs'][1]['error']
+    assert 'https://www.bilibili.com/video/BVskip' not in calls
+    assert list(app.upload_dir.iterdir()) == []
+
+
+def test_offline_mode_disables_url_endpoints_and_trims_long_utf8_names(
+    serve, tmp_path: Path
+) -> None:
+    app, port = serve(FakePipeline, offline=True)
+    _status, state = call(port, 'GET', '/api/state')
+    assert state['offline'] is True
+
+    status, reply = post_json(
+        port, app.token, '/api/resolve', {'url': 'https://www.youtube.com/watch?v=abc'}
+    )
+    assert status == 400 and 'offline' in reply['error']
+
+    status, reply = post_json(
+        port,
+        app.token,
+        '/api/jobs/url',
+        {
+            'url': 'https://www.youtube.com/watch?v=abc',
+            'purposes': ['edit'],
+            'out_dir': str(tmp_path / 'out'),
+        },
+    )
+    assert status == 400 and 'offline' in reply['error']
+
+    long_title = '架子鼓教学测试超长标题' * 15
+    out = tmp_path / 'names'
+    first = app.add_url_job(
+        'id1', 'https://b23.tv/one', kind='song', purposes=('edit',), out_dir=out, title=long_title
+    )
+    second = app.add_url_job(
+        'id2', 'https://b23.tv/two', kind='song', purposes=('edit',), out_dir=out, title=long_title
+    )
+    assert len(first.name.encode('utf-8')) <= 160
+    assert len(second.name.encode('utf-8')) <= 160
+    assert first.name != second.name and second.name.endswith('-2')
+
+
+def test_pipeline_captures_revision_assets_and_mp3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import wave
+
+    wav_path = tmp_path / 'input.wav'
+    with wave.open(str(wav_path), 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(44100)
+        wf.writeframes(b'\x00\x00' * 44100)
+
+    cache_dir = tmp_path / 'cache'
+    _tiny_pipeline(tmp_path, monkeypatch).run(
+        wav_path,
+        tmp_path / 'out',
+        RunOptions(title='Cache Demo', byline='Drummer', cache_dir=cache_dir),
+        name='cache_demo',
+    )
+    assert (cache_dir / 'raw_prediction.json').is_file()
+    assert (cache_dir / 'drum_logmel.npz').is_file()
+    assert (cache_dir / 'drums.mp3').is_file() and (cache_dir / 'drums.mp3').stat().st_size > 100
+    assert (cache_dir / 'mix.mp3').is_file() and (cache_dir / 'mix.mp3').stat().st_size > 100
+
+    npz = np.load(cache_dir / 'drum_logmel.npz')
+    assert npz['mel'].dtype == np.float16 and npz['mel'].shape[0] == 128
+    raw = json.loads((cache_dir / 'raw_prediction.json').read_text(encoding='utf-8'))
+    assert raw['revision_meta']['title'] == 'Cache Demo'
+    assert raw['revision_meta']['audio_sha256'] and len(raw['revision_meta']['audio_sha256']) == 64
+
+
+def test_revise_workflow_range_concurrent_engrave_and_contrib_zip(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import io
+    import zipfile
+    from urllib.parse import unquote
+
+    import scorecraft.engraver as engraver
+    import scorecraft.render as render_mod
+    from scorecraft.types import RenderReport
+
+    def fake_render(musicxml: Path, output_dir: Path, **kwargs: Any) -> RenderReport:
+        out_dir = Path(output_dir)
+        stem = Path(musicxml).stem
+        formats = tuple(kwargs.get('formats') or ())
+        outputs: dict[str, str] = {}
+        pages: dict[str, tuple[str, ...]] = {}
+        if 'mscz' in formats:
+            mscz = out_dir / f'{stem}.mscz'
+            mscz.write_bytes(b'fake-mscz')
+            outputs['mscz'] = str(mscz)
+        if 'svg' in formats:
+            svg1 = out_dir / f'{stem}-1.svg'
+            svg1.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" '
+                'viewBox="0 0 9921.26 14031.5"><g id="score"/></svg>',
+                encoding='utf-8',
+            )
+            mpos = out_dir / f'{stem}.mpos'
+            mpos.write_text(
+                '<score><elements>'
+                '<element id="0" x="13000" y="25000" sx="30000" sy="3600" page="0"/>'
+                '<element id="1" x="43000" y="25000" sx="30000" sy="3600" page="0"/>'
+                '<element id="2" x="73000" y="25000" sx="30000" sy="3600" page="0"/>'
+                '</elements><events>'
+                '<event elid="0" position="0"/>'
+                '<event elid="1" position="2000"/>'
+                '<event elid="2" position="4000"/>'
+                '</events></score>',
+                encoding='utf-8',
+            )
+            spos = out_dir / f'{stem}.spos'
+            spos.write_text(
+                '<score><elements>'
+                '<element id="0" x="18000" y="25000" sx="0" sy="3600" page="0"/>'
+                '<element id="1" x="28000" y="25000" sx="0" sy="3600" page="0"/>'
+                '<element id="2" x="45000" y="25000" sx="0" sy="3600" page="0"/>'
+                '<element id="3" x="75000" y="25000" sx="0" sy="3600" page="0"/>'
+                '</elements><events>'
+                '<event elid="0" position="0"/>'
+                '<event elid="1" position="500"/>'
+                '<event elid="2" position="2000"/>'
+                '<event elid="3" position="4000"/>'
+                '</events></score>',
+                encoding='utf-8',
+            )
+            outputs['mpos'] = str(mpos)
+            outputs['spos'] = str(spos)
+            pages['svg'] = (str(svg1),)
+        return RenderReport(available=True, outputs=outputs, pages=pages)
+
+    monkeypatch.setattr(engraver, 'render_with_musescore', fake_render)
+    monkeypatch.setattr(render_mod, 'render_with_musescore', fake_render)
+
+    app, port = serve(lambda: _tiny_pipeline(tmp_path, monkeypatch))
+    wait_for(port, lambda s: s['warmup']['state'] == 'ready')
+
+    out = tmp_path / 'scores'
+    s1, j1 = upload(port, app.token, 'alpha.wav', out, purposes='edit,daw', data=b'alpha-wav')
+    s2, j2 = upload(port, app.token, 'beta.wav', out, purposes='edit', data=b'beta-wav')
+    assert s1 == 201 and s2 == 201
+    state = wait_for(
+        port, lambda s: len(s['jobs']) == 2 and all(j['status'] == 'done' for j in s['jobs'])
+    )
+    assert all(j['revision']['revisable'] is True for j in state['jobs'])
+
+    # Dedicated revise page and static assets
+    rev_status, rev_page = call(port, 'GET', f"/revise/{j1['id']}")
+    assert rev_status == 200
+    assert b'id="marquee-box"' in rev_page
+    assert (
+        rev_page.index(b'id="contrib-all-verified-cb"')
+        < rev_page.index(b'id="contrib-user"')
+    )
+    assert call(port, 'GET', '/revise.css')[0] == 200 and call(port, 'GET', '/revise.js')[0] == 200
+    status_r1, rev1 = call(port, 'GET', f"/api/revise/{j1['id']}")
+    status_r2, rev2 = call(port, 'GET', f"/api/revise/{j2['id']}")
+    assert status_r1 == 200 and status_r2 == 200
+    assert len(rev1['bars']) == 3 and rev1['audio'] == {'mix': True, 'drums': True}
+    assert rev1['purposes'] == ['edit', 'daw'] and rev1['out_dir'] == str(out.resolve())
+    assert rev1['render']['layout']['pages'][0]['page'] == 1
+    assert len(rev1['render']['layout']['measures']) == 3
+
+    conn_svg = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn_svg.request(
+        'GET', f"/api/revise/{j1['id']}/page/1.svg?v={rev1['render']['version']}"
+    )
+    svg_resp = conn_svg.getresponse()
+    svg_body = svg_resp.read()
+    conn_svg.close()
+    assert svg_resp.status == 200
+    assert 'image/svg+xml' in svg_resp.getheader('Content-Type', '')
+    assert b'<svg' in svg_body
+
+    # Range audio streaming (206 Partial Content + 416 Out of Range)
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn.request('GET', f"/api/revise/{j1['id']}/audio/drums", headers={'Range': 'bytes=0-127'})
+    r_part = conn.getresponse()
+    body_part = r_part.read()
+    conn.close()
+    assert r_part.status == 206 and len(body_part) == 128
+    assert r_part.getheader('Accept-Ranges') == 'bytes'
+    assert r_part.getheader('Content-Range', '').startswith('bytes 0-127/')
+
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn.request('GET', f"/api/revise/{j1['id']}/audio/mix", headers={'Range': 'bytes=999999999-'})
+    r_oob = conn.getresponse()
+    r_oob.read()
+    conn.close()
+    assert r_oob.status == 416
+
+    # Concurrent draft edits on both songs + split-tom drums + per-row breaks
+    bars1 = rev1['bars']
+    used1 = {e['bar_tick'] for e in bars1[0]['events']}
+    free_tick1 = next(tk for tk in range(0, 1920, 120) if tk not in used1)
+    bars1[0]['events'].append({
+        'id': f'h-0-{free_tick1}',
+        'bar_tick': free_tick1,
+        'labels': ['kick', 'tom_high'],
+        'flam': False,
+        'velocity': 100,
+    })
+
+    def _bars_payload(bars: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {
+                'bar_index': b['bar_index'],
+                'subdivision': b['subdivision'],
+                'events': b['events'],
+            }
+            for b in bars
+        ]
+
+    custom_breaks = [1] if rev1['auto_system_breaks'] == [1, 2] else [1, 2]
+    d1_status, d1 = post_json(
+        port,
+        app.token,
+        f"/api/revise/{j1['id']}/draft",
+        {
+            'title': 'Alpha Edited',
+            'byline': 'Edited Artist',
+            'system_breaks': custom_breaks,
+            'bars': _bars_payload(bars1),
+        },
+    )
+    assert (
+        d1_status == 200
+        and d1['diff']['added'] == 1
+        and d1['diff']['layout_changed'] is True
+        and d1['diff']['meta_changed'] is True
+    )
+    assert d1['title'] == 'Alpha Edited' and d1['byline'] == 'Edited Artist'
+    assert d1['render']['version'] != rev1['render']['version']
+    assert d1['render']['layout']['pages'][0]['page'] == 1
+
+    bars2 = rev2['bars']
+    used2 = {e['bar_tick'] for e in bars2[1]['events']}
+    free_tick2 = next(tk for tk in range(0, 1920, 120) if tk not in used2)
+    bars2[1]['events'].append({
+        'id': f'h-1-{free_tick2}',
+        'bar_tick': free_tick2,
+        'labels': ['tom_mid'],
+        'flam': True,
+        'velocity': 100,
+    })
+    d2_status, d2 = post_json(
+        port,
+        app.token,
+        f"/api/revise/{j2['id']}/draft",
+        {'system_breaks': None, 'bars': _bars_payload(bars2)},
+    )
+    assert d2_status == 200 and d2['diff']['added'] == 1 and d2['diff']['layout_changed'] is False
+
+    # Re-engrave song 1 with custom purposes and verify outputs + error on invalid purpose
+    bad_p_status, _bad_p = post_json(
+        port, app.token, f"/api/revise/{j1['id']}/engrave", {'purposes': ['unknown']}
+    )
+    assert bad_p_status == 400
+    eng_status, eng = post_json(
+        port, app.token, f"/api/revise/{j1['id']}/engrave", {'purposes': ['edit', 'daw']}
+    )
+    assert eng_status == 200 and eng['revision']['exported_score'] is True
+    assert eng['purposes'] == ['edit', 'daw']
+    assert (out / 'alpha.mid').is_file()
+    xml_text = (out / 'alpha.musicxml').read_text(encoding='utf-8')
+    assert (
+        'Cowbell' in xml_text
+        and '<print new-system="yes"/>' in xml_text
+        and 'Alpha Edited' in xml_text
+        and 'Edited Artist' in xml_text
+    )
+
+    # Stream contribution ZIP to mocked Cloudflare endpoint (no local ZIP fallback)
+    received: list[tuple[dict[str, str], bytes]] = []
+    fail_status: list[int | None] = [None]
+
+    class _ContribHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get('Content-Length') or '0')
+            body = self.rfile.read(length)
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            if fail_status[0] is not None:
+                code = fail_status[0]
+                msg = json.dumps({'error': 'Too many uploads; please try again shortly.'}).encode()
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(msg)))
+                self.end_headers()
+                self.wfile.write(msg)
+                return
+            assert self.path == '/v1/contrib'
+            assert hdrs.get('content-type') == 'application/zip'
+            assert length == len(body) and body[:4] == b'PK\x03\x04'
+            assert hdrs.get('x-content-sha256') == hashlib.sha256(body).hexdigest()
+            received.append((hdrs, body))
+            ok_body = json.dumps({
+                'ok': True,
+                'id': '11111111-2222-3333-4444-555555555555',
+                'received_at': '2026-12-03T06:00:00Z',
+                'bytes': len(body),
+            }).encode()
+            self.send_response(201)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(ok_body)))
+            self.end_headers()
+            self.wfile.write(ok_body)
+
+    contrib_httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _ContribHandler)
+    threading.Thread(target=contrib_httpd.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv('NO_PROXY', '127.0.0.1,localhost')
+        monkeypatch.setenv('no_proxy', '127.0.0.1,localhost')
+        monkeypatch.setenv(
+            'AUTODRUM_CONTRIB_ENDPOINT',
+            f'http://127.0.0.1:{contrib_httpd.server_port}/v1/contrib',
+        )
+
+        zip_status, zres = post_json(
+            port,
+            app.token,
+            f"/api/revise/{j1['id']}/contrib",
+            {'contributor': 'yusiwei77-star'},
+        )
+        assert (
+            zip_status == 200
+            and zres['id'] == '11111111-2222-3333-4444-555555555555'
+            and zres['received_at'] == '2026-12-03T06:00:00Z'
+            and zres['all_bars_verified'] is False
+            and 'email' not in zres
+            and 'path' not in zres
+            and len(received) == 1
+        )
+        uploaded_headers, uploaded_bytes = received[0]
+        assert zres['size_bytes'] == len(uploaded_bytes)
+        assert not list(out.glob('*contrib*.zip'))
+        assert unquote(uploaded_headers.get('x-autodrum-title', '')) == 'Alpha Edited'
+        assert unquote(uploaded_headers.get('x-autodrum-contributor', '')) == 'yusiwei77-star'
+        assert uploaded_headers.get('x-autodrum-all-bars-verified') == 'false'
+
+        with zipfile.ZipFile(io.BytesIO(uploaded_bytes), 'r') as zf:
+            names = set(zf.namelist())
+            assert {
+                'meta.json',
+                'drum_logmel.npz',
+                'drums.mp3',
+                'raw_prediction.json',
+                'revised_labels.json',
+                'revised_score.musicxml',
+            } <= names
+            assert 'README.txt' not in names
+            meta = json.loads(zf.read('meta.json'))
+            assert (
+                meta['contributor'] == 'yusiwei77-star'
+                and meta['all_bars_verified'] is False
+                and meta['system_breaks'] == custom_breaks
+                and meta['title'] == 'Alpha Edited'
+                and meta['byline'] == 'Edited Artist'
+                and meta['diff']['meta_changed'] is True
+                and meta['privacy_notice'] == 'Only for improving AutoDrum; never redistributed.'
+            )
+            assert 'Alpha Edited' in zf.read('revised_score.musicxml').decode('utf-8')
+            labels_doc = json.loads(zf.read('revised_labels.json'))
+            human_evs = [e for e in labels_doc['events'] if e['origin'] == 'human']
+            assert len(human_evs) == 1
+            assert human_evs[0]['labels'] == ['tom_high', 'kick']
+            assert human_evs[0]['canonical_labels'] == ['kick', 'tom_high_or_mid']
+            assert human_evs[0]['source_time_seconds'] is None
+            assert human_evs[0]['grid_time_seconds'] is not None
+
+        # Clearing byline alone preserves title/bars draft overrides
+        clr_status, clr = post_json(
+            port, app.token, f"/api/revise/{j1['id']}/draft", {'byline': ''}
+        )
+        assert clr_status == 200 and clr['title'] == 'Alpha Edited' and clr['byline'] == ''
+        assert clr['diff']['meta_changed'] is True and clr['diff']['added'] == 1
+
+        # Main state reflects full history without cross-song contamination
+        _s, final_state = call(port, 'GET', '/api/state')
+        final_j1 = next(j for j in final_state['jobs'] if j['id'] == j1['id'])
+        final_j2 = next(j for j in final_state['jobs'] if j['id'] == j2['id'])
+        assert [h['action'] for h in final_j1['revision']['history']] == ['engrave', 'contrib']
+        assert final_j1['revision']['history'][1]['all_bars_verified'] is False
+        assert final_j1['revision']['exported_contrib'] is True
+        assert (
+            final_j1['revision']['latest_contrib_id'] == '11111111-2222-3333-4444-555555555555'
+        )
+        assert final_j1['revision']['meta_changed'] is True
+        assert final_j2['revision']['history'] == [] and final_j2['revision']['added'] == 1
+
+        # Explicit all_bars_verified=True propagates to ZIP meta, upload header, and history
+        v_status, vres = post_json(
+            port,
+            app.token,
+            f"/api/revise/{j1['id']}/contrib",
+            {'contributor': 'yusiwei77-star', 'all_bars_verified': True},
+        )
+        assert v_status == 200 and vres['all_bars_verified'] is True and len(received) == 2
+        v_headers, v_bytes = received[1]
+        assert v_headers.get('x-autodrum-all-bars-verified') == 'true'
+        with zipfile.ZipFile(io.BytesIO(v_bytes), 'r') as zf:
+            assert json.loads(zf.read('meta.json'))['all_bars_verified'] is True
+        assert vres['revision']['history'][-1]['all_bars_verified'] is True
+
+        # Remote error surfaces HTTP status cleanly without local fallback zip
+        fail_status[0] = 429
+        err_status, err_res = post_json(
+            port,
+            app.token,
+            f"/api/revise/{j1['id']}/contrib",
+            {'contributor': 'yusiwei77-star'},
+        )
+        assert err_status == 429 and 'Too many uploads' in err_res['error']
+        assert not list(out.glob('*contrib*.zip'))
+
+        # Offline mode rejects contribution uploads with HTTP 400
+        app.offline = True
+        try:
+            off_status, off_res = post_json(
+                port,
+                app.token,
+                f"/api/revise/{j1['id']}/contrib",
+                {'contributor': 'yusiwei77-star'},
+            )
+            assert off_status == 400 and 'offline' in off_res['error'].lower()
+        finally:
+            app.offline = False
+    finally:
+        contrib_httpd.shutdown()
+        contrib_httpd.server_close()
+
+
+def test_revise_renders_real_musescore_svg_and_fails_without_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scorecraft.render as render_mod
+    from scorecraft.render import find_musescore
+    from scorecraft.types import RenderReport
+
+    if find_musescore() is None:
+        pytest.skip('MuseScore 4 executable not installed')
+
+    from autodrum.web.revise import (
+        initial_bars_from_prediction,
+        load_revision_state,
+        save_revision_draft,
+    )
+
+    cache_dir = tmp_path / 'real_cache'
+    cache_dir.mkdir()
+    raw_doc = {
+        'title': 'Multirest Real',
+        'byline': 'Test',
+        'bpm': 120.0,
+        'numerator': 4,
+        'denominator': 4,
+        'quantized': {
+            'score_bars': [
+                {
+                    'bar_index': 0,
+                    'start_tick': 0,
+                    'duration_ticks': 1920,
+                    'numerator': 4,
+                    'denominator': 4,
+                    'start_seconds': 0.0,
+                    'end_seconds': 2.0,
+                    'events': [],
+                },
+                {
+                    'bar_index': 1,
+                    'start_tick': 1920,
+                    'duration_ticks': 1920,
+                    'numerator': 4,
+                    'denominator': 4,
+                    'start_seconds': 2.0,
+                    'end_seconds': 4.0,
+                    'events': [],
+                },
+                {
+                    'bar_index': 2,
+                    'start_tick': 3840,
+                    'duration_ticks': 1920,
+                    'numerator': 4,
+                    'denominator': 4,
+                    'start_seconds': 4.0,
+                    'end_seconds': 6.0,
+                    'events': [
+                        {'bar_tick': 0, 'label': 'kick', 'velocity': 100},
+                        {'bar_tick': 480, 'label': 'tom_high', 'velocity': 100},
+                    ],
+                },
+                {
+                    'bar_index': 3,
+                    'start_tick': 5760,
+                    'duration_ticks': 1920,
+                    'numerator': 4,
+                    'denominator': 4,
+                    'start_seconds': 6.0,
+                    'end_seconds': 8.0,
+                    'events': [{'bar_tick': 0, 'label': 'snare', 'velocity': 100}],
+                },
+            ]
+        },
+        'revision_meta': {
+            'title': 'Multirest Real',
+            'byline': 'Test',
+            'bpm': 120.0,
+            'numerator': 4,
+            'denominator': 4,
+            'duration_seconds': 8.0,
+            'auto_system_breaks': [],
+        },
+    }
+    (cache_dir / 'raw_prediction.json').write_text(json.dumps(raw_doc), encoding='utf-8')
+    state = load_revision_state(cache_dir, {'id': 'r1', 'name': 'real', 'title': 'Multirest Real'})
+    layout = state['render']['layout']
+    assert len(layout['pages']) >= 1
+    svg_file = cache_dir / 'preview' / state['render']['version'] / layout['pages'][0]['file']
+    assert svg_file.is_file() and '<svg' in svg_file.read_text(encoding='utf-8', errors='replace')
+    assert len(layout['measures']) == 3
+    assert layout['measures'][0]['is_multirest'] is True
+    assert layout['measures'][0]['bar_start'] == 0 and layout['measures'][0]['bar_end'] == 2
+    bar3_segs = layout['measures'][1]['segments']
+    assert any(seg['bar_tick'] == 480 for seg in bar3_segs)
+    assert all('w' in seg and seg['w'] >= 0 for seg in bar3_segs)
+    assert any(seg['w'] > 0 for seg in bar3_segs)
+
+    # Custom system_breaks must keep empty runs folded in MuseScore SVG & row cell counts
+    save_revision_draft(cache_dir, {'system_breaks': [3], 'bars': state['bars']})
+    broken_state = load_revision_state(
+        cache_dir, {'id': 'r1', 'name': 'real', 'title': 'Multirest Real'}
+    )
+    b_layout = broken_state['render']['layout']
+    assert b_layout['measures'][0]['is_multirest'] is True
+    assert b_layout['measures'][0]['bar_start'] == 0 and b_layout['measures'][0]['bar_end'] == 2
+    assert len(b_layout['rows']) == 2
+    assert b_layout['rows'][0]['count'] == 2
+    assert b_layout['rows'][1]['bar_start'] == 3 and b_layout['rows'][1]['count'] == 1
+
+    hdr = b_layout['header']
+    assert hdr and hdr['page'] == 1
+    assert hdr['title']['w'] > 0 and hdr['byline']['w'] > 0
+    assert hdr['title']['y'] < hdr['byline']['y'] < b_layout['rows'][0]['y']
+
+    save_revision_draft(cache_dir, {'title': 'Renamed Score', 'byline': ''})
+    renamed = load_revision_state(
+        cache_dir, {'id': 'r1', 'name': 'real', 'title': 'Multirest Real', 'byline': 'Test'}
+    )
+    assert renamed['title'] == 'Renamed Score' and renamed['byline'] == ''
+    assert renamed['diff']['meta_changed'] is True
+    assert renamed['render']['version'] != broken_state['render']['version']
+
+    # Dense 10-bar draft with custom 5-bar first row keeps [5, 5] via MuseScore SystemLocks
+    dense_events: list[dict[str, Any]] = []
+    for step in range(16):
+        tk = step * 120
+        dense_events.append({'bar_tick': tk, 'label': 'hihat_closed', 'velocity': 90})
+        if step % 4 == 0:
+            dense_events.append({'bar_tick': tk, 'label': 'kick', 'velocity': 100})
+        if step in (4, 12):
+            dense_events.append({'bar_tick': tk, 'label': 'snare', 'velocity': 100})
+    dense_cache = tmp_path / 'revise-dense'
+    dense_cache.mkdir()
+    dense_raw = {
+        'title': 'Dense Five',
+        'byline': '',
+        'bpm': 106.0,
+        'numerator': 4,
+        'denominator': 4,
+        'quantized': {
+            'score_bars': [
+                {
+                    'bar_index': i,
+                    'start_tick': i * 1920,
+                    'duration_ticks': 1920,
+                    'numerator': 4,
+                    'denominator': 4,
+                    'start_seconds': i * 2.0,
+                    'end_seconds': (i + 1) * 2.0,
+                    'events': dense_events,
+                }
+                for i in range(10)
+            ]
+        },
+        'revision_meta': {
+            'title': 'Dense Five',
+            'byline': '',
+            'bpm': 106.0,
+            'numerator': 4,
+            'denominator': 4,
+            'duration_seconds': 20.0,
+            'auto_system_breaks': [4, 8],
+        },
+    }
+    (dense_cache / 'raw_prediction.json').write_text(json.dumps(dense_raw), encoding='utf-8')
+    save_revision_draft(
+        dense_cache,
+        {'system_breaks': [5], 'bars': initial_bars_from_prediction(dense_raw)},
+    )
+    dense_state = load_revision_state(
+        dense_cache, {'id': 'r2', 'name': 'dense', 'title': 'Dense Five'}
+    )
+    assert [r['count'] for r in dense_state['render']['layout']['rows']] == [5, 5]
+
+    # Strict 503 with zero fallback when MuseScore fails
+    def fail_render(*_args: Any, **_kwargs: Any) -> RenderReport:
+        return RenderReport(available=False, error='forced test failure')
+
+    monkeypatch.setattr(render_mod, 'render_with_musescore', fail_render)
+    save_revision_draft(cache_dir, {'title': 'Trigger Cache Miss'})
+    with pytest.raises(RuntimeError, match='forced test failure'):
+        load_revision_state(
+            cache_dir, {'id': 'r1', 'name': 'real', 'title': 'Multirest Real', 'byline': 'Test'}
+        )
+
+
+def test_fetch_honors_ssl_cert_file_for_ytdlp_and_reports_cert_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    import autodrum.web.fetch as fetch
+
+    seen_opts: list[dict[str, Any]] = []
+    dest_dir = tmp_path / 'dl'
+    dest_dir.mkdir()
+
+    class FakeYDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            seen_opts.append(dict(opts))
+
+        def __enter__(self) -> FakeYDL:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def extract_info(self, _url: str, *, download: bool = False) -> dict[str, Any]:
+            if download:
+                out_file = dest_dir / 'track.m4a'
+                out_file.write_bytes(b'audio')
+                return {
+                    'title': 'Demo',
+                    'duration': 12.0,
+                    'extractor_key': 'BiliBili',
+                    'requested_downloads': [{'filepath': str(out_file)}],
+                }
+            return {'title': 'Demo', 'duration': 12.0, 'extractor_key': 'BiliBili', 'ext': 'm4a'}
+
+    monkeypatch.setattr(fetch, '_import_ytdlp', lambda: SimpleNamespace(YoutubeDL=FakeYDL))
+
+    monkeypatch.delenv('SSL_CERT_FILE', raising=False)
+    monkeypatch.delenv('SSL_CERT_DIR', raising=False)
+    assert fetch._use_system_ssl_certs() is False
+    fetch._ytdlp_resolve('https://www.bilibili.com/video/BV1test')
+    assert 'no-certifi' not in seen_opts[-1].get('compat_opts', ())
+
+    pem = tmp_path / 'corp-ca.pem'
+    pem.write_text('dummy', encoding='utf-8')
+    monkeypatch.setenv('SSL_CERT_FILE', str(pem))
+    assert fetch._use_system_ssl_certs() is True
+    fetch._ytdlp_resolve('https://www.bilibili.com/video/BV1test')
+    assert 'no-certifi' in seen_opts[-1].get('compat_opts', ())
+    fetch._ytdlp_download('https://www.bilibili.com/video/BV1test', dest_dir, 'track')
+    assert 'no-certifi' in seen_opts[-1].get('compat_opts', ())
+
+    err_msg = fetch._friendly_ytdlp_error(
+        'ERROR: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed',
+        'https://www.bilibili.com/video/BV1test',
+    )
+    assert 'TLS certificate verification failed' in err_msg and 'SSL_CERT_FILE' in err_msg
+
+
+def test_render_revision_preview_uses_on_demand_locking_and_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scorecraft.render as render_mod
+    from autodrum.web.revise import load_revision_state, save_revision_draft
+    from scorecraft.types import RenderReport
+
+    cache_dir = tmp_path / 'hint_cache'
+    cache_dir.mkdir()
+    bars_raw = [
+        {
+            'bar_index': i,
+            'start_tick': i * 1920,
+            'duration_ticks': 1920,
+            'numerator': 4,
+            'denominator': 4,
+            'start_seconds': i * 2.0,
+            'end_seconds': (i + 1) * 2.0,
+            'events': [{'bar_tick': 0, 'label': 'kick', 'velocity': 100}],
+        }
+        for i in range(8)
+    ]
+    raw_doc = {
+        'title': 'On Demand',
+        'byline': '',
+        'bpm': 120.0,
+        'numerator': 4,
+        'denominator': 4,
+        'quantized': {'score_bars': bars_raw},
+        'revision_meta': {
+            'title': 'On Demand',
+            'byline': '',
+            'bpm': 120.0,
+            'numerator': 4,
+            'denominator': 4,
+            'duration_seconds': 16.0,
+            'auto_system_breaks': [4],
+        },
+    }
+    (cache_dir / 'raw_prediction.json').write_text(json.dumps(raw_doc), encoding='utf-8')
+
+    lock_calls: list[bool] = []
+    overflow_unlocked = {'enabled': False}
+
+    def fake_render(musicxml: Path, output_dir: Path, **kwargs: Any) -> RenderReport:
+        locked = bool(kwargs.get('lock_system_breaks', False))
+        lock_calls.append(locked)
+        out_dir = Path(output_dir)
+        stem = Path(musicxml).stem
+        svg1 = out_dir / f'{stem}-1.svg'
+        svg1.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" '
+            'viewBox="0 0 9921.26 14031.5"><g id="score"/></svg>',
+            encoding='utf-8',
+        )
+        mpos = out_dir / f'{stem}.mpos'
+        xml_text = Path(musicxml).read_text(encoding='utf-8')
+        break_at_3 = 'number="4">\n      <print new-system="yes"/>' in xml_text
+        if overflow_unlocked['enabled'] and not locked:
+            ys = [20000, 20000, 20000, 40000, 60000, 60000, 60000, 60000]
+        elif break_at_3:
+            ys = [20000, 20000, 20000, 40000, 40000, 40000, 40000, 40000]
+        else:
+            ys = [20000, 20000, 20000, 20000, 40000, 40000, 40000, 40000]
+        els = ''.join(
+            f'<element id="{i}" x="{10000 + sum(1 for y0 in ys[:i] if y0 == ys[i]) * 15000}" '
+            f'y="{ys[i]}" sx="14000" sy="3600" page="0"/>'
+            for i in range(8)
+        )
+        evs = ''.join(f'<event elid="{i}" position="{i * 2000}"/>' for i in range(8))
+        mpos.write_text(f'<score><elements>{els}</elements><events>{evs}</events></score>')
+        spos = out_dir / f'{stem}.spos'
+        spos.write_text(
+            '<score><elements>'
+            '<element id="0" x="12000" y="20000" sx="300" sy="3600" page="0"/>'
+            '</elements><events><event elid="0" position="0"/></events></score>'
+        )
+        return RenderReport(
+            available=True,
+            outputs={'svg': str(svg1), 'mpos': str(mpos), 'spos': str(spos)},
+            pages={'svg': (str(svg1),)},
+        )
+
+    monkeypatch.setattr(render_mod, 'render_with_musescore', fake_render)
+
+    # 1. Matching pass 1 layout stays single-pass unlocked and writes no lock hint
+    state = load_revision_state(cache_dir, {'id': 'h1', 'name': 'hint'})
+    save_revision_draft(cache_dir, {'system_breaks': [3], 'bars': state['bars']})
+    st1 = load_revision_state(cache_dir, {'id': 'h1', 'name': 'hint'})
+    assert lock_calls == [False, False]
+    assert [r['count'] for r in st1['render']['layout']['rows']] == [3, 5]
+    assert not (cache_dir / 'preview' / 'lock_hint.txt').exists()
+
+    # 2. Overflow on pass 1 retries with locking and writes lock_hint.txt
+    lock_calls.clear()
+    overflow_unlocked['enabled'] = True
+    edited_bars = json.loads(json.dumps(st1['bars']))
+    edited_bars[0]['events'].append({'bar_tick': 480, 'labels': ['snare'], 'flam': False})
+    save_revision_draft(cache_dir, {'system_breaks': [4], 'bars': edited_bars})
+    st2 = load_revision_state(cache_dir, {'id': 'h1', 'name': 'hint'})
+    assert lock_calls == [False, True]
+    assert [r['count'] for r in st2['render']['layout']['rows']] == [4, 4]
+    assert (cache_dir / 'preview' / 'lock_hint.txt').read_text(encoding='utf-8').strip() == '4'
+
+    # 3. Subsequent note edit with same breaks hits lock_hint.txt and runs ONCE directly locked
+    lock_calls.clear()
+    edited_bars[1]['events'].append({'bar_tick': 960, 'labels': ['snare'], 'flam': False})
+    save_revision_draft(cache_dir, {'system_breaks': [4], 'bars': edited_bars})
+    st3 = load_revision_state(cache_dir, {'id': 'h1', 'name': 'hint'})
+    assert lock_calls == [True]
+    assert [r['count'] for r in st3['render']['layout']['rows']] == [4, 4]
+
+
+def test_revise_kit_splits_toms_into_10_core_and_aliases_legacy_tom() -> None:
+    from autodrum.web.revise import (
+        KIT_META,
+        MUTEX_GROUPS,
+        compute_revision_diff,
+        initial_bars_from_prediction,
+        project_canonical_9,
+        validate_and_normalize_bars,
+    )
+
+    expected_core_order = [
+        'crash',
+        'hihat_open',
+        'hihat_closed',
+        'ride_or_bell',
+        'snare',
+        'side_stick',
+        'tom_high',
+        'tom_mid',
+        'tom_floor',
+        'kick',
+    ]
+    expected_ext_order = [
+        'splash',
+        'china',
+        'ride',
+        'ride_bell',
+        'rimshot',
+        'cowbell',
+        'tambourine',
+        'shaker',
+        'hihat_pedal',
+    ]
+    assert [item['id'] for item in KIT_META] == [*expected_core_order, *expected_ext_order]
+    assert [item['group'] for item in KIT_META] == ['core'] * 10 + ['extended'] * 9
+    assert MUTEX_GROUPS == (
+        ('hihat_closed', 'hihat_open'),
+        ('snare', 'side_stick', 'rimshot'),
+        ('ride_or_bell', 'ride', 'ride_bell'),
+    )
+
+    raw_doc = {
+        'quantized': {
+            'score_bars': [
+                {
+                    'bar_index': 0,
+                    'start_tick': 0,
+                    'duration_ticks': 1920,
+                    'numerator': 4,
+                    'denominator': 4,
+                    'start_seconds': 0.0,
+                    'end_seconds': 2.0,
+                    'events': [{'bar_tick': 480, 'label': 'tom_high_or_mid'}],
+                }
+            ]
+        }
+    }
+    orig_bars = initial_bars_from_prediction(raw_doc)
+    assert orig_bars[0]['events'][0]['labels'] == ['tom_mid']
+
+    legacy_draft = json.loads(json.dumps(orig_bars))
+    legacy_draft[0]['events'][0]['labels'] = ['tom_high_or_mid']
+    normalized = validate_and_normalize_bars(legacy_draft, orig_bars)
+    assert normalized[0]['events'][0]['labels'] == ['tom_mid']
+
+    diff = compute_revision_diff(orig_bars, normalized, [], None)
+    assert diff['modified'] == 0 and diff['added'] == 0 and diff['deleted'] == 0
+
+    mixed_draft = json.loads(json.dumps(orig_bars))
+    mixed_draft[0]['events'] = [
+        {'bar_tick': 480, 'labels': ['kick', 'cowbell', 'rimshot', 'banana_drum']},
+        {'bar_tick': 960, 'labels': ['cowbell']},
+    ]
+    cleaned = validate_and_normalize_bars(mixed_draft, orig_bars)
+    assert [ev['labels'] for ev in cleaned[0]['events']] == [
+        ['kick', 'rimshot', 'cowbell'],
+        ['cowbell'],
+    ]
+
+    assert project_canonical_9(['tom_mid']) == ['tom_high_or_mid']
+    assert project_canonical_9(['tom_high']) == ['tom_high_or_mid']
+    assert project_canonical_9(['rimshot']) == ['snare']
+    assert project_canonical_9(['cowbell']) == []
+
+
+def _open_hosted_session(
+    port: int, *, host: str | None = None
+) -> tuple[str, str, bytes, str]:
+    headers = {'Host': host} if host else {}
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn.request('GET', '/', headers=headers)
+    resp = conn.getresponse()
+    body = resp.read()
+    set_cookie = resp.getheader('Set-Cookie', '')
+    conn.close()
+    assert resp.status == 200
+    tok = re.search(r'<meta name="token" content="([^"]+)"', body.decode('utf-8'))
+    sid = re.search(r'<meta name="session" content="([^"]+)"', body.decode('utf-8'))
+    assert tok is not None and sid is not None
+    assert b'{{TOKEN}}' not in body and b'{{SESSION}}' not in body
+    return sid.group(1), tok.group(1), body, set_cookie
+
+
+def _hosted_upload(
+    port: int,
+    sid: str,
+    token: str,
+    filename: str,
+    data: bytes = b'audio',
+    *,
+    purposes: str = 'edit',
+    forwarded_for: str | None = None,
+    cf_ip: str | None = None,
+) -> tuple[int, Any]:
+    headers = {
+        'X-Session': sid,
+        'X-Token': token,
+        'X-File-Name': quote(filename),
+        'X-Kind': 'song',
+        'X-Purposes': purposes,
+        'Content-Type': 'application/octet-stream',
+    }
+    if forwarded_for:
+        headers['X-Forwarded-For'] = forwarded_for
+    if cf_ip:
+        headers['CF-Connecting-IP'] = cf_ip
+    return call(port, 'POST', '/api/jobs', data, headers)
+
+
+def test_hosted_health_hosts_blocked_local_and_limits(
+    serve, tmp_path: Path
+) -> None:
+    import io
+    import wave
+
+    app, port = serve(
+        FakePipeline,
+        hosted=True,
+        max_upload_bytes=1024,
+        max_duration_seconds=0.5,
+        allowed_hosts=['custom.example.com'],
+    )
+    wait_for(port, lambda s: s['warmup']['state'] == 'ready')
+
+    # /health succeeds even with a pod/load-balancer Host header
+    st_h, health = call(port, 'GET', '/health', headers={'Host': '10.0.0.9:7860'})
+    assert st_h == 200 and health['ok'] is True and health['hosted'] is True
+    assert health['ready'] is True
+
+    # Host allowlist permits HF Space, ModelScope Studio & configured hosts; rejects foreign hosts
+    assert call(port, 'GET', '/', headers={'Host': 'user-autodrum.hf.space'})[0] == 200
+    assert call(port, 'GET', '/', headers={'Host': 'user-autodrum.ms.show'})[0] == 200
+    assert call(port, 'GET', '/', headers={'Host': 'www.modelscope.cn'})[0] == 200
+    assert call(port, 'GET', '/', headers={'Host': 'custom.example.com:8443'})[0] == 200
+    assert call(port, 'GET', '/', headers={'Host': 'evil.example:80'})[0] == 403
+
+    sid, token, _body, cookie = _open_hosted_session(port)
+    assert f'{server_mod.SESSION_COOKIE}={sid}' in cookie
+    auth = {'X-Session': sid, 'X-Token': token, 'Content-Type': 'application/json'}
+
+    # Local-machine routes and URL downloads (off by default) are blocked
+    assert call(port, 'POST', '/api/pick-folder', b'{}', auth)[0] == 403
+    reveal_payload = json.dumps({'path': '/etc/passwd'}).encode()
+    assert call(port, 'POST', '/api/reveal', reveal_payload, auth)[0] == 403
+    resolve_payload = json.dumps({'url': 'https://example.com/a.mp3'}).encode()
+    st_res, res_err = call(port, 'POST', '/api/resolve', resolve_payload, auth)
+    assert st_res == 400 and 'hosted' in res_err['error']
+
+    # Upload byte limit -> 413
+    st_big, big_err = _hosted_upload(port, sid, token, 'big.mp3', data=b'x' * 1200)
+    assert st_big == 413 and 'too large' in big_err['error']
+
+    # Real WAV duration > 0.5s limit -> 400 and cleans upload
+    wav_buf = io.BytesIO()
+    with wave.open(wav_buf, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(b'\x00\x00' * 8000)
+    wav_bytes = wav_buf.getvalue()
+    assert len(wav_bytes) > 1024  # verify bump not needed unless under byte limit:
+    # Rebuild under 1024 bytes using 800 Hz? Wait: set max_upload_bytes via property for wav check.
+    app.max_upload_bytes = 64 * 1024
+    st_long, long_err = _hosted_upload(port, sid, token, 'long.wav', data=wav_bytes)
+    assert st_long == 400 and 'too long' in long_err['error']
+    assert list(app.upload_dir.iterdir()) == []
+
+
+def test_hosted_session_isolation_downloads_and_ttl(serve) -> None:
+    import io
+    import zipfile
+
+    gate = threading.Event()
+    app, port = serve(
+        lambda: FakePipeline(gate),
+        hosted=True,
+        max_upload_bytes=1024 * 1024,
+        max_duration_seconds=None,
+    )
+    wait_for(port, lambda s: s['warmup']['state'] == 'ready')
+
+    sid_a, tok_a, _, _ = _open_hosted_session(port)
+    sid_b, tok_b, _, _ = _open_hosted_session(port)
+
+    # Connect SSE stream for session B before uploading so we test scoped live events
+    sse_conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    sse_conn.request('GET', f'/api/events?sid={quote(sid_b)}')
+    sse_resp = sse_conn.getresponse()
+    assert sse_resp.status == 200
+
+    st_a, job_a = _hosted_upload(port, sid_a, tok_a, 'alice.mp3', forwarded_for='198.51.100.1')
+    st_b, job_b = _hosted_upload(port, sid_b, tok_b, 'bob.mp3', forwarded_for='198.51.100.2')
+    assert st_a == 201 and st_b == 201
+    assert len(job_a['id']) >= 20  # 144-bit token_urlsafe(18)
+
+    # Session state isolation
+    _, state_anon = call(port, 'GET', '/api/state')
+    _, state_unknown = call(port, 'GET', '/api/state?sid=unknown-sid')
+    _, state_a = call(port, 'GET', '/api/state', headers={'X-Session': sid_a})
+    _, state_b = call(port, 'GET', '/api/state', headers={'X-Session': sid_b})
+    assert state_anon['jobs'] == [] and state_anon['session_ok'] is False
+    assert state_unknown['jobs'] == [] and state_unknown['session_ok'] is False
+    assert state_a['session_ok'] is True
+    assert [j['id'] for j in state_a['jobs']] == [job_a['id']]
+    assert [j['id'] for j in state_b['jobs']] == [job_b['id']]
+
+    # Session B cannot cancel Session A's queued job
+    st_del, _ = call(
+        port,
+        'DELETE',
+        f"/api/jobs/{quote(job_a['id'])}",
+        headers={'X-Session': sid_b, 'X-Token': tok_b},
+    )
+    assert st_del in (403, 409)
+
+    # Session B active job limit caps at HOSTED_MAX_ACTIVE_JOBS (3) while gate holds queue
+    assert _hosted_upload(port, sid_b, tok_b, 'b2.mp3', forwarded_for='198.51.100.2')[0] == 201
+    assert _hosted_upload(port, sid_b, tok_b, 'b3.mp3', forwarded_for='198.51.100.2')[0] == 201
+    st_cap, cap_err = _hosted_upload(port, sid_b, tok_b, 'b4.mp3', forwarded_for='198.51.100.2')
+    assert st_cap == 429 and 'too many active jobs' in cap_err['error']
+
+    # Release worker and wait for Session A's job
+    gate.set()
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        _, snap_a = call(port, 'GET', '/api/state', headers={'X-Session': sid_a})
+        if snap_a['jobs'] and snap_a['jobs'][0]['status'] == 'done':
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError('hosted job did not finish')
+
+    done_a = snap_a['jobs'][0]
+    assert done_a['out_dir'] == ''
+    assert done_a['files'] == ['alice.json', 'alice.musicxml']
+    assert done_a['download_url'] == f"/api/jobs/{quote(job_a['id'])}/download"
+
+    # Download requires owner session; anonymous or other sessions are rejected (403)
+    assert call(port, 'GET', done_a['download_url'])[0] == 403
+    assert (
+        call(
+            port,
+            'GET',
+            done_a['download_url'],
+            headers={
+                'Cookie': f'{server_mod.SESSION_COOKIE}={sid_b}',
+                'X-Session': sid_b,
+            },
+        )[0]
+        == 403
+    )
+
+    # ZIP download works for owner via Cookie; ?file= works via X-Session; traversal -> 404
+    alice_cookie = {'Cookie': f'{server_mod.SESSION_COOKIE}={sid_a}'}
+    st_zip, zip_bytes = call(port, 'GET', done_a['download_url'], headers=alice_cookie)
+    assert st_zip == 200
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        assert sorted(zf.namelist()) == ['alice.json', 'alice.musicxml']
+        assert zf.read('alice.musicxml') == b'placeholder'
+
+    st_one, one_bytes = call(
+        port,
+        'GET',
+        f"{done_a['download_url']}?file=alice.musicxml",
+        headers={'X-Session': sid_a},
+    )
+    assert st_one == 200 and one_bytes == b'placeholder'
+    assert (
+        call(port, 'GET', f"{done_a['download_url']}?file=../secret", headers=alice_cookie)[0]
+        == 404
+    )
+
+    # Drain initial SSE frames and ensure Alice's job never appeared on Bob's stream
+    sse_lines = []
+    for _ in range(8):
+        line = sse_resp.fp.readline().decode('utf-8', errors='replace')
+        if not line:
+            break
+        sse_lines.append(line)
+        if job_b['id'] in line and '"done"' in line:
+            break
+    sse_conn.close()
+    assert not any(job_a['id'] in ln for ln in sse_lines)
+
+    # TTL expiration cleans job, files, and download endpoint
+    with app._lock:
+        app.jobs[job_a['id']].expires_at = time.time() - 1
+    _, expired_state_a = call(port, 'GET', '/api/state', headers={'X-Session': sid_a})
+    assert expired_state_a['jobs'] == []
+    assert call(port, 'GET', done_a['download_url'], headers=alice_cookie)[0] == 404
+
+
+def test_hosted_rate_limit_revise_and_cli_parser(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import autodrum.web as web_mod
+    import scorecraft.render as render_mod
+
+    # CLI flag defaults and overrides
+    parsed = web_mod.build_parser().parse_args(
+        [
+            '--hosted',
+            '--max-upload-mb',
+            '12.5',
+            '--max-duration-seconds',
+            '180',
+            '--allowed-hosts',
+            'a.example,b.example',
+        ]
+    )
+    assert parsed.hosted is True
+    assert parsed.max_upload_mb == 12.5
+    assert parsed.max_duration_seconds == 180.0
+    assert parsed.allowed_hosts == 'a.example,b.example'
+
+    # Rate limit + hosted /revise path scrubbing + download_url
+    def fake_render(xml_path: Path, out_dir: Path, **kw: Any):
+        formats = kw.get('formats') or ()
+        outputs: dict[str, str] = {}
+        pages: dict[str, tuple[str, ...]] = {}
+        stem = xml_path.stem
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for fmt in formats:
+            if fmt not in ('svg', 'mpos', 'spos'):
+                f = out_dir / f'{stem}.{fmt}'
+                f.write_bytes(b'data')
+                outputs[fmt] = str(f)
+        if 'svg' in formats:
+            svg1 = out_dir / f'{stem}-1.svg'
+            svg1.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 1000"></svg>',
+                encoding='utf-8',
+            )
+            mpos = out_dir / f'{stem}.mpos'
+            spos = out_dir / f'{stem}.spos'
+            mpos.write_text(
+                '<score><elements>'
+                '<element id="0" x="50" y="100" sx="100" sy="20" page="0"/>'
+                '</elements><events>'
+                '<event elid="0" position="0"/>'
+                '</events></score>',
+                encoding='utf-8',
+            )
+            spos.write_text(
+                '<score><elements>'
+                '<element id="0" x="60" y="100" sx="20" sy="20" page="0"/>'
+                '</elements><events>'
+                '<event elid="0" position="0"/>'
+                '</events></score>',
+                encoding='utf-8',
+            )
+            outputs['mpos'] = str(mpos)
+            outputs['spos'] = str(spos)
+            pages['svg'] = (str(svg1),)
+        return render_mod.RenderReport(available=True, outputs=outputs, pages=pages)
+
+    import scorecraft.engraver as engraver
+
+    monkeypatch.setattr(render_mod, 'render_with_musescore', fake_render)
+    monkeypatch.setattr(engraver, 'render_with_musescore', fake_render)
+    app, port = serve(
+        FakePipeline,
+        hosted=True,
+        max_upload_bytes=1024 * 1024,
+        max_duration_seconds=None,
+        rate_max_uploads=2,
+        rate_window_seconds=60.0,
+    )
+    wait_for(port, lambda s: s['warmup']['state'] == 'ready')
+
+    sid, tok, _, _ = _open_hosted_session(port)
+    assert _hosted_upload(port, sid, tok, '1.mp3', forwarded_for='203.0.113.10')[0] == 201
+    assert _hosted_upload(port, sid, tok, '2.mp3', forwarded_for='203.0.113.10')[0] == 201
+    st_rl, rl_err = _hosted_upload(port, sid, tok, '3.mp3', forwarded_for='203.0.113.10')
+    assert st_rl == 429 and 'rate limit' in rl_err['error']
+    st_cf, _ = _hosted_upload(
+        port, sid, tok, 'spoof.mp3', forwarded_for='198.51.100.99', cf_ip='203.0.113.10'
+    )
+    assert st_cf == 429
+
+    # Different client IP succeeds and honors max active jobs check when queued
+    assert _hosted_upload(port, sid, tok, '4.mp3', forwarded_for='203.0.113.11')[0] == 201
+
+    # Seed a minimal revision job to verify /revise/<id> injects SESSION and download_url
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        _, snap = call(port, 'GET', '/api/state', headers={'X-Session': sid})
+        if len(snap['jobs']) == 3 and all(j['status'] == 'done' for j in snap['jobs']):
+            break
+        time.sleep(0.05)
+    job_id = snap['jobs'][0]['id']
+    cache_dir = app.revise_dir / job_id
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    raw_doc = {
+        'title': 'Hosted Song',
+        'bpm': 120.0,
+        'meter': [4, 4],
+        'revision_meta': {
+            'title': 'Hosted Song',
+            'byline': '',
+            'kind': 'song',
+            'bpm': 120.0,
+            'numerator': 4,
+            'denominator': 4,
+            'duration_seconds': 2.0,
+            'auto_system_breaks': [],
+        },
+        'quantized': {
+            'score_bars': [
+                {
+                    'bar_index': 0,
+                    'start_tick': 0,
+                    'duration_ticks': 1920,
+                    'numerator': 4,
+                    'denominator': 4,
+                    'start_seconds': 0.0,
+                    'end_seconds': 2.0,
+                    'events': [{'bar_tick': 0, 'label': 'kick'}],
+                }
+            ]
+        },
+    }
+    (cache_dir / 'raw_prediction.json').write_text(json.dumps(raw_doc), encoding='utf-8')
+    (cache_dir / 'mix.mp3').write_bytes(b'ID3')
+    with app._lock:
+        app.jobs[job_id].cache_dir = cache_dir
+        app.jobs[job_id].revision['revisable'] = True
+
+    sid_other, _tok_other, _, _ = _open_hosted_session(port)
+    other_headers = {
+        'Cookie': f'{server_mod.SESSION_COOKIE}={sid_other}',
+        'X-Session': sid_other,
+    }
+    for caller_headers in ({}, other_headers):
+        st_anon_rev, anon_body = call(
+            port, 'GET', f'/revise/{quote(job_id)}', headers=caller_headers
+        )
+        assert st_anon_rev == 403
+        assert sid.encode() not in anon_body and tok.encode() not in anon_body
+        assert call(port, 'GET', f'/api/revise/{quote(job_id)}', headers=caller_headers)[0] == 403
+        assert (
+            call(
+                port, 'GET', f'/api/revise/{quote(job_id)}/page/1.svg', headers=caller_headers
+            )[0]
+            == 403
+        )
+        assert (
+            call(
+                port, 'GET', f'/api/revise/{quote(job_id)}/audio/mix', headers=caller_headers
+            )[0]
+            == 403
+        )
+        conn_head = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        conn_head.request(
+            'HEAD', f'/api/revise/{quote(job_id)}/audio/mix', headers=caller_headers
+        )
+        head_resp = conn_head.getresponse()
+        head_resp.read()
+        conn_head.close()
+        assert head_resp.status == 403
+
+    owner_cookie = {'Cookie': f'{server_mod.SESSION_COOKIE}={sid}'}
+    st_rev, rev_page = call(port, 'GET', f'/revise/{quote(job_id)}', headers=owner_cookie)
+    assert st_rev == 200
+    assert f'<meta name="session" content="{sid}"'.encode() in rev_page
+    assert f'<meta name="token" content="{tok}"'.encode() in rev_page
+
+    st_rstate, rev_state = call(
+        port, 'GET', f'/api/revise/{quote(job_id)}', headers={'X-Session': sid}
+    )
+    assert st_rstate == 200 and rev_state['hosted'] is True and rev_state['out_dir'] == ''
+
+    st_eng, eng_res = call(
+        port,
+        'POST',
+        f'/api/revise/{quote(job_id)}/engrave',
+        json.dumps({'purposes': ['daw']}).encode(),
+        headers={'X-Session': sid, 'X-Token': tok, 'Content-Type': 'application/json'},
+    )
+    assert st_eng == 200
+    assert eng_res['download_url'] == f'/api/jobs/{quote(job_id)}/download'
+    assert all('/' not in f and '\\' not in f for f in eng_res['files'])
+    assert '/' not in (eng_res['path'] or '')
+    _, state_after = call(port, 'GET', '/api/state', headers={'X-Session': sid})
+    hist = next(j for j in state_after['jobs'] if j['id'] == job_id)['revision']['history']
+    assert hist and 'path' not in hist[-1] and hist[-1]['download_url']
+
+
+def test_reveal_handles_windows_shell_api_and_quoting_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spaced = tmp_path / '「电台司令」Reckoner - Radiohead.pdf'
+    comma = tmp_path / 'a, b.pdf'
+    spaced.write_bytes(b'pdf')
+    comma.write_bytes(b'pdf')
+    popen_calls: list[Any] = []
+    startfile_calls: list[str] = []
+
+    monkeypatch.setattr(server_mod.subprocess, 'Popen', lambda cmd, **_kw: popen_calls.append(cmd))
+    monkeypatch.setattr(
+        server_mod.os, 'startfile', lambda target: startfile_calls.append(target), raising=False
+    )
+
+    # 1. Windows Shell API success short-circuits without spawning explorer.exe
+    monkeypatch.setattr(server_mod.sys, 'platform', 'win32')
+    monkeypatch.setattr(server_mod, '_is_windows_interactive_desktop', lambda: True)
+    monkeypatch.setattr(server_mod, '_reveal_windows', lambda _p: True)
+    assert reveal(spaced) == 'ok'
+    assert popen_calls == [] and startfile_calls == []
+
+    # 2. Windows fallback with spaces quotes only the path (never `/select,`)
+    monkeypatch.setattr(server_mod, '_reveal_windows', lambda _p: False)
+    assert reveal(spaced) == 'ok'
+    assert len(popen_calls) == 1
+    assert isinstance(popen_calls[0], str)
+    assert popen_calls[0] == f'explorer.exe /select,"{os.path.normpath(str(spaced))}"'
+
+    # 3. Windows fallback with comma falls back to os.startfile on the parent directory
+    popen_calls.clear()
+    assert reveal(comma) == 'ok'
+    assert popen_calls == []
+    assert startfile_calls == [os.path.normpath(str(tmp_path))]
+
+    # 4. _reveal_windows invokes Win32 Shell API properly and cleans up PIDL + COM
+    monkeypatch.undo()
+    events: list[tuple[str, Any]] = []
+    next_pidl = {'val': 0x1234}
+
+    def co_init(reserved: Any, flags: int) -> int:
+        events.append(('CoInitializeEx', (reserved, flags)))
+        return 0
+
+    def co_uninit() -> None:
+        events.append(('CoUninitialize', None))
+
+    def il_create(path_str: str) -> int:
+        events.append(('ILCreateFromPathW', path_str))
+        return next_pidl['val']
+
+    def sh_open(pidl: Any, cidl: int, apidl: Any, flags: int) -> int:
+        events.append(('SHOpenFolderAndSelectItems', (pidl.value, cidl, apidl, flags)))
+        return 0
+
+    def il_free(pidl: Any) -> None:
+        events.append(('ILFree', pidl.value))
+
+    fake_windll = SimpleNamespace(
+        ole32=SimpleNamespace(CoInitializeEx=co_init, CoUninitialize=co_uninit),
+        shell32=SimpleNamespace(
+            ILCreateFromPathW=il_create,
+            SHOpenFolderAndSelectItems=sh_open,
+            ILFree=il_free,
+        ),
+    )
+    monkeypatch.setattr(server_mod.ctypes, 'windll', fake_windll, raising=False)
+    assert server_mod._reveal_windows(spaced) is True
+    assert events == [
+        ('CoInitializeEx', (None, 2)),
+        ('ILCreateFromPathW', os.path.normpath(str(spaced))),
+        ('SHOpenFolderAndSelectItems', (0x1234, 0, None, 0)),
+        ('ILFree', 0x1234),
+        ('CoUninitialize', None),
+    ]
+
+    events.clear()
+    next_pidl['val'] = 0
+    assert server_mod._reveal_windows(spaced) is False
+    assert events == [
+        ('CoInitializeEx', (None, 2)),
+        ('ILCreateFromPathW', os.path.normpath(str(spaced))),
+        ('CoUninitialize', None),
+    ]
+
+    # 5. macOS and Linux paths remain unchanged
+    monkeypatch.setattr(server_mod.subprocess, 'Popen', lambda cmd, **_kw: popen_calls.append(cmd))
+    monkeypatch.setattr(server_mod.shutil, 'which', lambda name: f'/usr/bin/{name}')
+    monkeypatch.setenv('DISPLAY', ':0')
+    monkeypatch.setattr(server_mod, '_is_wsl', lambda: False)
+    popen_calls.clear()
+    monkeypatch.setattr(server_mod.sys, 'platform', 'darwin')
+    assert reveal(spaced) == 'ok'
+    monkeypatch.setattr(server_mod.sys, 'platform', 'linux')
+    assert reveal(spaced) == 'ok'
+    assert popen_calls == [['open', '-R', str(spaced)], ['xdg-open', str(tmp_path)]]
+
+
+def test_reveal_handles_non_interactive_missing_file_wsl_and_api_status(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    popen_calls: list[Any] = []
+    startfile_calls: list[str] = []
+    shell_calls: list[Path] = []
+    monkeypatch.setattr(server_mod.subprocess, 'Popen', lambda cmd, **_kw: popen_calls.append(cmd))
+    monkeypatch.setattr(
+        server_mod.os, 'startfile', lambda target: startfile_calls.append(target), raising=False
+    )
+    monkeypatch.setattr(server_mod, '_reveal_windows', lambda p: shell_calls.append(p) or True)
+
+    # 1. Windows non-interactive / sandboxed desktop returns unsupported without spawning
+    monkeypatch.setattr(server_mod.sys, 'platform', 'win32')
+    monkeypatch.setattr(server_mod, '_is_windows_interactive_desktop', lambda: False)
+    existing = tmp_path / 'existing.pdf'
+    existing.write_bytes(b'pdf')
+    assert reveal(existing) == 'unsupported'
+    assert shell_calls == [] and popen_calls == [] and startfile_calls == []
+
+    # 2. Windows missing result file falls back to opening the existing parent folder
+    missing = tmp_path / 'moved.pdf'
+    monkeypatch.setattr(server_mod, '_is_windows_interactive_desktop', lambda: True)
+    assert reveal(missing) == 'ok'
+    assert shell_calls == [] and popen_calls == []
+    assert startfile_calls == [os.path.normpath(str(tmp_path))]
+
+    # 3. macOS missing result file opens parent folder
+    monkeypatch.setattr(server_mod.sys, 'platform', 'darwin')
+    monkeypatch.setattr(
+        server_mod.shutil, 'which', lambda name: '/usr/bin/open' if name == 'open' else None
+    )
+    assert reveal(missing) == 'ok'
+    assert popen_calls[-1] == ['open', str(tmp_path)]
+
+    # 4. Linux headless (no DISPLAY / WAYLAND_DISPLAY, not WSL) -> unsupported
+    popen_calls.clear()
+    monkeypatch.setattr(server_mod.sys, 'platform', 'linux')
+    monkeypatch.setattr(server_mod, '_is_wsl', lambda: False)
+    monkeypatch.delenv('DISPLAY', raising=False)
+    monkeypatch.delenv('WAYLAND_DISPLAY', raising=False)
+    monkeypatch.setattr(
+        server_mod.shutil, 'which', lambda name: '/usr/bin/xdg-open' if name == 'xdg-open' else None
+    )
+    assert reveal(existing) == 'unsupported'
+    assert popen_calls == []
+
+    # 5. Linux with DISPLAY but missing xdg-open -> unsupported
+    monkeypatch.setenv('DISPLAY', ':0')
+    monkeypatch.setattr(server_mod.shutil, 'which', lambda _name: None)
+    assert reveal(existing) == 'unsupported'
+    assert popen_calls == []
+
+    # 6. WSL translates Linux path with wslpath -w and opens Windows Explorer
+    monkeypatch.setattr(server_mod, '_is_wsl', lambda: True)
+    monkeypatch.setattr(
+        server_mod.shutil,
+        'which',
+        lambda name: f'/mnt/c/Windows/{name}' if name in ('explorer.exe', 'wslpath') else None,
+    )
+
+    def fake_wslpath(cmd: list[str], **_kw: Any) -> SimpleNamespace:
+        assert cmd[0].endswith('wslpath') and cmd[1] == '-w'
+        return SimpleNamespace(returncode=0, stdout=f'E:\\{Path(cmd[2]).name}\n')
+
+    monkeypatch.setattr(server_mod.subprocess, 'run', fake_wslpath)
+    assert reveal(existing) == 'ok'
+    assert popen_calls[-1] == ['/mnt/c/Windows/explorer.exe', f'/select,E:\\{existing.name}']
+
+    spaced = tmp_path / 'song with spaces.pdf'
+    spaced.write_bytes(b'pdf')
+    assert reveal(spaced) == 'ok'
+    assert popen_calls[-1] == ['/mnt/c/Windows/explorer.exe', f'E:\\{tmp_path.name}']
+
+    # 7. End-to-end /api/reveal returns status + parent folder path
+    app, port = serve(FakePipeline)
+    out = tmp_path / 'out'
+    assert upload(port, app.token, 'a.mp3', out)[0] == 201
+    wait_for(port, lambda s: s['jobs'][0]['status'] == 'done')
+    monkeypatch.setattr(server_mod, 'reveal', lambda _p: 'unsupported')
+    body = json.dumps({'path': str(out / 'a.musicxml')}).encode()
+    st, data = call(port, 'POST', '/api/reveal', body, {'X-Token': app.token})
+    assert st == 200 and data == {'status': 'unsupported', 'path': str(out.resolve())}
+
+
+def test_cli_setup_downloads_models_and_musescore_with_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import audioprep.resources as audio_res
+    import drumunet.resources as drum_res
+    import scorecraft
+    from autodrum.cli import main as cli_main
+
+    seen_calls: list[str] = []
+
+    def fake_bs_roformer(
+        model_cache: Path | None = None,
+        *,
+        progress: Callable[[int, int | None], None] | None = None,
+        **_kw: Any,
+    ) -> tuple[Path, Path]:
+        seen_calls.append(f'bs_roformer_sw:{model_cache}')
+        if progress is not None:
+            progress(0, 512)
+            progress(512, 512)
+        return tmp_path / 'BS-Roformer-SW.yaml', tmp_path / 'BS-Roformer-SW.ckpt'
+
+    def fake_beat_this(
+        model_cache: Path | None = None,
+        *,
+        progress: Callable[[int, int | None], None] | None = None,
+        **_kw: Any,
+    ) -> Path:
+        seen_calls.append(f'beat_this:{model_cache}')
+        if progress is not None:
+            progress(0, 1024)
+            progress(1024, 1024)
+        return tmp_path / 'beat_this.ckpt'
+
+    def fake_drumunet(
+        weights: Path | None = None,
+        *,
+        model_cache: Path | None = None,
+        progress: Callable[[int, int | None], None] | None = None,
+        **_kw: Any,
+    ) -> Path:
+        seen_calls.append(f'drumunet:{weights}:{model_cache}')
+        if progress is not None:
+            progress(0, 2048)
+            progress(2048, 2048)
+        return tmp_path / 'drumunet.pt'
+
+    def fake_ensure_ms(
+        *,
+        progress: Callable[[int, int | None], None] | None = None,
+        on_stage: Callable[[str], None] | None = None,
+        **_kw: Any,
+    ) -> str:
+        seen_calls.append('musescore')
+        if on_stage is not None:
+            on_stage('downloading')
+        if progress is not None:
+            progress(0, 4096)
+            progress(4096, 4096)
+        if on_stage is not None:
+            on_stage('extracting')
+        return str(tmp_path / 'MuseScore4.exe')
+
+    monkeypatch.setattr(audio_res, 'require_bs_roformer_model', fake_bs_roformer)
+    monkeypatch.setattr(audio_res, 'require_beat_this_checkpoint', fake_beat_this)
+    monkeypatch.setattr(drum_res, 'require_drumunet_checkpoint', fake_drumunet)
+    monkeypatch.setattr(scorecraft, 'find_musescore', lambda: None)
+    monkeypatch.setattr(scorecraft, 'ensure_musescore', fake_ensure_ms)
+
+    assert cli_main(['--setup', '--model-cache', str(tmp_path)]) == 0
+    captured = capsys.readouterr()
+    assert seen_calls == [
+        f'bs_roformer_sw:{tmp_path}',
+        f'beat_this:{tmp_path}',
+        f'drumunet:None:{tmp_path}',
+        'musescore',
+    ]
+    for marker in (
+        '[1/4] BS-RoFormer-SW',
+        '[2/4] Beat This!',
+        '[3/4] DrumUNet',
+        '[4/4] MuseScore 4',
+        'extracting MuseScore...',
+        'Setup complete.',
+    ):
+        assert marker in captured.out
+    assert 'BS-RoFormer-SW' in captured.err
+    assert 'Beat This!' in captured.err
+    assert 'DrumUNet' in captured.err
+    assert 'MuseScore 4' in captured.err
+
+    with pytest.raises(SystemExit):
+        cli_main(['--setup', '--offline'])
+    with pytest.raises(SystemExit):
+        cli_main(['--setup', 'song.mp3'])
+
+
+def test_scorecraft_running_substep_preserves_started_and_publishes_musescore_download(
+    serve, tmp_path: Path
+) -> None:
+    class SubstepPipeline:
+        def __init__(self) -> None:
+            self.transcriber = SimpleNamespace(device=SimpleNamespace(type='cpu'))
+
+        def warmup(self, report: Callable[[str, str], None]) -> None:
+            for step in WARMUP_STEPS:
+                report(step, 'running')
+                report(step, 'done')
+
+        def run(
+            self,
+            _source: Path,
+            out_dir: Path,
+            _options: RunOptions,
+            *,
+            name: str | None = None,
+            report: Callable[[str, str, dict[str, Any]], None],
+        ) -> RunResult:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            pdf = out_dir / f'{name or "song"}.pdf'
+            pdf.write_bytes(b'%PDF-1.4\n')
+            for stage in STAGES[:-1]:
+                report(stage, 'running', {})
+                report(stage, 'done', {})
+            report('ScoreCraft', 'running', {})
+            time.sleep(0.02)
+            report('ScoreCraft', 'running', {'substep': 'downloading_musescore'})
+            time.sleep(0.02)
+            report('ScoreCraft', 'running', {})
+            report('ScoreCraft', 'done', {'files': [pdf.name]})
+            return RunResult(
+                result={'bars': [], 'events': []},
+                files=[pdf],
+                meter_bpm=None,
+                warning=None,
+            )
+
+    app, port = serve(SubstepPipeline)
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn.request('GET', '/api/events')
+    stream = conn.getresponse()
+
+    def next_event() -> dict[str, Any]:
+        while True:
+            line = stream.fp.readline()
+            assert line, 'stream closed'
+            if line.startswith(b'data: '):
+                return json.loads(line[6:])
+
+    assert next_event()['type'] == 'state'
+    assert upload(port, app.token, 'song.mp3', tmp_path / 'out')[0] == 201
+    running_stages: list[dict[str, Any]] = []
+    while True:
+        event = next_event()
+        if event['type'] != 'job':
+            continue
+        job = event['job']
+        sc = job['stages']['ScoreCraft']
+        if sc['state'] == 'running':
+            running_stages.append(sc)
+        assert job['status'] != 'error', job.get('error')
+        if job['status'] == 'done':
+            break
+    conn.close()
+
+    assert len(running_stages) >= 3
+    assert len({entry['started'] for entry in running_stages}) == 1
+    assert any(
+        entry.get('info') == {'substep': 'downloading_musescore'} for entry in running_stages
+    )
+    assert 'info' not in running_stages[-1]
+
+
+def test_hosted_path_scrubbing_in_json_errors_and_contrib_zip(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zipfile
+
+    import scorecraft.engraver as engraver
+    import scorecraft.render as render_mod
+
+    # 1. Unit checks for redact_local_paths (Windows, POSIX, extra_roots, preserving URLs)
+    extra = tmp_path / 'autodrum-hosted-out-custom'
+    sample = (
+        f"cannot open 'C:\\Users\\Alice\\AppData\\Local\\Temp\\autodrum-out\\song.mp3' "
+        f'or /home/alice/tmp/x.wav or /tmp/autodrum-123/a.mp3 or {extra / "demo.mid"}; '
+        f'see https://contrib.siweiyu.com/v1/contrib (/api/state)'
+    )
+    redacted = redact_local_paths(sample, extra_roots=[extra])
+    assert 'C:\\Users' not in redacted and 'Alice' not in redacted
+    assert '/home/alice' not in redacted and '/tmp/autodrum-123' not in redacted
+    assert str(extra) not in redacted
+    assert '<path>' in redacted
+    assert 'https://contrib.siweiyu.com/v1/contrib' in redacted
+    assert '/api/state' in redacted
+    assert redact_local_paths('audio too long (500s; max 420s)') == (
+        'audio too long (500s; max 420s)'
+    )
+
+    # 2. Unit check for scrub_score_doc_paths
+    dirty_score = {
+        'musicxml': r'C:\Users\Alice\AppData\Local\Temp\out\song.musicxml',
+        'midi': '/home/alice/out/song.mid',
+        'mxl': '/tmp/autodrum-1/song.mxl',
+        'validation': {'valid': False, 'errors': ['bad /home/alice/out/song.musicxml']},
+        'musescore': {
+            'available': False,
+            'outputs': {'pdf': r'C:\Users\Alice\out\song.pdf'},
+            'pages': {'png': ['/tmp/out/song-1.png', '/tmp/out/song-2.png']},
+            'warnings': [r'failed at C:\Users\Alice\out\song.pdf'],
+            'error': 'exec /opt/musescore/mscore failed',
+            'roundtrip': {'valid': False, 'errors': ['missing /tmp/rt/roundtrip.musicxml']},
+        },
+    }
+    clean_score = scrub_score_doc_paths(dirty_score)
+    assert clean_score['musicxml'] == 'song.musicxml'
+    assert clean_score['midi'] == 'song.mid'
+    assert clean_score['mxl'] == 'song.mxl'
+    assert clean_score['musescore']['outputs'] == {'pdf': 'song.pdf'}
+    assert clean_score['musescore']['pages'] == {'png': ['song-1.png', 'song-2.png']}
+    clean_dump = json.dumps(clean_score)
+    assert 'Alice' not in clean_dump
+    assert '/home/alice' not in clean_dump and '/opt/' not in clean_dump
+
+    # 3. Unit check: build_contrib_zip scrubs `score` paths in archived `raw_prediction.json`
+    c_dir = tmp_path / 'contrib-cache'
+    c_dir.mkdir(parents=True, exist_ok=True)
+    raw_doc = {
+        'title': 'Scrub Check',
+        'bpm': 120.0,
+        'meter': [4, 4],
+        'revision_meta': {
+            'title': 'Scrub Check',
+            'byline': '',
+            'kind': 'song',
+            'bpm': 120.0,
+            'numerator': 4,
+            'denominator': 4,
+            'duration_seconds': 2.0,
+            'auto_system_breaks': [],
+        },
+        'quantized': {
+            'score_bars': [
+                {
+                    'bar_index': 0,
+                    'start_tick': 0,
+                    'duration_ticks': 1920,
+                    'numerator': 4,
+                    'denominator': 4,
+                    'start_seconds': 0.0,
+                    'end_seconds': 2.0,
+                    'events': [{'bar_tick': 0, 'label': 'kick'}],
+                }
+            ]
+        },
+        'score': {
+            'musicxml': r'C:\Users\Alice\out\song.musicxml',
+            'midi': r'C:\Users\Alice\out\song.mid',
+        },
+    }
+    (c_dir / 'raw_prediction.json').write_text(json.dumps(raw_doc), encoding='utf-8')
+    zip_out = tmp_path / 'contrib.zip'
+    build_contrib_zip(c_dir, zip_out, name='song', title='Scrub Check', byline=None,
+                      source_url=None, contributor=None)
+    with zipfile.ZipFile(zip_out, 'r') as zf:
+        archived_raw = json.loads(zf.read('raw_prediction.json'))
+    assert archived_raw['score'] == {'musicxml': 'song.musicxml', 'midi': 'song.mid'}
+
+    # Scrubbed re_engrave_revision strips disk paths in outputted JSON + warnings
+    out_eng = tmp_path / 'eng-out'
+    out_eng.mkdir()
+    monkeypatch.setattr(
+        render_mod,
+        'render_with_musescore',
+        lambda xml_path, *_a, **_kw: render_mod.RenderReport(
+            available=False, error=f'missing binary near {xml_path}'
+        ),
+    )
+    monkeypatch.setattr(engraver, 'render_with_musescore', render_mod.render_with_musescore)
+    eng_files, eng_warn, _ = re_engrave_revision(
+        c_dir,
+        out_eng,
+        name='song',
+        purposes=('dev', 'read'),
+        title='Scrub Check',
+        byline=None,
+        offline=True,
+        purpose_formats=PURPOSES,
+        musescore_formats=('pdf',),
+        scrub_paths=True,
+    )
+    assert eng_warn is not None and str(out_eng) not in eng_warn and '<path>' in eng_warn
+    eng_json = json.loads((out_eng / 'song.json').read_text(encoding='utf-8'))
+    assert str(out_eng) not in json.dumps(eng_json)
+    assert eng_json['score']['musicxml'] == 'song.musicxml' and eng_files
+
+    # 4. Integration check: hosted OSError redaction and scrubbed RunOptions JSON download
+    class FailingAndCleanPipeline:
+        def __init__(self) -> None:
+            self.transcriber = SimpleNamespace(device=SimpleNamespace(type='cpu'))
+            self.seen_scrub_flags: list[bool] = []
+
+        def warmup(self, report: Callable[[str, str], None]) -> None:
+            for step in WARMUP_STEPS:
+                report(step, 'running')
+                report(step, 'done')
+
+        def run(
+            self,
+            source: Path,
+            out_dir: Path,
+            options: RunOptions,
+            *,
+            name: str,
+            report: Callable[[str, str, dict[str, Any]], None],
+        ) -> RunResult:
+            self.seen_scrub_flags.append(options.scrub_paths)
+            if 'fail' in name:
+                raise OSError(f'cannot read {source}')
+            out_dir.mkdir(parents=True, exist_ok=True)
+            score_doc = {
+                'musicxml': str(out_dir / f'{name}.musicxml'),
+                'midi': str(out_dir / f'{name}.mid'),
+                'musescore': {'available': True, 'outputs': {'pdf': str(out_dir / f'{name}.pdf')}},
+            }
+            if options.scrub_paths:
+                score_doc = scrub_score_doc_paths(score_doc)
+            doc = {'score': score_doc}
+            json_path = out_dir / f'{name}.json'
+            json_path.write_text(json.dumps(doc), encoding='utf-8')
+            report(
+                'ScoreCraft',
+                'done',
+                {'files': [json_path.name], 'warning': f'warn at {source}'},
+            )
+            return RunResult(
+                result=doc,
+                files=[json_path],
+                meter_bpm=None,
+                warning=f'rendered near {out_dir / f"{name}.pdf"}',
+            )
+
+    app, port = serve(
+        FailingAndCleanPipeline,
+        hosted=True,
+        max_upload_bytes=1024 * 1024,
+        max_duration_seconds=None,
+    )
+    wait_for(port, lambda s: s['warmup']['state'] == 'ready')
+    sid, tok, _, _ = _open_hosted_session(port)
+
+    assert _hosted_upload(port, sid, tok, 'fail.mp3', purposes='dev')[0] == 201
+    assert _hosted_upload(port, sid, tok, 'clean.mp3', purposes='dev')[0] == 201
+
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        _, snap = call(port, 'GET', '/api/state', headers={'X-Session': sid})
+        if len(snap['jobs']) == 2 and all(j['status'] in ('done', 'error') for j in snap['jobs']):
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError('hosted scrub test timed out')
+
+    by_name = {j['filename']: j for j in snap['jobs']}
+    fail_err = by_name['fail.mp3']['error'] or ''
+    assert '<path>' in fail_err
+    assert str(app.upload_dir) not in fail_err
+    if Path.home().name:
+        assert Path.home().name not in fail_err
+
+    clean_job = by_name['clean.mp3']
+    assert str(app._hosted_out_root) not in (clean_job['warning'] or '')
+    sc_info = clean_job['stages']['ScoreCraft']['info']
+    assert str(app.upload_dir) not in sc_info['warning'] and '<path>' in sc_info['warning']
+
+    st_dl, downloaded_doc = call(
+        port, 'GET', clean_job['download_url'], headers={'X-Session': sid}
+    )
+    assert st_dl == 200
+    assert downloaded_doc['score'] == {
+        'musicxml': 'clean.musicxml',
+        'midi': 'clean.mid',
+        'musescore': {'available': True, 'outputs': {'pdf': 'clean.pdf'}},
+    }
+    assert str(app._hosted_out_root) not in json.dumps(downloaded_doc)
+
+
+def test_hosted_event_logging_and_log_file(
+    serve, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import autodrum.web as web_mod
+
+    # 1. CLI parser parses --log-file
+    log_path = tmp_path / 'logs' / 'hosted.log'
+    parsed = web_mod.build_parser().parse_args(['--hosted', '--log-file', str(log_path)])
+    assert parsed.hosted is True and parsed.log_file == log_path
+
+    # 2. Local (non-hosted) server without log_file emits zero event log lines
+    capsys.readouterr()
+    local_app, local_port = serve(FakePipeline, hosted=False)
+    wait_for(local_port, lambda s: s['warmup']['state'] == 'ready')
+    assert upload(local_port, local_app.token, 'quiet.mp3', tmp_path / 'local-out')[0] == 201
+    wait_for(local_port, lambda s: len(s['jobs']) == 1 and s['jobs'][0]['status'] == 'done')
+    assert capsys.readouterr().out == ''
+
+    # 3. Hosted server logs structured key=value lines to both event_log callback and --log-file
+    events: list[str] = []
+    app, port = serve(
+        FakePipeline,
+        hosted=True,
+        max_upload_bytes=128,
+        max_duration_seconds=None,
+        log_file=log_path,
+        event_log=events.append,
+    )
+    wait_for(port, lambda s: s['warmup']['state'] == 'ready')
+
+    assert call(port, 'GET', '/', headers={'Host': 'evil.example'})[0] == 403
+
+    sid, tok, _, _ = _open_hosted_session(port)
+    assert _hosted_upload(port, sid, tok, 'secret_song_name.mp3', data=b'x' * 256)[0] == 413
+    st_ok, created = _hosted_upload(
+        port, sid, tok, 'secret_song_name.mp3', data=b'audio', forwarded_for='198.51.100.7'
+    )
+    assert st_ok == 201
+    job_id = created['id']
+
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        _, snap = call(port, 'GET', '/api/state', headers={'X-Session': sid})
+        if snap['jobs'] and snap['jobs'][0]['status'] == 'done':
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError('hosted logging test timed out')
+
+    dl_url = snap['jobs'][0]['download_url']
+    assert call(port, 'GET', dl_url)[0] == 403
+    assert call(port, 'GET', dl_url, headers={'X-Session': sid})[0] == 200
+
+    with app._lock:
+        app.jobs[job_id].expires_at = time.time() - 1
+    _, expired_snap = call(port, 'GET', '/api/state', headers={'X-Session': sid})
+    assert expired_snap['jobs'] == []
+
+    file_lines = log_path.read_text(encoding='utf-8').splitlines()
+    assert file_lines == events
+    joined = '\n'.join(file_lines)
+
+    for marker in (
+        '[hosted] warmup.ready',
+        '[hosted] reject.host',
+        f'[hosted] session.new sid={sid[:8]}',
+        '[hosted] reject.upload',
+        'status=413',
+        f'[hosted] job.queued job={job_id[:8]}',
+        'queue=1',
+        f'[hosted] job.start job={job_id[:8]}',
+        f'[hosted] job.done job={job_id[:8]}',
+        'elapsed=',
+        'files=2',
+        '[hosted] reject.auth',
+        'reason=session',
+        f'[hosted] job.download job={job_id[:8]}',
+        '[hosted] job.expired count=1 remaining=0',
+    ):
+        assert marker in joined, f'missing log marker: {marker}\n{joined}'
+
+    # Privacy checks: no full session/job/CSRF tokens and no raw user filename
+    assert sid not in joined
+    assert tok not in joined
+    assert job_id not in joined
+    assert 'secret_song_name' not in joined
+
+
+def test_hosted_gpu_abuse_guards_duration_fake_audio_global_queue_and_revise_limit(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import subprocess
+    import wave
+
+    import autodrum.web as web_mod
+    import scorecraft.render as render_mod
+    from audioprep.decode import decode_audio_stereo_44k, find_ffmpeg
+
+    # 1. CLI flag --max-queue-jobs and App omitted defaults
+    parsed = web_mod.build_parser().parse_args(['--hosted', '--max-queue-jobs', '8'])
+    assert parsed.hosted is True and parsed.max_queue_jobs == 8
+    default_hosted = App(FakePipeline, tmp_path / 'def-out', hosted=True)
+    try:
+        assert default_hosted.max_upload_bytes == server_mod.DEFAULT_HOSTED_MAX_UPLOAD_BYTES
+        assert default_hosted.max_duration_seconds == server_mod.DEFAULT_HOSTED_MAX_DURATION_SECONDS
+    finally:
+        default_hosted.close()
+
+    # 2. Generate real .m4a and .wav test fixtures via ffmpeg
+    ffmpeg = find_ffmpeg()
+    assert ffmpeg is not None, 'ffmpeg binary required for hosted media tests'
+    long_m4a = tmp_path / 'long.m4a'
+    short_m4a = tmp_path / 'short.m4a'
+    for dst, dur_arg in ((long_m4a, '1.0'), (short_m4a, '0.2')):
+        subprocess.run(
+            [
+                ffmpeg, '-y', '-v', 'error',
+                '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo',
+                '-t', dur_arg, '-c:a', 'aac', '-b:a', '64k',
+                str(dst),
+            ],
+            check=True,
+            capture_output=True,
+        )
+    long_wav = tmp_path / 'long.wav'
+    with wave.open(str(long_wav), 'wb') as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(44100)
+        wf.writeframes(b'\x00\x00\x00\x00' * 44100)
+    fake_m4a = tmp_path / 'fake.m4a'
+    fake_m4a.write_bytes(b'definitely not valid audio bytes')
+
+    # 3. Simulate missing ffprobe: ffmpeg fallback probes .m4a and rejects corrupt bytes
+    real_which = shutil.which
+    monkeypatch.setattr(
+        server_mod.shutil,
+        'which',
+        lambda name, *a, **kw: None if name == 'ffprobe' else real_which(name, *a, **kw),
+    )
+    probed = server_mod._probe_audio_duration(long_m4a, max_probe_seconds=0.5)
+    assert probed is not None and 0.8 <= probed <= 1.2
+    assert server_mod._probe_audio_duration(fake_m4a, max_probe_seconds=0.5) is None
+
+    # 4. Decode-time duration guard rejects overlong WAV/M4A even without HTTP pre-check
+    with pytest.raises(ValueError, match='too long'):
+        decode_audio_stereo_44k(long_wav, max_duration_seconds=0.5)
+    with pytest.raises(ValueError, match='too long'):
+        decode_audio_stereo_44k(long_m4a, max_duration_seconds=0.5)
+    decoded_short = decode_audio_stereo_44k(short_m4a, max_duration_seconds=0.5)
+    assert decoded_short.shape[0] == 2 and decoded_short.shape[1] > 0
+
+    # 5. Live server: fail-closed on corrupt/overlong .m4a & rejected uploads consume rate limit
+    app1, port1 = serve(
+        FakePipeline,
+        hosted=True,
+        max_upload_bytes=5 * 1024 * 1024,
+        max_duration_seconds=0.5,
+        rate_max_uploads=3,
+        rate_window_seconds=60.0,
+    )
+    wait_for(port1, lambda s: s['warmup']['state'] == 'ready')
+    sid1, tok1, _, _ = _open_hosted_session(port1)
+
+    st_fake, fake_err = _hosted_upload(
+        port1, sid1, tok1, 'fake.m4a', data=fake_m4a.read_bytes(), forwarded_for='198.51.100.50'
+    )
+    assert st_fake == 400 and 'valid audio file' in fake_err['error']
+    st_long_m4a, m4a_err = _hosted_upload(
+        port1, sid1, tok1, 'long.m4a', data=long_m4a.read_bytes(), forwarded_for='198.51.100.50'
+    )
+    assert st_long_m4a == 400 and 'too long' in m4a_err['error']
+    assert list(app1.upload_dir.iterdir()) == []
+
+    st_short, _ = _hosted_upload(
+        port1, sid1, tok1, 'short.m4a', data=short_m4a.read_bytes(), forwarded_for='198.51.100.50'
+    )
+    assert st_short == 201
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        _, snap1 = call(port1, 'GET', '/api/state', headers={'X-Session': sid1})
+        if snap1['jobs'] and snap1['jobs'][0]['status'] == 'done':
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError('short.m4a job did not finish')
+
+    st_rl, rl_err = _hosted_upload(
+        port1, sid1, tok1, 'short2.m4a', data=short_m4a.read_bytes(), forwarded_for='198.51.100.50'
+    )
+    assert st_rl == 429 and 'rate limit' in rl_err['error']
+
+    # 6. Global queue cap (503 across different IPs) & revise render rate limit (429)
+    gate = threading.Event()
+    logs2: list[str] = []
+    app2, port2 = serve(
+        lambda: FakePipeline(gate),
+        hosted=True,
+        max_upload_bytes=1024 * 1024,
+        max_duration_seconds=None,
+        max_queue_jobs=2,
+        revise_max_renders=2,
+        revise_window_seconds=60.0,
+        event_log=logs2.append,
+    )
+    wait_for(port2, lambda s: s['warmup']['state'] == 'ready')
+    sid_a, tok_a, _, _ = _open_hosted_session(port2)
+    sid_b, tok_b, _, _ = _open_hosted_session(port2)
+    sid_c, tok_c, _, _ = _open_hosted_session(port2)
+
+    st_a, job_a = _hosted_upload(port2, sid_a, tok_a, 'a.mp3', forwarded_for='203.0.113.1')
+    st_b, _job_b = _hosted_upload(port2, sid_b, tok_b, 'b.mp3', forwarded_for='203.0.113.2')
+    st_c, err_c = _hosted_upload(port2, sid_c, tok_c, 'c.mp3', forwarded_for='203.0.113.3')
+    assert st_a == 201 and st_b == 201
+    assert st_c == 503 and 'busy' in err_c['error']
+    assert any('[hosted] reject.quota' in line and 'status=503' in line for line in logs2)
+
+    gate.set()
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        _, snap_a = call(port2, 'GET', '/api/state', headers={'X-Session': sid_a})
+        if snap_a['jobs'] and snap_a['jobs'][0]['status'] == 'done':
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError('session A job did not finish')
+
+    def fake_svg_render(xml_path: Path, out_dir: Path, **kw: Any):
+        formats = kw.get('formats') or ()
+        outputs: dict[str, str] = {}
+        pages: dict[str, tuple[str, ...]] = {}
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if 'svg' in formats:
+            svg1 = out_dir / 's-1.svg'
+            svg1.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 1000"></svg>',
+                encoding='utf-8',
+            )
+            mpos = out_dir / 's.mpos'
+            spos = out_dir / 's.spos'
+            mpos.write_text(
+                '<score><elements>'
+                '<element id="0" x="50" y="100" sx="100" sy="20" page="0"/>'
+                '</elements><events><event elid="0" position="0"/></events></score>',
+                encoding='utf-8',
+            )
+            spos.write_text(
+                '<score><elements>'
+                '<element id="0" x="60" y="100" sx="20" sy="20" page="0"/>'
+                '</elements><events><event elid="0" position="0"/></events></score>',
+                encoding='utf-8',
+            )
+            outputs['mpos'] = str(mpos)
+            outputs['spos'] = str(spos)
+            pages['svg'] = (str(svg1),)
+        return render_mod.RenderReport(available=True, outputs=outputs, pages=pages)
+
+    monkeypatch.setattr(render_mod, 'render_with_musescore', fake_svg_render)
+    cache_a = app2.revise_dir / job_a['id']
+    cache_a.mkdir(parents=True, exist_ok=True)
+    raw_doc = {
+        'title': 'Revise Rate Limit',
+        'bpm': 120.0,
+        'meter': [4, 4],
+        'revision_meta': {
+            'title': 'Revise Rate Limit',
+            'byline': '',
+            'kind': 'song',
+            'bpm': 120.0,
+            'numerator': 4,
+            'denominator': 4,
+            'duration_seconds': 2.0,
+            'auto_system_breaks': [],
+        },
+        'quantized': {
+            'score_bars': [
+                {
+                    'bar_index': 0,
+                    'start_tick': 0,
+                    'duration_ticks': 1920,
+                    'numerator': 4,
+                    'denominator': 4,
+                    'start_seconds': 0.0,
+                    'end_seconds': 2.0,
+                    'events': [{'bar_tick': 0, 'label': 'kick'}],
+                }
+            ]
+        },
+    }
+    (cache_a / 'raw_prediction.json').write_text(json.dumps(raw_doc), encoding='utf-8')
+    with app2._lock:
+        app2.jobs[job_a['id']].cache_dir = cache_a
+        app2.jobs[job_a['id']].revision['revisable'] = True
+
+    rev_headers = {'X-Session': sid_a, 'X-Token': tok_a, 'Content-Type': 'application/json'}
+    draft_body = json.dumps({
+        'title': 'Edit',
+        'bars': [
+            {'bar_index': 0, 'subdivision': 16, 'events': [{'bar_tick': 0, 'labels': ['kick']}]}
+        ],
+    }).encode()
+    assert (
+        call(port2, 'POST', f"/api/revise/{quote(job_a['id'])}/draft", draft_body, rev_headers)[0]
+        == 200
+    )
+    assert (
+        call(port2, 'POST', f"/api/revise/{quote(job_a['id'])}/draft", draft_body, rev_headers)[0]
+        == 200
+    )
+    st_r3, r3_err = call(
+        port2, 'POST', f"/api/revise/{quote(job_a['id'])}/draft", draft_body, rev_headers
+    )
+    assert st_r3 == 429 and 'too many score renders' in r3_err['error']
+
+
+def test_revise_batch_mount_draft_sync_and_approval(
+    tmp_path: Path, serve: Callable[..., tuple[App, int]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scorecraft.render as render_mod
+    from autodrum.web.revise import load_revision_state, save_revision_draft
+    from scorecraft import RenderReport
+
+    def fake_render(
+        xml_path: Path, out_dir: Path, *, formats: Any = (), **_kwargs: Any
+    ) -> RenderReport:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stem = xml_path.stem
+        outputs: dict[str, str] = {}
+        pages: dict[str, tuple[str, ...]] = {}
+        if 'svg' in formats:
+            svg1 = out_dir / f'{stem}-1.svg'
+            svg1.write_text('<svg xmlns="http://www.w3.org/2000/svg"/>', encoding='utf-8')
+            mpos = out_dir / f'{stem}.mpos'
+            mpos.write_text(
+                '<score><elements>'
+                '<element id="0" x="13000" y="25000" sx="30000" sy="3600" page="0"/>'
+                '<element id="1" x="43000" y="25000" sx="30000" sy="3600" page="0"/>'
+                '</elements><events>'
+                '<event elid="0" position="0"/><event elid="1" position="2000"/>'
+                '</events></score>',
+                encoding='utf-8',
+            )
+            spos = out_dir / f'{stem}.spos'
+            spos.write_text(
+                '<score><elements>'
+                '<element id="0" x="18000" y="25000" sx="0" sy="3600" page="0"/>'
+                '<element id="1" x="45000" y="25000" sx="0" sy="3600" page="0"/>'
+                '</elements><events>'
+                '<event elid="0" position="0"/><event elid="1" position="2000"/>'
+                '</events></score>',
+                encoding='utf-8',
+            )
+            outputs['mpos'] = str(mpos)
+            outputs['spos'] = str(spos)
+            pages['svg'] = (str(svg1),)
+        return RenderReport(available=True, outputs=outputs, pages=pages)
+
+    monkeypatch.setattr(render_mod, 'render_with_musescore', fake_render)
+
+    root = tmp_path / 'batch_root'
+    for slug, title in (('alpha_song', 'Alpha'), ('beta_song', 'Beta')):
+        ws = root / f'{slug}.revision'
+        ws.mkdir(parents=True)
+        raw_doc = {
+            'revision_meta': {
+                'title': title,
+                'byline': 'Tester',
+                'bpm': 120.0,
+                'numerator': 4,
+                'denominator': 4,
+                'duration_seconds': 4.0,
+                'auto_system_breaks': [],
+            },
+            'quantized': {
+                'score_bars': [
+                    {
+                        'bar_index': idx,
+                        'start_tick': idx * 1920,
+                        'duration_ticks': 1920,
+                        'numerator': 4,
+                        'denominator': 4,
+                        'start_seconds': idx * 2.0,
+                        'end_seconds': (idx + 1) * 2.0,
+                        'events': [{'bar_tick': 0, 'label': 'kick'}],
+                    }
+                    for idx in range(2)
+                ]
+            },
+        }
+        (ws / 'raw_prediction.json').write_text(json.dumps(raw_doc), encoding='utf-8')
+
+    # Direct save_revision_draft with layout_approved before any draft.json exists
+    alpha_ws = root / 'alpha_song.revision'
+    save_revision_draft(alpha_ws, {'layout_approved': True})
+    alpha_state = load_revision_state(
+        alpha_ws, {'id': 'alpha_song', 'name': 'Alpha', 'title': 'Alpha'}
+    )
+    assert alpha_state['layout_approved'] is True
+    # Subsequent draft edit without layout_approved preserves approval flag
+    save_revision_draft(alpha_ws, {'system_breaks': [1], 'bars': alpha_state['bars']})
+    alpha_state2 = load_revision_state(
+        alpha_ws, {'id': 'alpha_song', 'name': 'Alpha', 'title': 'Alpha'}
+    )
+    assert alpha_state2['layout_approved'] is True
+    assert alpha_state2['system_breaks'] == [1]
+    (alpha_ws / 'draft.json').unlink()
+
+    app, port = serve(lambda: _tiny_pipeline(tmp_path, monkeypatch), offline=True)
+    app.mount_revision(root / 'alpha_song.revision', job_id='alpha_song', batch=True)
+    app.mount_revision(root / 'beta_song.revision', job_id='beta_song', batch=True)
+    app.batch_manifest_path = root / 'layout_ground_truth.json'
+    app.sync_batch_manifest()
+
+    st_b, batch = call(port, 'GET', '/api/revise/batch')
+    assert st_b == 200
+    assert batch['total_count'] == 2 and batch['approved_count'] == 0
+    assert [it['id'] for it in batch['items']] == ['alpha_song', 'beta_song']
+
+    st_p, page_html = call(port, 'GET', '/revise/alpha_song')
+    assert st_p == 200 and b'id="batch-bar"' in page_html
+
+    # Draft edit syncs manifest automatically
+    st_d, _draft_res = post_json(
+        port, app.token, '/api/revise/alpha_song/draft', {'system_breaks': [1]}
+    )
+    assert st_d == 200
+    manifest = json.loads((root / 'layout_ground_truth.json').read_text(encoding='utf-8'))
+    assert manifest['songs']['alpha_song']['effective_system_breaks'] == [1]
+    assert manifest['songs']['alpha_song']['layout_changed'] is True
+    assert manifest['approved_count'] == 0
+
+    # Approving alpha advances to beta; approving beta leaves no unapproved song
+    st_a1, res1 = post_json(
+        port, app.token, '/api/revise/alpha_song/approve', {'approved': True}
+    )
+    assert st_a1 == 200
+    assert res1['layout_approved'] is True
+    assert res1['approved_count'] == 1
+    assert res1['next_unapproved_id'] == 'beta_song'
+
+    st_a2, res2 = post_json(
+        port, app.token, '/api/revise/beta_song/approve', {'approved': True}
+    )
+    assert st_a2 == 200
+    assert res2['approved_count'] == 2
+    assert res2['next_unapproved_id'] is None
+
+    manifest2 = json.loads((root / 'layout_ground_truth.json').read_text(encoding='utf-8'))
+    assert manifest2['approved_count'] == 2
+    assert manifest2['songs']['alpha_song']['layout_approved'] is True
+    assert manifest2['songs']['beta_song']['layout_approved'] is True
+
+
+def test_web_and_cli_separator_flags_and_pipeline_routing() -> None:
+    from autodrum.cli import build_parser as cli_parser
+    from autodrum.web import build_parser as web_parser
+
+    web_args = web_parser().parse_args(['--separator-overlap', '0.25', '--no-browser'])
+    assert web_args.separator_overlap == 0.25
+
+    cli_args = cli_parser().parse_args(['song.mp3', '--separator-overlap', '0.5'])
+    assert cli_args.separator_overlap == 0.5
+
+    default_pipe = Pipeline(device='cpu')
+    assert default_pipe.frontend.separator_overlap == 0.15
+    pipe = Pipeline(separator_overlap=0.25, device='cpu')
+    assert pipe.frontend.separator_overlap == 0.25
+    with pytest.raises(ValueError, match='separator_overlap'):
+        Pipeline(separator_overlap=1.2)
+
+
+def test_render_revision_preview_locks_auto_layout_when_needs_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scorecraft.render as render_mod
+    from autodrum.web.revise import load_revision_state
+    from scorecraft.types import RenderReport
+
+    cache_dir = tmp_path / 'auto_lock_cache'
+    cache_dir.mkdir()
+    dense_events = [
+        {
+            'bar_tick': tick,
+            'label': (
+                'kick'
+                if tick in (0, 960)
+                else ('snare' if tick in (480, 1440) else 'hihat_closed')
+            ),
+            'velocity': 100,
+        }
+        for tick in range(0, 1800, 120)
+    ] + [
+        {'bar_tick': 480, 'label': 'hihat_closed', 'velocity': 90},
+        {'bar_tick': 1440, 'label': 'hihat_closed', 'velocity': 90},
+    ]
+    bars_raw = [
+        {
+            'bar_index': i,
+            'start_tick': i * 1920,
+            'duration_ticks': 1920,
+            'numerator': 4,
+            'denominator': 4,
+            'start_seconds': i * 2.0,
+            'end_seconds': (i + 1) * 2.0,
+            'events': [] if i == 0 else dense_events,
+        }
+        for i in range(9)
+    ]
+    raw_doc = {
+        'title': 'Dense Auto',
+        'byline': '',
+        'bpm': 85.0,
+        'numerator': 4,
+        'denominator': 4,
+        'quantized': {'score_bars': bars_raw},
+        'revision_meta': {
+            'title': 'Dense Auto',
+            'byline': '',
+            'bpm': 85.0,
+            'numerator': 4,
+            'denominator': 4,
+            'duration_seconds': 18.0,
+        },
+    }
+    (cache_dir / 'raw_prediction.json').write_text(json.dumps(raw_doc), encoding='utf-8')
+
+    lock_calls: list[bool] = []
+
+    def fake_render(musicxml: Path, output_dir: Path, **kwargs: Any) -> RenderReport:
+        lock_calls.append(bool(kwargs.get('lock_system_breaks', False)))
+        out_dir = Path(output_dir)
+        stem = Path(musicxml).stem
+        svg1 = out_dir / f'{stem}-1.svg'
+        svg1.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" '
+            'viewBox="0 0 9921.26 14031.5"><g id="score"/></svg>',
+            encoding='utf-8',
+        )
+        mpos = out_dir / f'{stem}.mpos'
+        ys = [20000] * 5 + [40000] * 4
+        els = ''.join(
+            f'<element id="{i}" x="{10000 + (i if i < 5 else i - 5) * 15000}" '
+            f'y="{ys[i]}" sx="14000" sy="3600" page="0"/>'
+            for i in range(9)
+        )
+        evs = ''.join(f'<event elid="{i}" position="{i * 2000}"/>' for i in range(9))
+        mpos.write_text(f'<score><elements>{els}</elements><events>{evs}</events></score>')
+        spos = out_dir / f'{stem}.spos'
+        spos.write_text(
+            '<score><elements>'
+            '<element id="0" x="12000" y="20000" sx="300" sy="3600" page="0"/>'
+            '</elements><events><event elid="0" position="0"/></events></score>'
+        )
+        return RenderReport(
+            available=True,
+            outputs={'svg': str(svg1), 'mpos': str(mpos), 'spos': str(spos)},
+            pages={'svg': (str(svg1),)},
+        )
+
+    monkeypatch.setattr(render_mod, 'render_with_musescore', fake_render)
+    st = load_revision_state(cache_dir, {'id': 'dense1', 'name': 'Dense Auto'})
+    assert lock_calls == [True]
+    assert [r['count'] for r in st['render']['layout']['rows']] == [5, 4]
+
+
+def test_hosted_donate_qr_footer_and_isolation(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from autodrum.web import build_parser as web_parser
+
+    donate_dir = tmp_path / 'donate_qrs'
+    donate_dir.mkdir()
+    wechat_bytes = b'\xff\xd8\xff\xe0wechat-qr'
+    alipay_bytes = b'\x89PNG\r\n\x1a\nalipay-qr'
+    (donate_dir / 'wechat.jpg').write_bytes(wechat_bytes)
+    (donate_dir / 'alipay.png').write_bytes(alipay_bytes)
+    (donate_dir / 'secret.jpg').write_bytes(b'ignore-me')
+
+    parsed = web_parser().parse_args(['--donate-dir', str(donate_dir)])
+    assert parsed.donate_dir == donate_dir
+
+    # Local mode ignores donate_dir and keeps both state and API disabled.
+    _local_app, local_port = serve(FakePipeline, hosted=False, donate_dir=donate_dir)
+    status, local_state = call(local_port, 'GET', '/api/state')
+    assert status == 200 and local_state['donate'] == []
+    assert call(local_port, 'GET', '/api/donate/wechat')[0] == 404
+
+    # Hosted mode without donate_dir or with nonexistent path serves no donate assets.
+    _empty_app, empty_port = serve(FakePipeline, hosted=True, donate_dir=tmp_path / 'missing')
+    status, empty_state = call(empty_port, 'GET', '/api/state')
+    assert status == 200 and empty_state['donate'] == []
+    assert call(empty_port, 'GET', '/api/donate/wechat')[0] == 404
+
+    # Hosted mode with valid donate_dir exposes allowlisted QR assets only.
+    _hosted_app, hosted_port = serve(FakePipeline, hosted=True, donate_dir=donate_dir)
+    status, page = call(hosted_port, 'GET', '/')
+    assert status == 200 and b'id="donate-footer"' in page and b'id="donate-modal"' in page
+    status, hosted_state = call(hosted_port, 'GET', '/api/state')
+    assert status == 200 and hosted_state['donate'] == ['wechat', 'alipay']
+    assert str(donate_dir) not in json.dumps(hosted_state)
+
+    for key, expected_mime, expected_body in (
+        ('wechat', 'image/jpeg', wechat_bytes),
+        ('alipay', 'image/png', alipay_bytes),
+    ):
+        conn = http.client.HTTPConnection('127.0.0.1', hosted_port, timeout=10)
+        conn.request('GET', f'/api/donate/{key}')
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        assert resp.status == 200
+        assert resp.getheader('Content-Type') == expected_mime
+        assert body == expected_body
+
+    assert call(hosted_port, 'GET', '/api/donate/secret')[0] == 404
+    assert call(hosted_port, 'GET', '/api/donate/..')[0] == 404
+
+
+def test_hosted_vram_coexistence_batch_and_cache_release(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import wave
+
+    from autodrum.web import build_parser as web_parser
+
+    assert web_parser().parse_args(['--separator-batch-size', '2']).separator_batch_size == 2
+    assert Pipeline(separator_batch_size=1, device='cpu').frontend.separator_batch_size == 1
+    with pytest.raises(ValueError, match='separator_batch_size'):
+        Pipeline(separator_batch_size=0, device='cpu')
+
+    wav_buf = io.BytesIO()
+    with wave.open(wav_buf, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(b'\x00\x00' * 1600)
+    wav_bytes = wav_buf.getvalue()
+
+    release_calls = 0
+    release_lock = threading.Lock()
+    release_event = threading.Event()
+
+    def fake_release() -> None:
+        nonlocal release_calls
+        with release_lock:
+            release_calls += 1
+        release_event.set()
+
+    monkeypatch.setattr(server_mod, '_release_hosted_gpu_cache', fake_release)
+
+    # Local mode never calls hosted cache release.
+    local_app, local_port = serve(FakePipeline, hosted=False)
+    wait_for(local_port, lambda s: s['warmup']['state'] == 'ready')
+    assert upload(local_port, local_app.token, 'local.mp3', tmp_path / 'local_out')[0] == 201
+    wait_for(
+        local_port,
+        lambda s: len(s['jobs']) == 1 and s['jobs'][0]['status'] == 'done',
+    )
+    assert release_calls == 0
+
+    class FailOnSecondPipeline(FakePipeline):
+        def run(self, source: Path, out_dir: Path, options: RunOptions, *, name: str,
+                report: Callable[[str, str, dict[str, Any]], None]) -> RunResult:
+            if len(self.ran) >= 1:
+                raise RuntimeError('simulated failure')
+            return super().run(source, out_dir, options, name=name, report=report)
+
+    pipe = FailOnSecondPipeline()
+    _hosted_app, hosted_port = serve(lambda: pipe, hosted=True)
+    wait_for(hosted_port, lambda s: s['warmup']['state'] == 'ready')
+    assert release_calls == 1
+
+    sid, token, _body, _cookie = _open_hosted_session(hosted_port)
+
+    def wait_hosted_jobs(count: int, expected_status: str, expected_releases: int) -> None:
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            _st, snapshot = call(
+                hosted_port, 'GET', '/api/state', headers={'X-Session': sid}
+            )
+            jobs = snapshot['jobs']
+            if len(jobs) == count and jobs[-1]['status'] == expected_status:
+                if release_calls >= expected_releases:
+                    return
+                release_event.wait(0.2)
+                if release_calls >= expected_releases:
+                    return
+            time.sleep(0.02)
+        raise AssertionError(
+            f'timed out waiting for status={expected_status}, calls={release_calls}'
+        )
+
+    release_event.clear()
+    st_ok, _ = _hosted_upload(hosted_port, sid, token, 'ok.wav', data=wav_bytes, purposes='edit')
+    assert st_ok == 201
+    wait_hosted_jobs(1, 'done', 2)
+    assert release_calls == 2
+
+    release_event.clear()
+    st_fail, _ = _hosted_upload(
+        hosted_port, sid, token, 'fail.wav', data=wav_bytes, purposes='edit'
+    )
+    assert st_fail == 201
+    wait_hosted_jobs(2, 'error', 3)
+    assert release_calls == 3
+
+
+
+
