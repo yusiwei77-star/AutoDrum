@@ -1,14 +1,14 @@
-# AutoDrum
+# 🥁 AutoDrum
 
-简体中文 | [English](README.en.md)
+🌐 简体中文 | [English](README.en.md)
 
 开源免费的本地**架子鼓自动扒谱**工具，将完整歌曲里的鼓自动转成可直接看谱的 PDF/PNG、可继续微调的 MuseScore/MusicXML 工程以及对齐原曲速度的 MIDI。
 
 全程在**本地运行**，**无需注册**、不上传文件、不限时长和曲数，支持拖入文件夹批量处理；模型下载后可完全离线使用。
 
-技术文档：<https://www.siweiyu.com/posts/drumunet/>
+📖 技术文档：<https://www.siweiyu.com/posts/drumunet/>
 
-在线试用：<https://autodrum.siweiyu.com/>（免安装体验；共享算力，速度可能波动，仅支持上传音视频，结果 1 小时后自动清理）
+🚀 在线试用：<https://autodrum.siweiyu.com/>（免安装体验；共享算力，速度可能波动，仅支持上传音视频，结果 1 小时后自动清理）
 
 ## 扒谱示例
 

@@ -1,14 +1,14 @@
-# AutoDrum
+# 🥁 AutoDrum
 
-[简体中文](README.md) | English
+🌐 [简体中文](README.md) | English
 
 A free, open-source local **drum transcription** tool that turns drum tracks in full songs into print-ready PDF/PNG sheet music, editable MuseScore/MusicXML projects, and tempo-aligned MIDI.
 
 Everything **runs locally** with **no account required**, no file uploads, and no limits on track length or count. Drag and drop whole folders for batch processing, and run completely offline once the models are downloaded.
 
-Technical write-up: <https://www.siweiyu.com/posts/drumunet/>
+📖 Technical write-up: <https://www.siweiyu.com/posts/drumunet/>
 
-Online demo: <https://autodrum.siweiyu.com/> (no install required; shared GPU so speed may vary, audio/video uploads only, results auto-deleted after 1 hour)
+🚀 Online demo: <https://autodrum.siweiyu.com/> (no install required; shared GPU so speed may vary, audio/video uploads only, results auto-deleted after 1 hour)
 
 ## Example Scores
 
