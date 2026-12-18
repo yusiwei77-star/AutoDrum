@@ -154,16 +154,27 @@ Run `autodrum --help` for all options.
 
 PDF, PNG, and MuseScore files require MuseScore 4, which will be downloaded automatically if not found locally.
 
+## Revising Scores
+
+If an automatic transcription has minor errors or you want to refine the layout, click **Revise score** on a completed job in `autodrum-web` to open the built-in score editor with live MuseScore re-engraving:
+
+![AutoDrum Score Revision Editor](images/revise_en.png)
+
+- **Playback & navigation**: Switch between **Full mix** and **Drums** at `0.5× / 0.75× / 1×` speed. Playback highlights the current beat and active drums in real time; **double-click anywhere on the score** to start playing from that beat, and use zoom controls or **Overview** to inspect the full page layout.
+- **Note editing**: Switch between `16th / Triplet / 32nd` grids, then click a beat—or **click and drag to box-select multiple hits**—and use the top drum strip to toggle drums, **Flam**, or **Clear**. Edits re-engrave automatically with full **Undo / Redo** support.
+  - Shortcuts: `Space` play/pause, `← / →` step by grid, `Shift + ← / →` jump between hits, `1–9 / 0` toggle drums, `F` flam, `Delete` clear, `Ctrl/Cmd + Z` undo.
+- **Layout & header**: Click the dashed boxes at the top of page 1 to edit the **title and byline**. Edit the **dashed number box on the right of any line** to change how many bars appear on that line (`Enter` updates only that line while keeping subsequent breaks; `Shift + Enter` reflows following lines to 4 bars per line), or click **Auto breaks** to restore automatic line breaks.
+- **Re-export**: Click **Export** in the top-right corner and choose any combination of **Reading** (PDF / PNG), **Editing** (MuseScore / MusicXML), **Arranging** (MIDI), or **Development** (JSON) to generate your updated local files.
+
+If you would like to help improve AutoDrum's recognition models, you can also opt in to upload a contribution package when exporting—see [How to Contribute](#how-to-contribute) below.
+
 ## How to Contribute
 
-Besides opening issues or pull requests, you can also contribute **manually corrected drum transcriptions** through the Web UI to help make AutoDrum's recognition models more accurate:
+Besides opening issues or pull requests, you can also share **manually corrected drum transcriptions** when exporting from the score editor to help make AutoDrum's recognition models more accurate:
 
-1. After transcribing a song in `autodrum-web`, click **Revise score** on the completed job to open the score editor.
+After revising a score in the editor, click **Export** in the top-right corner, check **Also upload contribution to improve AutoDrum (online)** (and optionally **I confirm all bars have been reviewed and corrected**), optionally enter a **name or GitHub handle** for credit, then click **Export** to save your local files and upload the contribution package in one step.
 
-   ![AutoDrum Score Revision Editor](images/revise_en.png)
-
-2. Listen against either the full mix or the isolated drum track (with variable playback speed and `16th / Triplet / 32nd` grids). Click positions on the score—or click and drag to box-select multiple hits—and edit drums in the top strip (`← / →` to step, `1–9 / 0` to toggle drums, `F` for flam).
-3. When finished, click **Export** in the top-right corner, check **Also upload contribution to improve AutoDrum (online)** (and optionally **I confirm all bars have been reviewed and corrected**), optionally enter a **name or GitHub handle** for credit, then click **Export** to save your local files and upload the contribution package in one step.
+<img src="images/export_en.png" width="480" alt="AutoDrum Export and Contribute Dialog">
 
 Notes:
 
