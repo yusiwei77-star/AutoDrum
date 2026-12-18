@@ -390,7 +390,7 @@ def _build_beat_templates(
     s16_pen = 0.015 if sw_mode in ('SW8', 'SW16') else 0.0
     states = [
         _BeatTemplate('S16', s16, s16, 120, s16_pen),
-        _BeatTemplate('T8', t8, t8, 160, 0.025),
+        _BeatTemplate('T8', t8, t8, 160, 0.020),
         _BeatTemplate('S32', s32, s32, 60, 0.075),
         _BeatTemplate('T16', t16, t16, 80, 0.070),
     ]
@@ -422,7 +422,7 @@ def _assign_beat_clusters(
     st: _BeatTemplate,
     bm: _BeatMeta,
     mpt: float,
-    ndb: tuple[_OnsetCluster, float] | None,
+    next_beat_cls: Sequence[tuple[_OnsetCluster, float]],
     cfg: QuantizeConfig,
     *,
     exclude_end: bool = False,
@@ -446,26 +446,38 @@ def _assign_beat_clusters(
             over_ms = raw_err_ms - 65.0
             excess = (over_ms * over_ms) / 2500.0 if over_ms > 0.0 else 0.0
             cost = ((raw_err_ms + met_ms) / 500.0 + excess) * cl.weight
-            if j == m_n - 1 and pts[j] == bm.unit and ndb is not None:
-                n_cl, n_rt = ndb
-                dt_b_ms = (bm.unit + n_rt - rt_loc) * mpt
-                shared = cl.labels & n_cl.labels
-                if shared:
-                    if dt_b_ms >= cfg.collision_sep_ms:
-                        iso_bnd = k == k_n - 1 and all(
-                            (rt_loc - b_cls[o][1]) > 160.0
-                            for o in range(k)
-                            if (b_cls[o][0].labels & shared)
-                        )
-                        is_fl = (
-                            cfg.annotate_flam
-                            and iso_bnd
-                            and dt_b_ms <= dp_fcap
-                            and (flam_elig is None or bool(shared & flam_elig))
-                        )
-                        if not is_fl:
-                            cost += cfg.collision_penalty
-                elif dt_b_ms >= cfg.cross_label_collision_sep_ms:
+            if j == m_n - 1 and pts[j] == bm.unit and next_beat_cls:
+                add_same = False
+                add_cross = False
+                for n_pos, (n_cl, n_rt) in enumerate(next_beat_cls):
+                    if n_rt > 75.0:
+                        break
+                    dt_b_ms = (bm.unit + n_rt - rt_loc) * mpt
+                    shared = cl.labels & n_cl.labels
+                    if shared:
+                        if dt_b_ms >= cfg.collision_sep_ms:
+                            iso_bnd = (
+                                k == k_n - 1
+                                and n_pos == 0
+                                and all(
+                                    (rt_loc - b_cls[o][1]) > 160.0
+                                    for o in range(k)
+                                    if (b_cls[o][0].labels & shared)
+                                )
+                            )
+                            is_fl = (
+                                cfg.annotate_flam
+                                and iso_bnd
+                                and cfg.flam_min_ms <= dt_b_ms <= dp_fcap
+                                and (flam_elig is None or bool(shared & flam_elig))
+                            )
+                            if not is_fl:
+                                add_same = True
+                    elif dt_b_ms >= cfg.cross_label_collision_sep_ms:
+                        add_cross = True
+                if add_same:
+                    cost += cfg.collision_penalty
+                elif add_cross:
                     cost += cfg.cross_label_collision_penalty
             node[k][j] = cost
 
@@ -499,7 +511,7 @@ def _assign_beat_clusters(
                                 cfg.annotate_flam
                                 and iso_pair
                                 and (s_pts[j] % 240 == 0)
-                                and dt_ms <= dp_fcap
+                                and cfg.flam_min_ms <= dt_ms <= dp_fcap
                                 and (flam_elig is None or bool(shared & flam_elig))
                             )
                             if not is_fl:
@@ -656,27 +668,13 @@ def quantize_song(
         b_cls.sort(key=lambda item: item[1])
 
     m_beats = len(beats_meta)
-    next_db: list[tuple[_OnsetCluster, float] | None] = []
-    for t_idx in range(m_beats):
-        cand = (
-            beat_buckets[t_idx + 1][0]
-            if (t_idx + 1 < m_beats and beat_buckets[t_idx + 1])
-            else None
-        )
-        if cand is not None:
-            n_rt = cand[1]
-            nxt_mpt = bar_ms_per_tick[beats_meta[t_idx + 1].bar_idx]
-            if not (n_rt <= 30.0 or (n_rt <= 60.0 and n_rt * nxt_mpt <= 35.0)):
-                cand = None
-        next_db.append(cand)
-
     cached_assign: dict[tuple[int, str], tuple[float, list[int]]] = {
         (t_idx, st.name): _assign_beat_clusters(
             beat_buckets[t_idx],
             st,
             bm,
             bar_ms_per_tick[bm.bar_idx],
-            next_db[t_idx],
+            beat_buckets[t_idx + 1] if t_idx + 1 < m_beats else (),
             cfg,
             exclude_end=(
                 t_idx == m_beats - 1
@@ -730,7 +728,7 @@ def quantize_song(
                         elif name in FINE_SUBDIVISION_STATES or pname in FINE_SUBDIVISION_STATES:
                             trans = 0.04
                         elif name == 'T8' or pname == 'T8':
-                            trans = 0.06
+                            trans = 0.04
                         elif sw_mode in ('SW8', 'SW16') and (
                             (name == sw_mode and pname == 'S16')
                             or (pname == sw_mode and name == 'S16')
@@ -822,11 +820,16 @@ def quantize_song(
                 grp = grouped[(tk, lbl)]
                 primary = max(grp, key=lambda e: (float(e.confidence), -float(e.time_seconds)))
                 has_flam = False
+                fl_lo_ms = max(1e-3, float(cfg.flam_min_ms))
                 if cfg.annotate_flam and len(grp) > 1:
                     t_ref = float(primary.time_seconds)
                     has_flam = any(
-                        1e-3 < abs(float(e.time_seconds) - t_ref) * 1000.0 < cfg.flam_window_ms
+                        (
+                            (dt_ms >= fl_lo_ms if cfg.flam_min_ms > 0.0 else dt_ms > 1e-3)
+                            and dt_ms < cfg.flam_window_ms
+                        )
                         for e in grp
+                        for dt_ms in (abs(float(e.time_seconds) - t_ref) * 1000.0,)
                     )
                 if has_flam:
                     flam_total += 1
@@ -918,19 +921,28 @@ def _collapse_isolated_32nd_flams(
 
         bar1, idx1, ev1 = hand_ticks[t1][0]
         bar2, idx2, ev2 = hand_ticks[t2][0]
-        if bar1 != bar2 or ev1.label != ev2.label or ev1.label not in eligible:
+        same_bar = bar1 == bar2
+        cross_bar_ok = (bar2 == bar1 + 1) and (ev2.bar_tick == 0)
+        if not (same_bar or cross_bar_ok) or ev1.label != ev2.label or ev1.label not in eligible:
             continue
-        if ev1.flam or ev2.flam or (bar1, idx1) in drop or (bar1, idx1) in promote:
+        if (
+            ev1.flam
+            or ev2.flam
+            or (bar1, idx1) in drop
+            or (bar1, idx1) in promote
+            or (bar2, idx2) in drop
+            or (bar2, idx2) in promote
+        ):
             continue
         if ev1.source_time_seconds is None or ev2.source_time_seconds is None:
             continue
-        a1 = ev1.bar_tick % 240 == 0
+        a1 = same_bar and (ev1.bar_tick % 240 == 0)
         a2 = ev2.bar_tick % 240 == 0
         if not (a1 or a2):
             continue
         anchor_tick = t1 if a1 else t2
 
-        bar = bars[bar1]
+        bar = bars[bar1 if a1 else bar2]
         bar_dur_ms = (float(bar.end_seconds) - float(bar.start_seconds)) * 1000.0
         ms_per_tick = (
             bar_dur_ms / float(bar.duration_ticks)
@@ -938,7 +950,10 @@ def _collapse_isolated_32nd_flams(
             else 0.0
         )
         dt_ms = (float(ev2.source_time_seconds) - float(ev1.source_time_seconds)) * 1000.0
-        if not (0.0 < dt_ms <= min(cfg.flam_window_ms, cfg.isolated_flam_max_ms)):
+        flam_lo = float(cfg.flam_min_ms)
+        hi_ms = min(cfg.flam_window_ms, cfg.isolated_flam_max_ms)
+        lo_ok = (dt_ms >= flam_lo) if flam_lo > 0.0 else (dt_ms > 0.0)
+        if not (lo_ok and dt_ms <= hi_ms):
             continue
         if dt_ticks == 120 and (
             ms_per_tick <= 0.0
@@ -1046,11 +1061,12 @@ def _collapse_isolated_32nd_flams(
             ):
                 continue
 
-        anchor = ev1 if a1 else ev2
-        anchor_idx = idx1 if a1 else idx2
-        drop_idx = idx2 if a1 else idx1
+        if a1:
+            anchor, anchor_key, drop_key = ev1, (bar1, idx1), (bar2, idx2)
+        else:
+            anchor, anchor_key, drop_key = ev2, (bar2, idx2), (bar1, idx1)
         main = ev2 if ev2.confidence >= ev1.confidence else ev1
-        promote[(bar1, anchor_idx)] = replace(
+        promote[anchor_key] = replace(
             anchor,
             confidence=main.confidence,
             velocity=main.velocity,
@@ -1058,15 +1074,16 @@ def _collapse_isolated_32nd_flams(
             event_id=main.event_id,
             flam=True,
         )
-        drop.add((bar1, drop_idx))
+        drop.add(drop_key)
         collapsed_to[t2 if a1 else t1] = anchor_tick
 
     if not drop:
         return bars
 
+    touched = {b for b, _ in drop} | {b for b, _ in promote}
     out_bars: list[QuantizedBar] = []
     for bar_idx, bar in enumerate(bars):
-        if not any(b == bar_idx for b, _ in drop):
+        if bar_idx not in touched:
             out_bars.append(bar)
             continue
         new_events: list[QuantizedEvent] = []
@@ -1345,6 +1362,7 @@ def _try_accelerated_quantize(
         cfg.cross_label_collision_penalty,
         cfg.ioi_regularization_weight,
         cfg.flam_window_ms,
+        cfg.flam_min_ms,
         cfg.eb_weight,
         cfg.eb_smoothing,
         cfg.max_debias_ms,

@@ -220,8 +220,9 @@ def test_optional_toggles_metrical_eb_flam_and_boundary_anticipation() -> None:
     # 1) metrical_hierarchy_prior break-tie test at 179.5 ticks (60.5t from 240, 59.5t from 120)
     bar1 = [BarSpan(0.0, 2.0, 4, 4, 0)]
     t_mid = 179.5 / 1920.0 * 2.0
+    t_anchor = 360.0 / 1920.0 * 2.0
     res_met_on = quantize_song(
-        [Event(t_mid, 'C4')],
+        [Event(t_mid, 'C4'), Event(t_anchor, 'G4')],
         bar1,
         QuantizeConfig(
             debias_quarter_offset=False,
@@ -231,7 +232,7 @@ def test_optional_toggles_metrical_eb_flam_and_boundary_anticipation() -> None:
         ),
     )
     res_met_off = quantize_song(
-        [Event(t_mid, 'C4')],
+        [Event(t_mid, 'C4'), Event(t_anchor, 'G4')],
         bar1,
         QuantizeConfig(
             debias_quarter_offset=False,
@@ -243,8 +244,9 @@ def test_optional_toggles_metrical_eb_flam_and_boundary_anticipation() -> None:
     assert res_met_on.playback_bars[0].events[0].bar_tick == 240
     assert res_met_off.playback_bars[0].events[0].bar_tick == 120
 
-    # 2) Flam annotation (<25 ms duplicate same-label hits collapsed onto 1 quantized event)
-    flam_events = [Event(0.0, 'D3', confidence=0.6), Event(0.014, 'D3', confidence=0.9)]
+    # 2) Flam annotation (>=20 ms and <58 ms duplicate same-label hits collapsed onto 1 flam event;
+    # <20 ms micro-double collapses cleanly without false flam flag)
+    flam_events = [Event(0.0, 'D3', confidence=0.6), Event(0.028, 'D3', confidence=0.9)]
     res_flam_on = quantize_song(
         flam_events, bar1, QuantizeConfig(debias_quarter_offset=False, annotate_flam=True)
     )
@@ -260,6 +262,14 @@ def test_optional_toggles_metrical_eb_flam_and_boundary_anticipation() -> None:
         res_flam_on.playback_bars[0].events[0].bar_tick
         == res_flam_off.playback_bars[0].events[0].bar_tick
     )
+    res_submin_flam = quantize_song(
+        [Event(0.0, 'D3', confidence=0.6), Event(0.014, 'D3', confidence=0.9)],
+        bar1,
+        QuantizeConfig(debias_quarter_offset=False, annotate_flam=True),
+    )
+    assert len(res_submin_flam.playback_bars[0].events) == 1
+    assert res_submin_flam.playback_bars[0].events[0].flam is False
+    assert res_submin_flam.diagnostics.flam_count == 0
 
     # 3) Beat anticipation across bar boundary and final-bar clamping
     bars2 = _uniform_bars(2, bar_sec=2.0)
@@ -451,20 +461,20 @@ def test_flam_physical_label_and_exclusivity_constraints(monkeypatch: pytest.Mon
     events = [
         # Beat 0: solo snare flam -> kept
         Event(0.0, 'snare', 0.95),
-        Event(0.014, 'snare', 0.70),
+        Event(0.028, 'snare', 0.70),
         # Beat 1: kick + snare both have double hits -> snare kept, kick cleared
         Event(0.5, 'kick', 0.95),
-        Event(0.514, 'kick', 0.70),
+        Event(0.528, 'kick', 0.70),
         Event(0.5, 'snare', 0.95),
-        Event(0.514, 'snare', 0.70),
+        Event(0.528, 'snare', 0.70),
         # Beat 2: hihat_open + snare both have double hits -> four-hand conflict -> both cleared
         Event(1.0, 'hihat_open', 0.95),
-        Event(1.014, 'hihat_open', 0.70),
+        Event(1.028, 'hihat_open', 0.70),
         Event(1.0, 'snare', 0.95),
-        Event(1.014, 'snare', 0.70),
+        Event(1.028, 'snare', 0.70),
         # Beat 3: solo hihat_closed double hit -> ineligible instrument -> cleared
         Event(1.5, 'hihat_closed', 0.95),
-        Event(1.514, 'hihat_closed', 0.70),
+        Event(1.528, 'hihat_closed', 0.70),
     ]
     cfg = QuantizeConfig(
         debias_quarter_offset=False,
@@ -1351,3 +1361,107 @@ def test_downbeat_occupancy_anticipation_chain_and_large_error_hinge_across_back
         for ev in res_sw8.playback_bars[5].events
         if ev.label == 'kick' and ev.bar_tick < 480
     ] == [240]
+
+
+def test_multicluster_boundary_crossbar_flam_min_ms_and_t8_calibration_across_backends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rhythmquant._numba import has_numba_kernels
+
+    backends = ['python', 'native']
+    if has_numba_kernels():
+        backends.append('numba')
+
+    def _check_backends(
+        events: list[Event],
+        bars: list[BarSpan],
+        cfg: QuantizeConfig,
+    ) -> QuantizeResult:
+        ref_doc = None
+        ref_res = None
+        for backend in backends:
+            monkeypatch.setenv('RHYTHMQUANT_BACKEND', backend)
+            assert get_rhythmquant_backend() == backend
+            res = quantize_song(events, bars, cfg)
+            doc = res.to_dict()
+            if ref_doc is None:
+                ref_doc = doc
+                ref_res = res
+            else:
+                assert doc == ref_doc
+        assert ref_res is not None
+        return ref_res
+
+    base_cfg = QuantizeConfig(
+        debias_quarter_offset=False,
+        detect_swing8=False,
+        detect_swing16=False,
+        flam_eligible_labels=frozenset({'snare', 'tom_high_or_mid', 'tom_floor'}),
+        flam_exclusive_labels=frozenset(
+            {'snare', 'tom_high_or_mid', 'tom_floor', 'hihat_closed'}
+        ),
+    )
+
+    # 1) Multi-cluster beat-boundary next_db scan (<=75t, no 35ms truncation):
+    # Bar 0 (1.536s, mpt=0.8ms/tick): Beat 0 ends with snare at 425t; Beat 1 has kick at 480t (0t)
+    # and snare at 536t (56t, 44.8ms > 35ms, <=75t). Multi-cluster scan catches the same-label snare
+    # at 56t and keeps 425t snare at tick 360 instead of colliding onto beat 1 downbeat (480).
+    bars_bnd = [BarSpan(0.0, 1.536, 4, 4, 0)]
+    bt = 1.536 / 1920.0
+    events_bnd = [
+        Event(425.0 * bt, 'snare', 0.95),
+        Event(480.0 * bt, 'kick', 0.95),
+        Event(536.0 * bt, 'snare', 0.95),
+    ]
+    res_bnd = _check_backends(events_bnd, bars_bnd, base_cfg)
+    assert [(ev.bar_tick, ev.label) for ev in res_bnd.score_bars[0].events] == [
+        (360, 'snare'),
+        (480, 'kick'),
+        (480, 'snare'),
+    ]
+
+    # 2) Cross-bar isolated 32nd collapse onto bar 1 downbeat (flam=True) + 15ms < 20ms rejection
+    bars_cb = _uniform_bars(3, bar_sec=1.0)  # mpt=0.52083ms/tick, 60t=31.25ms
+    events_cb = [
+        Event(0.0, 'kick', 0.95),
+        # Cross-bar isolated pair: bar 0 (1862t -> 1860t) and bar 1 downbeat (1.000s, dt=30.2ms)
+        Event(1.0 - 0.0302, 'snare', 0.90),
+        Event(1.0, 'snare', 0.97),
+        # Bar 2 beat 0: 15ms micro-double < flam_min_ms (20ms) -> collapsed with flam=False
+        Event(2.0, 'snare', 0.90),
+        Event(2.015, 'snare', 0.97),
+    ]
+    res_cb = _check_backends(events_cb, bars_cb, base_cfg)
+    assert [(ev.bar_tick, ev.label, ev.flam) for ev in res_cb.score_bars[0].events] == [
+        (0, 'kick', False),
+    ]
+    assert [(ev.bar_tick, ev.label, ev.flam) for ev in res_cb.score_bars[1].events] == [
+        (0, 'snare', True),
+    ]
+    assert [(ev.bar_tick, ev.label, ev.flam) for ev in res_cb.score_bars[2].events] == [
+        (0, 'snare', False),
+    ]
+
+    # 3) T8 transition calibration accepts an isolated clean triplet beat amidst S16 beats
+    bars_t8 = [BarSpan(0.0, 2.0, 4, 4, 0)]
+    t_b = 0.5
+    events_t8 = [
+        Event(0.0, 'snare', 0.95),
+        Event(t_b, 'snare', 0.95),
+        Event(2 * t_b, 'snare', 0.95),
+        Event(2 * t_b + t_b / 3.0, 'snare', 0.95),
+        Event(2 * t_b + 2.0 * t_b / 3.0, 'snare', 0.95),
+        Event(3 * t_b, 'snare', 0.95),
+        Event(3 * t_b + 0.25, 'snare', 0.95),
+    ]
+    res_t8 = _check_backends(events_t8, bars_t8, base_cfg)
+    assert res_t8.playback_bars[0].beat_states == ('S16', 'S16', 'T8', 'S16')
+    assert [ev.bar_tick for ev in res_t8.score_bars[0].events] == [
+        0,
+        480,
+        960,
+        1120,
+        1280,
+        1440,
+        1680,
+    ]

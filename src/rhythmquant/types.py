@@ -117,6 +117,7 @@ class QuantizeConfig:
     cross_label_collision_penalty: float = 0.22
     ioi_regularization_weight: float = 0.20
     flam_window_ms: float = 58.0
+    flam_min_ms: float = 20.0
     isolated_flam_max_ms: float = 65.0
     flam_min_hand_neighbor_ms: float = 120.0
     eb_weight: float = 0.015

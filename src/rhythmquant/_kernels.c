@@ -242,7 +242,7 @@ static void rq_fill_template_pts(RqTemplate *tpl, int state_id, int mgrp, int b_
             memcpy(tpl->pb_pts, t8, sizeof(t8));
             memcpy(tpl->sc_pts, t8, sizeof(t8));
             tpl->min_step_ticks = 160;
-            tpl->base_penalty = 0.025;
+            tpl->base_penalty = 0.020;
         } else if (state_id == ST_S32) {
             tpl->n_pts = 9;
             memcpy(tpl->pb_pts, s32, sizeof(s32));
@@ -565,6 +565,7 @@ static int rq_render_dedup(
     const double *ev_confs,
     int annotate_flam,
     double flam_window_ms,
+    double flam_min_ms,
     int *out_bar_idx,
     int *out_bar_tick,
     int *out_ev_idx,
@@ -606,9 +607,11 @@ static int rq_render_dedup(
         }
         uint8_t is_flam = 0;
         if (annotate_flam && (j - i) > 1) {
+            double fl_lo_ms = flam_min_ms > 1e-3 ? flam_min_ms : 1e-3;
             for (int k = i; k < j; ++k) {
                 double dt_ms = fabs(ev_times[sorted[k].orig_ev_idx] - best_t) * 1000.0;
-                if (dt_ms > 1e-3 && dt_ms < flam_window_ms) {
+                int lo_ok = (flam_min_ms > 0.0) ? (dt_ms >= fl_lo_ms) : (dt_ms > 1e-3);
+                if (lo_ok && dt_ms < flam_window_ms) {
                     is_flam = 1;
                     break;
                 }
@@ -654,6 +657,7 @@ RQ_EXPORT int quantize_song_core_c(
     double cross_label_collision_penalty,
     double ioi_regularization_weight,
     double flam_window_ms,
+    double flam_min_ms,
     double eb_weight,
     double eb_smoothing,
     double max_debias_ms,
@@ -838,8 +842,6 @@ RQ_EXPORT int quantize_song_core_c(
     int *bucket_off = (int *)malloc((size_t)(total_beats + 1) * sizeof(int));
     double *first_in_beat = (double *)malloc((size_t)total_beats * sizeof(double));
     double *last_in_beat = (double *)malloc((size_t)total_beats * sizeof(double));
-    int *next_db_cl = (int *)malloc((size_t)total_beats * sizeof(int));
-    double *next_db_rt = (double *)malloc((size_t)total_beats * sizeof(double));
     double *assign_cost = (double *)malloc((size_t)total_beats * 5U * sizeof(double));
     int *cl_dst_beat = n_clusters > 0 ? (int *)malloc((size_t)n_clusters * sizeof(int)) : NULL;
     double *cl_rt_loc = n_clusters > 0 ? (double *)malloc((size_t)n_clusters * sizeof(double)) : NULL;
@@ -847,13 +849,13 @@ RQ_EXPORT int quantize_song_core_c(
     int *assign_sidx = n_clusters > 0 ? (int *)malloc((size_t)n_clusters * 5U * sizeof(int)) : NULL;
     int *back = (int *)malloc((size_t)total_beats * 5U * sizeof(int));
     int *choices = (int *)malloc((size_t)total_beats * sizeof(int));
-    if (!beats || !bucket_cnt || !bucket_off || !first_in_beat || !last_in_beat || !next_db_cl || !next_db_rt ||
+    if (!beats || !bucket_cnt || !bucket_off || !first_in_beat || !last_in_beat ||
         !assign_cost || !back || !choices ||
         (n_clusters > 0 && (!cl_dst_beat || !cl_rt_loc || !bucket_cl || !assign_sidx))) {
         free(bar_durs); free(bar_mpt); free(bar_n_beats); free(bar_beat_base);
         free(mapped); free(clusters); free(cluster_evs);
         free(beats); free(bucket_cnt); free(bucket_off);
-        free(first_in_beat); free(last_in_beat); free(next_db_cl); free(next_db_rt); free(assign_cost);
+        free(first_in_beat); free(last_in_beat); free(assign_cost);
         free(cl_dst_beat); free(cl_rt_loc); free(bucket_cl); free(assign_sidx);
         free(back); free(choices);
         return -1;
@@ -862,8 +864,6 @@ RQ_EXPORT int quantize_song_core_c(
     for (int t = 0; t < total_beats; ++t) {
         first_in_beat[t] = -1.0;
         last_in_beat[t] = -1.0;
-        next_db_cl[t] = -1;
-        next_db_rt[t] = 0.0;
     }
 
     for (int bi = 0; bi < n_bars; ++bi) {
@@ -992,19 +992,6 @@ RQ_EXPORT int quantize_song_core_c(
             bucket_cl[j + 1] = key;
         }
     }
-    for (int t = 0; t + 1 < total_beats; ++t) {
-        int nb0 = bucket_off[t + 1];
-        int nb1 = bucket_off[t + 2];
-        if (nb1 > nb0) {
-            int nci = bucket_cl[nb0];
-            double n_rt = cl_rt_loc[nci];
-            double nxt_mpt = bar_mpt[beats[t + 1].bar_idx];
-            if (n_rt <= 30.0 || (n_rt <= 60.0 && n_rt * nxt_mpt <= 35.0)) {
-                next_db_cl[t] = nci;
-                next_db_rt[t] = n_rt;
-            }
-        }
-    }
 
     /* Precompute within-beat monotonic IOI-aware DP assignments */
     double *wb_node = max_cls_b > 0 ? (double *)malloc((size_t)max_cls_b * RQ_MAX_PTS * sizeof(double)) : NULL;
@@ -1015,7 +1002,7 @@ RQ_EXPORT int quantize_song_core_c(
         free(bar_durs); free(bar_mpt); free(bar_n_beats); free(bar_beat_base);
         free(mapped); free(clusters); free(cluster_evs);
         free(beats); free(bucket_cnt); free(bucket_off);
-        free(first_in_beat); free(last_in_beat); free(next_db_cl); free(next_db_rt); free(assign_cost);
+        free(first_in_beat); free(last_in_beat); free(assign_cost);
         free(cl_dst_beat); free(cl_rt_loc); free(bucket_cl); free(assign_sidx);
         free(back); free(choices);
         return -1;
@@ -1027,8 +1014,6 @@ RQ_EXPORT int quantize_song_core_c(
         int b1 = bucket_off[t + 1];
         int k_n = b1 - b0;
         double mpt = bar_mpt[bm->bar_idx];
-        int ndb_ci = next_db_cl[t];
-        double ndb_loc = next_db_rt[t];
         double dp_fcap = flam_window_ms;
         if (mpt > 0.0 && 0.90 * 60.0 * mpt < dp_fcap) {
             dp_fcap = 0.90 * 60.0 * mpt;
@@ -1054,29 +1039,41 @@ RQ_EXPORT int quantize_song_core_c(
                     double over_ms = raw_err_ms - 65.0;
                     double excess = over_ms > 0.0 ? (over_ms * over_ms) / 2500.0 : 0.0;
                     double c = ((raw_err_ms + met_ms) / 500.0 + excess) * w;
-                    if (j == m_n - 1 && st->pb_pts[j] == bm->unit && ndb_ci >= 0) {
-                        double dt_b_ms = ((double)bm->unit + ndb_loc - rt_loc) * mpt;
-                        if (rq_clusters_share_label(&clusters[ci], &clusters[ndb_ci], cluster_evs, ev_label_ids, n_labels)) {
-                            if (dt_b_ms >= collision_sep_ms) {
-                                int iso_bnd = (k == k_n - 1);
-                                if (iso_bnd) {
-                                    for (int o = 0; o < k; ++o) {
-                                        int co = bucket_cl[b0 + o];
-                                        if (rq_cluster_intersects_shared(&clusters[co], &clusters[ci], &clusters[ndb_ci], cluster_evs, ev_label_ids, n_labels)) {
-                                            if ((rt_loc - cl_rt_loc[co]) <= 160.0) {
-                                                iso_bnd = 0;
-                                                break;
+                    if (j == m_n - 1 && st->pb_pts[j] == bm->unit && t + 1 < total_beats) {
+                        int nb0 = bucket_off[t + 1];
+                        int nb1 = bucket_off[t + 2];
+                        int add_same = 0;
+                        int add_cross = 0;
+                        for (int n_pos = nb0; n_pos < nb1; ++n_pos) {
+                            int nci = bucket_cl[n_pos];
+                            double n_loc = cl_rt_loc[nci];
+                            if (n_loc > 75.0) break;
+                            double dt_b_ms = ((double)bm->unit + n_loc - rt_loc) * mpt;
+                            if (rq_clusters_share_label(&clusters[ci], &clusters[nci], cluster_evs, ev_label_ids, n_labels)) {
+                                if (dt_b_ms >= collision_sep_ms) {
+                                    int iso_bnd = (k == k_n - 1) && (n_pos == nb0);
+                                    if (iso_bnd) {
+                                        for (int o = 0; o < k; ++o) {
+                                            int co = bucket_cl[b0 + o];
+                                            if (rq_cluster_intersects_shared(&clusters[co], &clusters[ci], &clusters[nci], cluster_evs, ev_label_ids, n_labels)) {
+                                                if ((rt_loc - cl_rt_loc[co]) <= 160.0) {
+                                                    iso_bnd = 0;
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
+                                    int is_fl = annotate_flam && iso_bnd && (dt_b_ms <= dp_fcap) &&
+                                                (dt_b_ms >= flam_min_ms) &&
+                                                rq_shared_has_flam_eligible(&clusters[ci], &clusters[nci], cluster_evs, ev_label_ids, label_flam_eligible, n_labels);
+                                    if (!is_fl) add_same = 1;
                                 }
-                                int is_fl = annotate_flam && iso_bnd && (dt_b_ms <= dp_fcap) &&
-                                            rq_shared_has_flam_eligible(&clusters[ci], &clusters[ndb_ci], cluster_evs, ev_label_ids, label_flam_eligible, n_labels);
-                                if (!is_fl) c += collision_penalty;
+                            } else if (dt_b_ms >= cross_label_collision_sep_ms) {
+                                add_cross = 1;
                             }
-                        } else if (dt_b_ms >= cross_label_collision_sep_ms) {
-                            c += cross_label_collision_penalty;
                         }
+                        if (add_same) c += collision_penalty;
+                        else if (add_cross) c += cross_label_collision_penalty;
                     }
                     wb_node[k * RQ_MAX_PTS + j] = c;
                 }
@@ -1118,7 +1115,7 @@ RQ_EXPORT int quantize_song_core_c(
                             if (shared) {
                                 if (dt_ms >= collision_sep_ms) {
                                     int is_fl = annotate_flam && iso_pair && ((st->sc_pts[j] % 240) == 0) &&
-                                                (dt_ms <= dp_fcap) && shared_elig;
+                                                (dt_ms <= dp_fcap) && (dt_ms >= flam_min_ms) && shared_elig;
                                     if (!is_fl) val += collision_penalty;
                                 }
                             } else if (dt_ms >= cross_label_collision_sep_ms) {
@@ -1197,7 +1194,7 @@ RQ_EXPORT int quantize_song_core_c(
                         } else if (rq_is_fine_state(name) || rq_is_fine_state(pname)) {
                             trans = 0.04;
                         } else if (name == ST_T8 || pname == ST_T8) {
-                            trans = 0.06;
+                            trans = 0.04;
                         } else if (sw_mode == 1 && ((name == ST_SW16 && pname == ST_S16) || (pname == ST_SW16 && name == ST_S16))) {
                             trans = 0.06;
                         } else if (sw_mode == 2 && ((name == ST_SW8 && pname == ST_S16) || (pname == ST_SW8 && name == ST_S16))) {
@@ -1272,7 +1269,7 @@ RQ_EXPORT int quantize_song_core_c(
         free(bar_durs); free(bar_mpt); free(bar_n_beats); free(bar_beat_base);
         free(mapped); free(clusters); free(cluster_evs);
         free(beats); free(bucket_cnt); free(bucket_off);
-        free(first_in_beat); free(last_in_beat); free(next_db_cl); free(next_db_rt); free(assign_cost);
+        free(first_in_beat); free(last_in_beat); free(assign_cost);
         free(cl_dst_beat); free(cl_rt_loc); free(bucket_cl); free(assign_sidx);
         free(back); free(choices);
         return -1;
@@ -1326,7 +1323,7 @@ RQ_EXPORT int quantize_song_core_c(
     }
 
     int flam_pb = 0, flam_sc = 0;
-    int n_pb = rq_render_dedup(pb_raw, raw_cur, ev_times, ev_confs, annotate_flam, flam_window_ms,
+    int n_pb = rq_render_dedup(pb_raw, raw_cur, ev_times, ev_confs, annotate_flam, flam_window_ms, flam_min_ms,
                                out_pb_bar_idx, out_pb_bar_tick, out_pb_ev_idx, out_pb_flam, &flam_pb);
     int n_sc;
     if (sw_mode == 0) {
@@ -1338,7 +1335,7 @@ RQ_EXPORT int quantize_song_core_c(
             memcpy(out_sc_flam, out_pb_flam, (size_t)n_pb * sizeof(uint8_t));
         }
     } else {
-        n_sc = rq_render_dedup(sc_raw, raw_cur, ev_times, ev_confs, annotate_flam, flam_window_ms,
+        n_sc = rq_render_dedup(sc_raw, raw_cur, ev_times, ev_confs, annotate_flam, flam_window_ms, flam_min_ms,
                                out_sc_bar_idx, out_sc_bar_tick, out_sc_ev_idx, out_sc_flam, &flam_sc);
     }
     (void)flam_sc;
@@ -1347,7 +1344,7 @@ RQ_EXPORT int quantize_song_core_c(
     free(bar_durs); free(bar_mpt); free(bar_n_beats); free(bar_beat_base);
     free(mapped); free(clusters); free(cluster_evs);
     free(beats); free(bucket_cnt); free(bucket_off);
-    free(first_in_beat); free(last_in_beat); free(next_db_cl); free(next_db_rt); free(assign_cost);
+    free(first_in_beat); free(last_in_beat); free(assign_cost);
     free(cl_dst_beat); free(cl_rt_loc); free(bucket_cl); free(assign_sidx);
     free(back); free(choices);
 

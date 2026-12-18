@@ -57,6 +57,7 @@ def _ensure_kernel() -> Any:
             cross_label_collision_penalty: float,
             ioi_regularization_weight: float,
             flam_window_ms: float,
+            flam_min_ms: float,
             eb_weight: float,
             eb_smoothing: float,
             max_debias_ms: float,
@@ -703,7 +704,7 @@ def _ensure_kernel() -> Any:
                                     st_pb_pts[t, si, j] = t8_pts[j]
                                     st_sc_pts[t, si, j] = t8_pts[j]
                                 st_min_step[t, si] = 160
-                                st_base_pen[t, si] = 0.025
+                                st_base_pen[t, si] = 0.020
                             elif si == 2:
                                 sid = st_s32
                                 n_p = 9
@@ -846,19 +847,6 @@ def _ensure_kernel() -> Any:
                         jj -= 1
                     bucket_cl[jj + 1] = key
 
-            next_db_cl = np.full(total_beats, -1, dtype=np.int32)
-            next_db_rt = np.zeros(total_beats, dtype=np.float64)
-            for t in range(total_beats - 1):
-                nb0 = bucket_off[t + 1]
-                nb1 = bucket_off[t + 2]
-                if nb1 > nb0:
-                    nci = bucket_cl[nb0]
-                    n_rt = cl_rt_loc[nci]
-                    nxt_mpt = bar_mpt[b_bar_idx[t + 1]]
-                    if n_rt <= 30.0 or (n_rt <= 60.0 and n_rt * nxt_mpt <= 35.0):
-                        next_db_cl[t] = nci
-                        next_db_rt[t] = n_rt
-
             # Precompute within-beat monotonic IOI-aware DP assignments
             assign_cost = np.zeros((total_beats, 5), dtype=np.float64)
             assign_sidx = np.empty((n_cl_cap, 5), dtype=np.int32)
@@ -877,8 +865,6 @@ def _ensure_kernel() -> Any:
                 mpt = bar_mpt[bi]
                 unit_t = b_unit[t]
                 n_st = b_n_states[t]
-                ndb_ci = next_db_cl[t]
-                ndb_loc = next_db_rt[t]
                 dp_fcap = flam_window_ms
                 if mpt > 0.0 and 0.90 * 60.0 * mpt < dp_fcap:
                     dp_fcap = 0.90 * 60.0 * mpt
@@ -901,89 +887,107 @@ def _ensure_kernel() -> Any:
                             over_ms = raw_err_ms - 65.0
                             excess = (over_ms * over_ms) / 2500.0 if over_ms > 0.0 else 0.0
                             c = ((raw_err_ms + met_ms) / 500.0 + excess) * w
-                            if j == m_n - 1 and st_pb_pts[t, si, j] == unit_t and ndb_ci >= 0:
-                                dt_b_ms = (float(unit_t) + ndb_loc - rt_loc) * mpt
-                                if n_labels <= 64:
-                                    b_shared = (cl_lmask[ci] & cl_lmask[ndb_ci]) != u64_zero
-                                else:
-                                    b_shared = False
-                                    sa = cl_ev_start[ci]
-                                    sb = cl_ev_start[ndb_ci]
-                                    for ia in range(cl_ev_count[ci]):
-                                        la = ev_label_ids[cluster_evs[sa + ia]]
-                                        for ib in range(cl_ev_count[ndb_ci]):
-                                            if la == ev_label_ids[cluster_evs[sb + ib]]:
-                                                b_shared = True
+                            if (
+                                j == m_n - 1
+                                and st_pb_pts[t, si, j] == unit_t
+                                and t + 1 < total_beats
+                            ):
+                                nb0 = bucket_off[t + 1]
+                                nb1 = bucket_off[t + 2]
+                                add_same = False
+                                add_cross = False
+                                for n_pos in range(nb0, nb1):
+                                    nci = bucket_cl[n_pos]
+                                    n_loc = cl_rt_loc[nci]
+                                    if n_loc > 75.0:
+                                        break
+                                    dt_b_ms = (float(unit_t) + n_loc - rt_loc) * mpt
+                                    if n_labels <= 64:
+                                        b_shared = (cl_lmask[ci] & cl_lmask[nci]) != u64_zero
+                                    else:
+                                        b_shared = False
+                                        sa = cl_ev_start[ci]
+                                        sb = cl_ev_start[nci]
+                                        for ia in range(cl_ev_count[ci]):
+                                            la = ev_label_ids[cluster_evs[sa + ia]]
+                                            for ib in range(cl_ev_count[nci]):
+                                                if la == ev_label_ids[cluster_evs[sb + ib]]:
+                                                    b_shared = True
+                                                    break
+                                            if b_shared:
                                                 break
-                                        if b_shared:
-                                            break
-                                if b_shared:
-                                    if dt_b_ms >= collision_sep_ms:
-                                        if n_labels <= 64:
-                                            b_elig = (cl_fmask[ci] & cl_fmask[ndb_ci]) != u64_zero
-                                        else:
-                                            b_elig = False
-                                            sa = cl_ev_start[ci]
-                                            sb = cl_ev_start[ndb_ci]
-                                            for ia in range(cl_ev_count[ci]):
-                                                la = int(ev_label_ids[cluster_evs[sa + ia]])
-                                                if label_flam_eligible[la] == 0:
-                                                    continue
-                                                for ib in range(cl_ev_count[ndb_ci]):
-                                                    cid_b = ev_label_ids[cluster_evs[sb + ib]]
-                                                    if la == int(cid_b):
-                                                        b_elig = True
-                                                        break
-                                                if b_elig:
-                                                    break
-                                        iso_bnd = k == k_n - 1
-                                        if iso_bnd:
-                                            for o in range(k):
-                                                co = bucket_cl[b0 + o]
-                                                if n_labels <= 64:
-                                                    hit = (
-                                                        cl_lmask[co]
-                                                        & cl_lmask[ci]
-                                                        & cl_lmask[ndb_ci]
-                                                    ) != u64_zero
-                                                else:
-                                                    hit = False
-                                                    s1 = cl_ev_start[ci]
-                                                    s2 = cl_ev_start[ndb_ci]
-                                                    s3 = cl_ev_start[co]
-                                                    for i1 in range(cl_ev_count[ci]):
-                                                        la = ev_label_ids[cluster_evs[s1 + i1]]
-                                                        in2 = False
-                                                        for i2 in range(cl_ev_count[ndb_ci]):
-                                                            cid2 = ev_label_ids[
-                                                                cluster_evs[s2 + i2]
-                                                            ]
-                                                            if la == cid2:
-                                                                in2 = True
-                                                                break
-                                                        if not in2:
-                                                            continue
-                                                        for i3 in range(cl_ev_count[co]):
-                                                            cid3 = ev_label_ids[
-                                                                cluster_evs[s3 + i3]
-                                                            ]
-                                                            if la == cid3:
-                                                                hit = True
-                                                                break
-                                                        if hit:
+                                    if b_shared:
+                                        if dt_b_ms >= collision_sep_ms:
+                                            if n_labels <= 64:
+                                                b_elig = (cl_fmask[ci] & cl_fmask[nci]) != u64_zero
+                                            else:
+                                                b_elig = False
+                                                sa = cl_ev_start[ci]
+                                                sb = cl_ev_start[nci]
+                                                for ia in range(cl_ev_count[ci]):
+                                                    la = int(ev_label_ids[cluster_evs[sa + ia]])
+                                                    if label_flam_eligible[la] == 0:
+                                                        continue
+                                                    for ib in range(cl_ev_count[nci]):
+                                                        cid_b = ev_label_ids[cluster_evs[sb + ib]]
+                                                        if la == int(cid_b):
+                                                            b_elig = True
                                                             break
-                                                if hit and (rt_loc - cl_rt_loc[co]) <= 160.0:
-                                                    iso_bnd = False
-                                                    break
-                                        is_fl = (
-                                            annotate_flam
-                                            and iso_bnd
-                                            and (dt_b_ms <= dp_fcap)
-                                            and b_elig
-                                        )
-                                        if not is_fl:
-                                            c += collision_penalty
-                                elif dt_b_ms >= cross_label_collision_sep_ms:
+                                                    if b_elig:
+                                                        break
+                                            iso_bnd = (k == k_n - 1) and (n_pos == nb0)
+                                            if iso_bnd:
+                                                for o in range(k):
+                                                    co = bucket_cl[b0 + o]
+                                                    if n_labels <= 64:
+                                                        hit = (
+                                                            cl_lmask[co]
+                                                            & cl_lmask[ci]
+                                                            & cl_lmask[nci]
+                                                        ) != u64_zero
+                                                    else:
+                                                        hit = False
+                                                        s1 = cl_ev_start[ci]
+                                                        s2 = cl_ev_start[nci]
+                                                        s3 = cl_ev_start[co]
+                                                        for i1 in range(cl_ev_count[ci]):
+                                                            la = ev_label_ids[cluster_evs[s1 + i1]]
+                                                            in2 = False
+                                                            for i2 in range(cl_ev_count[nci]):
+                                                                cid2 = ev_label_ids[
+                                                                    cluster_evs[s2 + i2]
+                                                                ]
+                                                                if la == cid2:
+                                                                    in2 = True
+                                                                    break
+                                                            if not in2:
+                                                                continue
+                                                            for i3 in range(cl_ev_count[co]):
+                                                                cid3 = ev_label_ids[
+                                                                    cluster_evs[s3 + i3]
+                                                                ]
+                                                                if la == cid3:
+                                                                    hit = True
+                                                                    break
+                                                            if hit:
+                                                                break
+                                                    if hit and (rt_loc - cl_rt_loc[co]) <= 160.0:
+                                                        iso_bnd = False
+                                                        break
+                                            is_fl = (
+                                                annotate_flam
+                                                and iso_bnd
+                                                and (dt_b_ms <= dp_fcap)
+                                                and (dt_b_ms >= flam_min_ms)
+                                                and b_elig
+                                            )
+                                            if not is_fl:
+                                                add_same = True
+                                    elif dt_b_ms >= cross_label_collision_sep_ms:
+                                        add_cross = True
+                                if add_same:
+                                    c += collision_penalty
+                                elif add_cross:
                                     c += cross_label_collision_penalty
                             wb_node[k, j] = c
 
@@ -1078,6 +1082,7 @@ def _ensure_kernel() -> Any:
                                                 and iso_pair
                                                 and (st_sc_pts[t, si, j] % 240 == 0)
                                                 and dt_ms <= dp_fcap
+                                                and dt_ms >= flam_min_ms
                                                 and shared_elig
                                             )
                                             if not is_fl:
@@ -1182,7 +1187,7 @@ def _ensure_kernel() -> Any:
                                 ):
                                     trans = 0.04
                                 elif sid == st_t8 or psid == st_t8:
-                                    trans = 0.06
+                                    trans = 0.04
                                 elif sw_mode == 1 and (
                                     (sid == st_sw16 and psid == st_s16)
                                     or (psid == st_sw16 and sid == st_s16)
@@ -1448,11 +1453,13 @@ def _ensure_kernel() -> Any:
                                 best_t = tk_s
                         is_flam = np.uint8(0)
                         if annotate_flam and (rj - ri) > 1:
+                            fl_lo_ms = flam_min_ms if flam_min_ms > 1e-3 else 1e-3
                             for rk in range(ri, rj):
                                 dt_ms = (
                                     math.fabs(ev_times[r_orig[ord_buf[rk]]] - best_t) * 1000.0
                                 )
-                                if 1e-3 < dt_ms < flam_window_ms:
+                                lo_ok = dt_ms >= fl_lo_ms if flam_min_ms > 0.0 else dt_ms > 1e-3
+                                if lo_ok and dt_ms < flam_window_ms:
                                     is_flam = np.uint8(1)
                                     break
                         if is_flam != 0:
@@ -1534,6 +1541,7 @@ def warmup_numba() -> bool:
             0.22,
             0.20,
             48.0,
+            20.0,
             0.15,
             2.0,
             28.0,
@@ -1571,6 +1579,7 @@ def numba_quantize_song_core(
     cross_label_collision_penalty: float,
     ioi_regularization_weight: float,
     flam_window_ms: float,
+    flam_min_ms: float,
     eb_weight: float,
     eb_smoothing: float,
     max_debias_ms: float,
@@ -1633,6 +1642,7 @@ def numba_quantize_song_core(
         float(cross_label_collision_penalty),
         float(ioi_regularization_weight),
         float(flam_window_ms),
+        float(flam_min_ms),
         float(eb_weight),
         float(eb_smoothing),
         float(max_debias_ms),
