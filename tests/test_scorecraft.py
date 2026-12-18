@@ -1232,7 +1232,7 @@ def test_adaptive_system_breaks_and_large_multirest(tmp_path: Path) -> None:
 
     dense_32 = tuple(
         ScoreNote(t, 'snare' if i % 4 else 'hihat_closed')
-        for i, t in enumerate([*range(0, 1920, 120), 60, 180])
+        for i, t in enumerate([*range(0, 1920, 120), 60, 180, 300, 420, 540])
     )
     bars_ultra = [ScoreBar(i + 1, i * 1920, 1920, 4, 4, dense_32) for i in range(6)]
     xml_ultra = tmp_path / 'adaptive_ultra.musicxml'
@@ -3005,7 +3005,7 @@ def test_mixed_open_closed_hihat_chorus_starts_on_new_system_and_keeps_four_bar_
         for m in root.findall('./part/measure')
         if any(p.attrib.get('new-system') == 'yes' for p in m.findall('print'))
     ]
-    assert breaks == ['4', '6', '10']
+    assert breaks == ['6', '10']
 
     # Occasional (<40%) open hi-hat accents inside a closed hi-hat groove stay in closed ostinato.
     base_hhc = (0, 240, 360, 480, 600, 720, 960, 1200, 1440, 1680)
@@ -3209,10 +3209,10 @@ def test_systems_need_lock_protects_five_cell_systems_above_sixty() -> None:
 
     assert _systems_need_lock(5, {}, set(), [12.5, 12.75, 12.75, 12.75, 12.75]) is True
     assert _systems_need_lock(5, {}, set(), [9.5, 9.5, 10.75, 11.5, 21.55]) is True
-    assert _systems_need_lock(5, {}, set(), [10.5, 11.5, 10.5, 12.5, 13.5]) is True
-    assert _systems_need_lock(5, {}, set(), [10.0, 11.5, 11.5, 11.5, 11.5]) is False
+    assert _systems_need_lock(5, {}, set(), [10.5, 11.0, 11.0, 11.0, 11.0]) is True
+    assert _systems_need_lock(5, {}, set(), [10.0, 10.5, 11.0, 11.0, 10.5]) is False
     assert _systems_need_lock(6, {}, set(), [9.5, 9.5, 9.5, 9.5, 9.5, 7.5]) is True
-    assert _systems_need_lock(6, {}, set(), [8.0, 8.0, 8.0, 8.0, 8.0, 6.0]) is False
+    assert _systems_need_lock(6, {}, set(), [6.5, 6.5, 7.0, 7.0, 7.0, 7.0]) is False
     assert _systems_need_lock(4, {}, set(), [16.25, 16.25, 16.25, 16.25]) is False
     assert _systems_need_lock(4, {}, set(), [16.75, 16.75, 16.75, 16.75]) is True
 
@@ -4196,6 +4196,11 @@ def test_lock_mscz_systems_handles_multirests_trailing_bar_and_fallback(tmp_path
     assert [
         (lk.findtext('startMeasure'), lk.findtext('endMeasure')) for lk in locks
     ] == [('S1_A', 'S1_B'), ('S2_A', 'S2_B')]
+    assert [
+        m.findtext('stretch')
+        for m in mod_root.findall('.//Staff/Measure')
+        if m.find('multiMeasureRest') is not None
+    ] == ['9', '9']
 
     # 2. Legacy MuseScore (<4.4) without eid: inserts nobreak between visual cells, never inside MR.
     mscx_legacy = """<?xml version="1.0" encoding="UTF-8"?>
@@ -4224,6 +4229,315 @@ def test_lock_mscz_systems_handles_multirests_trailing_bar_and_fallback(tmp_path
         for m in real_ms
     ]
     assert nobreaks == [[], ['nobreak'], ['line'], []]
+
+
+def test_sparse_multirest_balancing_and_musescore_rendering(tmp_path: Path) -> None:
+    from scorecraft.render import (
+        _balance_mscz_sparse_multirests,
+        _musicxml_has_sparse_multirest_system,
+    )
+
+    def _write_musicxml(name: str, body: str) -> Path:
+        p = tmp_path / name
+        p.write_text(f'<score-partwise version="4.0"><part id="P1">{body}</part></score-partwise>')
+        return p
+
+    # Non-last [1 content + 3-bar MMR] -> True
+    xml_1_mmr = _write_musicxml(
+        'one_mmr.musicxml',
+        '<measure number="1"><print new-system="yes"/></measure>'
+        '<measure number="2"><attributes><measure-style><multiple-rest>3</multiple-rest>'
+        '</measure-style></attributes></measure>'
+        '<measure number="3"/><measure number="4"/>'
+        '<measure number="5"><print new-system="yes"/></measure>',
+    )
+    assert _musicxml_has_sparse_multirest_system(xml_1_mmr) is True
+
+    # Non-last [2 content + 2-bar MMR] -> True
+    xml_2_mmr = _write_musicxml(
+        'two_mmr.musicxml',
+        '<measure number="1"/><measure number="2"/>'
+        '<measure number="3"><attributes><measure-style><multiple-rest>2</multiple-rest>'
+        '</measure-style></attributes></measure><measure number="4"/>'
+        '<measure number="5"><print new-system="yes"/></measure>',
+    )
+    assert _musicxml_has_sparse_multirest_system(xml_2_mmr) is True
+
+    # Last system [1 content + 3-bar MMR], solo MMR, or 4-cell MMR row -> False
+    xml_ignored = _write_musicxml(
+        'ignored.musicxml',
+        '<measure number="1"><attributes><measure-style><multiple-rest>4</multiple-rest>'
+        '</measure-style></attributes></measure><measure number="2"/><measure number="3"/><measure number="4"/>'
+        '<measure number="5"><print new-system="yes"/></measure>'
+        '<measure number="6"/><measure number="7"/>'
+        '<measure number="8"><attributes><measure-style><multiple-rest>2</multiple-rest>'
+        '</measure-style></attributes></measure><measure number="9"/>'
+        '<measure number="10"><print new-system="yes"/></measure>'
+        '<measure number="11"><attributes><measure-style><multiple-rest>2</multiple-rest>'
+        '</measure-style></attributes></measure><measure number="12"/>',
+    )
+    assert _musicxml_has_sparse_multirest_system(xml_ignored) is False
+
+    # _balance_mscz_sparse_multirests applies stretch only to non-last sparse MMR systems & locks only those
+    mscz_path = tmp_path / 'balance.mscz'
+    mscx = """<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.70">
+  <Score>
+    <Staff>
+      <Measure><eid>S0_A</eid><voice/></Measure>
+      <Measure><eid>S0_M1</eid><voice/></Measure>
+      <Measure len="8/4"><multiMeasureRest>2</multiMeasureRest><eid>W0</eid>
+        <LayoutBreak><subtype>line</subtype></LayoutBreak><voice/></Measure>
+      <Measure><eid>S0_B</eid><LayoutBreak><subtype>line</subtype></LayoutBreak><voice/></Measure>
+      <Measure><eid>S1_A</eid><voice/></Measure>
+      <Measure><eid>S1_B</eid><voice/></Measure>
+      <Measure><eid>S1_M1</eid><voice/></Measure>
+      <Measure len="12/4"><multiMeasureRest>3</multiMeasureRest><eid>W1</eid>
+        <LayoutBreak><subtype>line</subtype></LayoutBreak><voice/></Measure>
+      <Measure><eid>S1_M2</eid><voice/></Measure>
+      <Measure><eid>S1_C</eid><LayoutBreak><subtype>line</subtype></LayoutBreak><voice/></Measure>
+      <Measure><eid>S2_A</eid><voice/></Measure>
+      <Measure><eid>S2_B</eid><voice/></Measure>
+      <Measure><eid>S2_C</eid><voice/></Measure>
+      <Measure><eid>S2_M1</eid><voice/></Measure>
+      <Measure len="8/4"><multiMeasureRest>2</multiMeasureRest><eid>W2</eid>
+        <LayoutBreak><subtype>line</subtype></LayoutBreak><voice/></Measure>
+      <Measure><eid>S2_D</eid><LayoutBreak><subtype>line</subtype></LayoutBreak><voice/></Measure>
+      <Measure><eid>S3_A</eid><voice/></Measure>
+      <Measure><eid>S3_M1</eid><voice/></Measure>
+      <Measure len="8/4"><multiMeasureRest>2</multiMeasureRest><eid>W3</eid><voice/></Measure>
+      <Measure><eid>S3_B</eid><voice/></Measure>
+    </Staff>
+  </Score>
+</museScore>"""
+    with zipfile.ZipFile(mscz_path, 'w') as zf:
+        zf.writestr('score.mscx', mscx.encode('utf-8'))
+    assert _balance_mscz_sparse_multirests(mscz_path) is True
+    with zipfile.ZipFile(mscz_path, 'r') as zf:
+        bal_root = ET.fromstring(zf.read('score.mscx'))
+    stretches = [
+        (m.findtext('eid'), m.findtext('stretch'))
+        for m in bal_root.findall('.//Staff/Measure')
+        if m.find('multiMeasureRest') is not None
+    ]
+    assert stretches == [('W0', '9'), ('W1', '3'), ('W2', None), ('W3', None)]
+    assert [
+        (lk.findtext('startMeasure'), lk.findtext('endMeasure'))
+        for lk in bal_root.findall('.//SystemLocks/systemLock')
+    ] == [('S0_A', 'S0_B'), ('S1_A', 'S1_C')]
+
+    if find_musescore() is None:
+        return
+
+    groove_notes = tuple(
+        [ScoreNote(t, 'hihat_closed') for t in range(0, 1920, 240)]
+        + [ScoreNote(0, 'kick'), ScoreNote(960, 'kick'), ScoreNote(480, 'snare'), ScoreNote(1440, 'snare')]
+    )
+    sparse_hit = (ScoreNote(0, 'crash'), ScoreNote(0, 'kick'), ScoreNote(960, 'snare'))
+    bars = [
+        ScoreBar(1, 0, 1920, 4, 4, groove_notes),
+        ScoreBar(2, 1920, 1920, 4, 4, groove_notes),
+        ScoreBar(3, 3840, 1920, 4, 4, groove_notes),
+        ScoreBar(4, 5760, 1920, 4, 4, groove_notes),
+        ScoreBar(5, 7680, 1920, 4, 4, sparse_hit),
+        ScoreBar(6, 9600, 1920, 4, 4, ()),
+        ScoreBar(7, 11520, 1920, 4, 4, ()),
+        ScoreBar(8, 13440, 1920, 4, 4, ()),
+        ScoreBar(9, 15360, 1920, 4, 4, groove_notes),
+        ScoreBar(10, 17280, 1920, 4, 4, groove_notes),
+        ScoreBar(11, 19200, 1920, 4, 4, groove_notes),
+        ScoreBar(12, 21120, 1920, 4, 4, groove_notes),
+    ]
+    real_xml = tmp_path / 'real_sparse_mmr.musicxml'
+    build_musicxml(
+        real_xml,
+        bars,
+        metadata=ScoreMetadata(title='Sparse MMR', bpm=108.0),
+        profile=EXTENDED_PERCUSSION_KIT,
+        config=EngraveConfig(system_breaks=(4, 8)),
+    )
+    rep = render_with_musescore(
+        real_xml,
+        tmp_path / 'out_sparse_mmr',
+        formats=('mpos',),
+        export_thumbnail=False,
+        allow_download=False,
+        lock_system_breaks=False,
+    )
+    assert rep.available and 'mpos' in rep.outputs
+    els = ET.parse(rep.outputs['mpos']).getroot().findall('./elements/element')
+    assert len(els) == 10
+    assert abs(float(els[4].attrib['y']) - float(els[5].attrib['y'])) < 50.0
+    w_bar = float(els[4].attrib['sx'])
+    w_mmr = float(els[5].attrib['sx'])
+    assert w_bar / (w_bar + w_mmr) < 0.40
+
+
+def test_short_last_system_fill_limit_and_stretch_balancing(tmp_path: Path) -> None:
+    from scorecraft.render import (
+        _musescore_style_xml,
+        _rewrite_mscz_systems,
+    )
+
+    assert '<lastSystemFillLimit>0.9</lastSystemFillLimit>' in _musescore_style_xml(
+        True, last_system_fill_limit=0.9
+    )
+    assert 'lastSystemFillLimit' not in _musescore_style_xml(True)
+
+    # 1. Multi-system with 3 visual cells on last system (MMR + 2 content bars):
+    #    content measures get <stretch>1.3</stretch>, MMR measures stay untouched, last row locked.
+    mscz_3 = tmp_path / 'short_last_3.mscz'
+    mscx_3 = """<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.70">
+  <Score>
+    <Staff>
+      <Measure><eid>S0_A</eid><voice/></Measure>
+      <Measure><eid>S0_B</eid><LayoutBreak><subtype>line</subtype></LayoutBreak><voice/></Measure>
+      <Measure><eid>S1_M1</eid><voice/></Measure>
+      <Measure len="8/4"><multiMeasureRest>2</multiMeasureRest><eid>W1</eid><voice/></Measure>
+      <Measure><eid>S1_M2</eid><voice/></Measure>
+      <Measure><eid>S1_B</eid><voice/></Measure>
+      <Measure><eid>S1_C</eid><voice/></Measure>
+    </Staff>
+  </Score>
+</museScore>"""
+    with zipfile.ZipFile(mscz_3, 'w') as zf:
+        zf.writestr('score.mscx', mscx_3.encode('utf-8'))
+    assert (
+        _rewrite_mscz_systems(
+            mscz_3, lock_all=False, balance_sparse_mmr=False, balance_short_last=True
+        )
+        is True
+    )
+    with zipfile.ZipFile(mscz_3, 'r') as zf:
+        root_3 = ET.fromstring(zf.read('score.mscx'))
+    stretches_3 = {
+        m.findtext('eid'): m.findtext('stretch') for m in root_3.findall('.//Staff/Measure')
+    }
+    assert stretches_3['S1_M1'] is None
+    assert stretches_3['S1_M2'] is None
+    assert stretches_3['W1'] is None
+    assert stretches_3['S1_B'] == '1.3'
+    assert stretches_3['S1_C'] == '1.3'
+    assert [
+        (lk.findtext('startMeasure'), lk.findtext('endMeasure'))
+        for lk in root_3.findall('.//SystemLocks/systemLock')
+    ] == [('S1_M1', 'S1_C')]
+
+    # 2. Multi-system with 1 visual cell on last system: stretched without SystemLocks.
+    mscz_1 = tmp_path / 'short_last_1.mscz'
+    mscx_1 = """<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.70">
+  <Score>
+    <Staff>
+      <Measure><eid>S0_A</eid><voice/></Measure>
+      <Measure><eid>S0_B</eid><LayoutBreak><subtype>line</subtype></LayoutBreak><voice/></Measure>
+      <Measure><eid>S1_ONLY</eid><voice/></Measure>
+    </Staff>
+  </Score>
+</museScore>"""
+    with zipfile.ZipFile(mscz_1, 'w') as zf:
+        zf.writestr('score.mscx', mscx_1.encode('utf-8'))
+    assert (
+        _rewrite_mscz_systems(
+            mscz_1, lock_all=False, balance_sparse_mmr=False, balance_short_last=True
+        )
+        is True
+    )
+    with zipfile.ZipFile(mscz_1, 'r') as zf:
+        root_1 = ET.fromstring(zf.read('score.mscx'))
+    assert root_1.findall('.//SystemLocks/systemLock') == []
+    stretches_1 = {
+        m.findtext('eid'): m.findtext('stretch') for m in root_1.findall('.//Staff/Measure')
+    }
+    assert stretches_1['S1_ONLY'] == '1.3'
+
+    # 3. Multi-system with 4 visual cells on last system: left completely untouched.
+    mscz_4 = tmp_path / 'last_4.mscz'
+    mscx_4 = """<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.70">
+  <Score>
+    <Staff>
+      <Measure><eid>S0_A</eid><LayoutBreak><subtype>line</subtype></LayoutBreak><voice/></Measure>
+      <Measure><eid>S1_A</eid><voice/></Measure>
+      <Measure><eid>S1_B</eid><voice/></Measure>
+      <Measure><eid>S1_C</eid><voice/></Measure>
+      <Measure><eid>S1_D</eid><voice/></Measure>
+    </Staff>
+  </Score>
+</museScore>"""
+    with zipfile.ZipFile(mscz_4, 'w') as zf:
+        zf.writestr('score.mscx', mscx_4.encode('utf-8'))
+    assert (
+        _rewrite_mscz_systems(
+            mscz_4, lock_all=False, balance_sparse_mmr=False, balance_short_last=True
+        )
+        is True
+    )
+    with zipfile.ZipFile(mscz_4, 'r') as zf:
+        root_4 = ET.fromstring(zf.read('score.mscx'))
+    assert all(m.find('stretch') is None for m in root_4.findall('.//Staff/Measure'))
+    assert root_4.findall('.//SystemLocks/systemLock') == []
+
+    if find_musescore() is None:
+        return
+
+    groove_notes = tuple(
+        [ScoreNote(t, 'hihat_closed') for t in range(0, 1920, 240)]
+        + [ScoreNote(0, 'kick'), ScoreNote(960, 'kick'), ScoreNote(480, 'snare'), ScoreNote(1440, 'snare')]
+    )
+    sparse_notes = (
+        ScoreNote(0, 'crash'),
+        ScoreNote(0, 'kick'),
+        ScoreNote(960, 'snare'),
+    )
+
+    def _render_sys_ratios(n_tail: int, tail_notes: tuple[ScoreNote, ...]) -> list[tuple[int, float]]:
+        bars = [ScoreBar(i + 1, i * 1920, 1920, 4, 4, groove_notes) for i in range(4)] + [
+            ScoreBar(5 + i, (4 + i) * 1920, 1920, 4, 4, tail_notes) for i in range(n_tail)
+        ]
+        xml_path = tmp_path / f'tail_{n_tail}.musicxml'
+        build_musicxml(
+            xml_path,
+            bars,
+            metadata=ScoreMetadata(title=f'Tail {n_tail}', bpm=120.0),
+            profile=EXTENDED_PERCUSSION_KIT,
+            config=EngraveConfig(system_breaks=(4,)),
+        )
+        rep = render_with_musescore(
+            xml_path,
+            tmp_path / f'out_tail_{n_tail}',
+            formats=('mpos',),
+            export_thumbnail=False,
+            allow_download=False,
+            lock_system_breaks=False,
+        )
+        assert rep.available and 'mpos' in rep.outputs
+        els = ET.parse(rep.outputs['mpos']).getroot().findall('./elements/element')
+        rows: list[list[tuple[float, float]]] = []
+        last_y: float | None = None
+        for el in els:
+            x0 = float(el.attrib['x'])
+            y0 = float(el.attrib['y'])
+            w = float(el.attrib['sx'])
+            if last_y is None or abs(y0 - last_y) > 200.0:
+                rows.append([(x0, w)])
+            else:
+                rows[-1].append((x0, w))
+            last_y = y0
+        return [(len(r), max(x + w for x, w in r) - min(x for x, _ in r)) for r in rows]
+
+    ratios_2 = _render_sys_ratios(2, groove_notes)
+    assert len(ratios_2) == 2 and ratios_2[0][0] == 4 and ratios_2[1][0] == 2
+    assert 0.35 <= ratios_2[1][1] / ratios_2[0][1] <= 0.65
+
+    ratios_3 = _render_sys_ratios(3, groove_notes)
+    assert len(ratios_3) == 2 and ratios_3[0][0] == 4 and ratios_3[1][0] == 3
+    assert 0.50 <= ratios_3[1][1] / ratios_3[0][1] <= 0.80
+
+    ratios_4 = _render_sys_ratios(4, sparse_notes)
+    assert len(ratios_4) == 2 and ratios_4[0][0] == 4 and ratios_4[1][0] == 4
+    assert ratios_4[1][1] / ratios_4[0][1] >= 0.95
 
 
 def test_render_with_musescore_locks_dense_custom_system_breaks(tmp_path: Path) -> None:
@@ -4713,7 +5027,7 @@ def test_six_bar_phrase_with_bar4_turnaround_and_bar5_fill_prefers_four_two_over
         _outro(11),
         _outro(12),
     ]
-    assert compute_auto_system_breaks(bars) == [4, 6, 10]
+    assert compute_auto_system_breaks(bars) == [4, 9]
 
 
 def test_sparse_two_bar_alternating_groove_after_dense_bar_keeps_four_four_three() -> None:
@@ -4837,7 +5151,14 @@ def test_straight_16th_four_bar_phrase_with_brief_32nd_turnaround_fill_keeps_one
 
     bars_heavy = list(bars)
     bars_heavy[7] = _heavy_32nd_fill(7)
-    assert any(b in {5, 6, 7} for b in compute_auto_system_breaks(bars_heavy))
+    assert compute_auto_system_breaks(bars_heavy) == [4, 8]
+
+    bars_over_cap = [
+        *(_groove_8th(i) for i in range(4)),
+        *(_heavy_32nd_fill(i) for i in range(4, 8)),
+        *(_groove_8th(i) for i in range(8, 12)),
+    ]
+    assert any(b in {5, 6, 7} for b in compute_auto_system_breaks(bars_over_cap))
 
 
 def test_ride_groove_crash_accent_same_ostinato_fill_and_pickup_keep_four_bar_phrases() -> None:
@@ -4965,6 +5286,9 @@ def test_layout_abstractions_bar_width_config_and_prepare_parity() -> None:
     assert DEFAULT_LAYOUT_CONFIG.max_bars_per_system == 4
     assert DEFAULT_LAYOUT_CONFIG.max_system_width == 66.0
     assert DEFAULT_LAYOUT_CONFIG.locked_max_width_extra == pytest.approx(14.0)
+    assert DEFAULT_LAYOUT_CONFIG.locked_four_bar_hard_extra == pytest.approx(40.0)
+    assert DEFAULT_LAYOUT_CONFIG.locked_five_bar_hard_extra == pytest.approx(22.0)
+    assert DEFAULT_LAYOUT_CONFIG.locked_overwidth_penalty == pytest.approx(0.35)
     assert DEFAULT_LAYOUT_CONFIG.locked_six_bar_extra == pytest.approx(9.5)
     assert DEFAULT_LAYOUT_CONFIG.locked_seven_bar_extra == pytest.approx(6.0)
     assert DEFAULT_LAYOUT_CONFIG.mr_solo_cost == pytest.approx(1.8)
@@ -5053,6 +5377,9 @@ def test_p2_extended_half_rests_long_bar_width_layout_config_and_lock_fallback_w
         {'max_system_width': 0.0},
         {'five_cell_unlocked_margin': 66.0},
         {'locked_max_width_extra': -0.1},
+        {'locked_four_bar_hard_extra': -0.1},
+        {'locked_five_bar_hard_extra': -0.1},
+        {'locked_overwidth_penalty': -0.1},
         {'locked_six_bar_extra': -0.1},
         {'locked_seven_bar_extra': -0.1},
         {'mr_solo_cost': -0.1},
@@ -5859,7 +6186,7 @@ def test_locked_prelude_five_bar_cap_and_mr_cadence_pair_eight_bars() -> None:
     assert sorted(layout_fit.system_breaks) == [5, 9, 17]
     assert layout_fit.needs_lock is True
 
-    # Prelude width > 80.0 must break before bar 5 rather than packing 5 cells
+    # Prelude width in (80.0, 88.0] stays on 5 cells via soft crowding; > 88.0 must break before bar 5
     bars_wide = list(bars)
     bars_wide[1] = _s16_groove(1, extra_16ths=8, crash_b1=True)
     bars_wide[2] = _s16_groove(2, extra_16ths=8)
@@ -5867,8 +6194,21 @@ def test_locked_prelude_five_bar_cap_and_mr_cadence_pair_eight_bars() -> None:
     bars_wide[4] = _s16_groove(4, extra_16ths=8)
     layout_wide = prepare_score_layout(bars_wide)
     w_wide = sum(layout_wide.prepared[i].width.raw for i in range(5))
-    assert w_wide > 80.0
-    assert 5 not in layout_wide.system_breaks
+    assert 80.0 < w_wide <= 88.0
+    assert sorted(layout_wide.system_breaks) == [5, 9, 17]
+    assert layout_wide.needs_lock is True
+
+    bars_over = list(bars_wide)
+    for bi in range(1, 5):
+        extra32 = tuple(ScoreNote(t, 'snare') for t in (60, 180, 300, 420))
+        b = bars_wide[bi]
+        bars_over[bi] = ScoreBar(
+            b.bar_number, b.start_tick, b.duration_ticks, b.numerator, b.denominator, (*b.notes, *extra32)
+        )
+    layout_over = prepare_score_layout(bars_over)
+    w_over = sum(layout_over.prepared[i].width.raw for i in range(5))
+    assert w_over > 88.0
+    assert 5 not in layout_over.system_breaks
 
 
 def test_sec_cadence_five_bar_with_tuplet_fill_and_sparse_stop_fits_sixty_six() -> None:
@@ -8194,14 +8534,25 @@ def test_v8_multirest_standalone_pickup_and_sparse_pair_grouping() -> None:
             (ScoreNote(0, 'crash'), ScoreNote(0, 'kick')),
         )
 
-    # 1. Standalone MR17 followed by dense repeating 4-bar groove (> 80.0 together)
+    # 1. Standalone MR17 followed by dense repeating 4-bar groove (> 88.0 together)
     #    must stay standalone [17] rather than stealing bar 17 into MR17's system.
-    mr17_plus_dense = [*(_empty(i) for i in range(17)), _groove(17, crash_b1=True, extra=8)]
-    mr17_plus_dense.extend(_groove(i, extra=8) for i in range(18, 21))
+    def _dense32_groove(bar_idx: int, *, crash_b1: bool = False) -> ScoreBar:
+        b = _groove(bar_idx, crash_b1=crash_b1, extra=8)
+        return ScoreBar(
+            b.bar_number,
+            b.start_tick,
+            b.duration_ticks,
+            b.numerator,
+            b.denominator,
+            (*b.notes, ScoreNote(60, 'kick')),
+        )
+
+    mr17_plus_dense = [*(_empty(i) for i in range(17)), _dense32_groove(17, crash_b1=True)]
+    mr17_plus_dense.extend(_dense32_groove(i) for i in range(18, 21))
     assert compute_auto_system_breaks(mr17_plus_dense) == [17]
 
     # Same with interior MR4 & MR17 between wide 4-bar phrases -> [4, 21] / [4, 8].
-    wide_lead = [_groove(0, crash_b1=True, extra=8), *(_groove(i, extra=8) for i in range(1, 4))]
+    wide_lead = [_dense32_groove(0, crash_b1=True), *(_dense32_groove(i) for i in range(1, 4))]
     tail_groove = [_groove(0, cymbal='hihat_open', crash_b1=True)]
     tail_groove.extend(_groove(i, cymbal='hihat_open') for i in range(1, 4))
     assert compute_auto_system_breaks([*wide_lead, *(_empty(i) for i in range(4, 21)), *[
@@ -8387,4 +8738,92 @@ def test_v8_comfortable_five_six_bar_ties_and_phrasing_signals() -> None:
     assert bnds_c[4] > bnds_c[2]
     assert bnds_c[8] > bnds_c[6]
     assert compute_auto_system_breaks(cyc_bars) == [4, 8]
+
+
+def test_auto_breaks_soft_overwidth_crowding_and_hard_caps() -> None:
+    from scorecraft import DEFAULT_LAYOUT_CONFIG, LayoutConfig
+    from scorecraft.layout import prepare_score_layout
+
+    def _bar16(
+        bar_idx: int,
+        *,
+        crash_b1: bool = False,
+        cymbal: str = 'hihat_closed',
+        fast32_ticks: tuple[int, ...] = (),
+        extra16_count: int = 8,
+    ) -> ScoreBar:
+        notes: list[ScoreNote] = [
+            ScoreNote(0, 'crash' if crash_b1 else cymbal),
+            ScoreNote(0, 'kick'),
+            ScoreNote(960, 'kick'),
+            ScoreNote(480, 'snare'),
+            ScoreNote(1440, 'snare'),
+        ]
+        notes.extend(ScoreNote(t, cymbal) for t in range(240, 1920, 240))
+        extras16 = [120, 360, 600, 840, 1080, 1320, 1560, 1800][:extra16_count]
+        notes.extend(ScoreNote(t, cymbal) for t in extras16)
+        notes.extend(ScoreNote(t, 'snare') for t in fast32_ticks)
+        return ScoreBar(bar_idx + 1, bar_idx * 1920, 1920, 4, 4, tuple(notes))
+
+    # 1. Cohesive dense 4-bar phrase in (80.0, 106.0] stays 4 bars locked; > 106.0 splits.
+    fit4 = [_bar16(i, crash_b1=(i % 4 == 0), fast32_ticks=(60, 180)) for i in range(8)]
+    l_fit4 = prepare_score_layout(fit4)
+    w_fit4 = sum(l_fit4.prepared[i].width.raw for i in range(4))
+    assert 80.0 < w_fit4 <= 106.0
+    assert sorted(l_fit4.system_breaks) == [4]
+    assert l_fit4.needs_lock is True
+
+    over4 = [
+        _bar16(i, crash_b1=(i % 4 == 0), fast32_ticks=(60, 180, 300, 420, 540, 660, 780))
+        for i in range(8)
+    ]
+    l_over4 = prepare_score_layout(over4)
+    assert sum(l_over4.prepared[i].width.raw for i in range(4)) > 106.0
+    assert any(b in {1, 2, 3} for b in l_over4.system_breaks)
+
+    # 2. 5-cell span in (80.0, 88.0] stays 1 locked system; > 88.0 splits.
+    five_fit = [
+        ScoreBar(1, 0, 1920, 4, 4, ()),
+        _bar16(1, crash_b1=True, fast32_ticks=(60,)),
+        _bar16(2),
+        _bar16(3),
+        _bar16(4),
+        _bar16(5, crash_b1=True),
+        _bar16(6),
+        _bar16(7),
+        _bar16(8),
+    ]
+    l_five_fit = prepare_score_layout(five_fit)
+    w_five_fit = sum(l_five_fit.prepared[i].width.raw for i in range(5))
+    assert 80.0 < w_five_fit <= 88.0
+    assert sorted(l_five_fit.system_breaks) == [5]
+    assert l_five_fit.needs_lock is True
+
+    five_over = list(five_fit)
+    five_over[1] = _bar16(1, crash_b1=True, fast32_ticks=(60, 180, 300, 420))
+    five_over[2] = _bar16(2, fast32_ticks=(60, 180, 300, 420))
+    l_five_over = prepare_score_layout(five_over)
+    assert sum(l_five_over.prepared[i].width.raw for i in range(5)) > 88.0
+    assert 5 not in l_five_over.system_breaks
+
+    # 3. Custom locked_overwidth_penalty smoothly governs over-80 trade-off vs interior split.
+    contrast4 = [
+        _bar16(0, crash_b1=True, fast32_ticks=(60, 180, 300)),
+        _bar16(1, fast32_ticks=(60, 180, 300)),
+        _bar16(2, crash_b1=True, fast32_ticks=(60, 180, 300)),
+        _bar16(3, fast32_ticks=(60, 180, 300)),
+    ]
+    assert compute_auto_system_breaks(contrast4) == []
+    assert compute_auto_system_breaks(
+        contrast4, layout_config=LayoutConfig(locked_overwidth_penalty=1.0)
+    ) == [2]
+
+    # 4. 6-bar (75.5) and 7-bar (72.0) hard caps remain unchanged.
+    assert DEFAULT_LAYOUT_CONFIG.max_system_width + DEFAULT_LAYOUT_CONFIG.locked_six_bar_extra == pytest.approx(75.5)
+    assert DEFAULT_LAYOUT_CONFIG.max_system_width + DEFAULT_LAYOUT_CONFIG.locked_seven_bar_extra == pytest.approx(72.0)
+    six_over = [_bar16(i, crash_b1=(i == 0), extra16_count=2) for i in range(6)]
+    l_six = prepare_score_layout(six_over)
+    assert 75.5 < sum(item.width.raw for item in l_six.prepared) <= 80.0
+    assert l_six.system_breaks != set()
+
 

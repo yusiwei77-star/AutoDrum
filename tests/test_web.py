@@ -3165,6 +3165,111 @@ def test_render_revision_preview_locks_auto_layout_when_needs_lock(
     assert [r['count'] for r in st['render']['layout']['rows']] == [5, 4]
 
 
+def test_render_revision_preview_auto_overflow_locks_and_avoids_cache_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scorecraft.render as render_mod
+    from autodrum.web.revise import load_revision_state, save_revision_draft
+    from scorecraft.types import RenderReport
+
+    bars_raw = [
+        {
+            'bar_index': i,
+            'start_tick': i * 1920,
+            'duration_ticks': 1920,
+            'numerator': 4,
+            'denominator': 4,
+            'start_seconds': i * 2.0,
+            'end_seconds': (i + 1) * 2.0,
+            'events': [{'bar_tick': 0, 'label': 'kick', 'velocity': 100}],
+        }
+        for i in range(9)
+    ]
+
+    def _init_ws(name: str) -> Path:
+        ws = tmp_path / name
+        ws.mkdir()
+        raw_doc = {
+            'title': 'Auto Overflow',
+            'byline': '',
+            'bpm': 120.0,
+            'numerator': 4,
+            'denominator': 4,
+            'quantized': {'score_bars': bars_raw},
+            'revision_meta': {
+                'title': 'Auto Overflow',
+                'byline': '',
+                'bpm': 120.0,
+                'numerator': 4,
+                'denominator': 4,
+                'duration_seconds': 18.0,
+                'auto_system_breaks': [4],
+            },
+        }
+        (ws / 'raw_prediction.json').write_text(json.dumps(raw_doc), encoding='utf-8')
+        return ws
+
+    ws_auto = _init_ws('ws_auto')
+    ws_clean = _init_ws('ws_clean')
+    overflow_unlocked = {'enabled': True}
+    lock_calls: list[bool] = []
+
+    def fake_render(musicxml: Path, output_dir: Path, **kwargs: Any) -> RenderReport:
+        locked = bool(kwargs.get('lock_system_breaks', False))
+        lock_calls.append(locked)
+        out_dir = Path(output_dir)
+        stem = Path(musicxml).stem
+        svg1 = out_dir / f'{stem}-1.svg'
+        svg1.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" '
+            'viewBox="0 0 9921.26 14031.5"><g id="score"/></svg>',
+            encoding='utf-8',
+        )
+        mpos = out_dir / f'{stem}.mpos'
+        ys = (
+            [20000] * 4 + [40000] * 4 + [60000]
+            if (overflow_unlocked['enabled'] and not locked)
+            else [20000] * 4 + [40000] * 5
+        )
+        els = ''.join(
+            f'<element id="{i}" x="{10000 + sum(1 for y0 in ys[:i] if y0 == ys[i]) * 15000}" '
+            f'y="{ys[i]}" sx="14000" sy="3600" page="0"/>'
+            for i in range(9)
+        )
+        evs = ''.join(f'<event elid="{i}" position="{i * 2000}"/>' for i in range(9))
+        mpos.write_text(f'<score><elements>{els}</elements><events>{evs}</events></score>')
+        spos = out_dir / f'{stem}.spos'
+        spos.write_text(
+            '<score><elements>'
+            '<element id="0" x="12000" y="20000" sx="300" sy="3600" page="0"/>'
+            '</elements><events><event elid="0" position="0"/></events></score>'
+        )
+        return RenderReport(
+            available=True,
+            outputs={'svg': str(svg1), 'mpos': str(mpos), 'spos': str(spos)},
+            pages={'svg': (str(svg1),)},
+        )
+
+    monkeypatch.setattr(render_mod, 'render_with_musescore', fake_render)
+
+    # 1. Auto layout (system_breaks=None, auto_needs_lock=False) retries locked when unlocked overflows
+    st_auto = load_revision_state(ws_auto, {'id': 'auto_ovf', 'name': 'Auto Overflow'})
+    assert lock_calls == [False, True]
+    assert [r['count'] for r in st_auto['render']['layout']['rows']] == [4, 5]
+
+    # 2. Explicit [4] hits locked cache from identical XML bytes; unlocked clean render uses a distinct version
+    lock_calls.clear()
+    save_revision_draft(ws_auto, {'system_breaks': [4], 'bars': st_auto['bars']})
+    st_explicit = load_revision_state(ws_auto, {'id': 'auto_ovf', 'name': 'Auto Overflow'})
+    assert lock_calls == []
+    assert st_explicit['render']['version'] == st_auto['render']['version']
+
+    overflow_unlocked['enabled'] = False
+    st_clean = load_revision_state(ws_clean, {'id': 'clean_ovf', 'name': 'Clean'})
+    assert lock_calls == [False]
+    assert st_clean['render']['version'] != st_auto['render']['version']
+
+
 def test_hosted_donate_qr_footer_and_isolation(
     serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

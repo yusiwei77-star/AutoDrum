@@ -1681,6 +1681,29 @@ def _prune_preview_cache(preview_root: Path, keep_version: str, max_keep: int = 
         shutil.rmtree(old, ignore_errors=True)
 
 
+def _musicxml_system_breaks(xml_bytes: bytes) -> list[int]:
+    """Extract sorted 0-based system-start bar indices declared in serialized MusicXML."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return []
+    breaks: list[int] = []
+    for measure in root.findall('./part/measure'):
+        pr = measure.find('print')
+        if pr is None or (
+            pr.attrib.get('new-system') != 'yes' and pr.attrib.get('new-page') != 'yes'
+        ):
+            continue
+        raw_num = (measure.attrib.get('number') or '').strip()
+        try:
+            idx = int(raw_num) - 1
+        except ValueError:
+            continue
+        if idx > 0:
+            breaks.append(idx)
+    return sorted(set(breaks))
+
+
 def _layout_matches_system_breaks(
     layout: dict[str, Any], system_breaks: Sequence[int]
 ) -> bool:
@@ -1728,21 +1751,13 @@ def render_revision_preview(
         profile=EXTENDED_PERCUSSION_KIT,
         config=cfg,
     )
-    auto_lock = system_breaks is None and auto_needs_lock
-    cache_tag = b'\n--svg-preview-locked--' if auto_lock else b'\n--svg-preview--'
-    version = hashlib.sha256(xml_bytes + cache_tag).hexdigest()[:16]
+    expected_breaks = _musicxml_system_breaks(xml_bytes)
+    unlocked_version = hashlib.sha256(xml_bytes + b'\n--svg-preview-v3--').hexdigest()[:16]
+    locked_version = hashlib.sha256(xml_bytes + b'\n--svg-preview-v3-locked--').hexdigest()[:16]
     preview_root = cache_dir / 'preview'
     preview_root.mkdir(parents=True, exist_ok=True)
-    ver_dir = preview_root / version
-    layout_path = ver_dir / 'layout.json'
 
-    if layout_path.is_file():
-        layout = _read_json(layout_path)
-        pages = layout.get('pages') or []
-        if pages and all((ver_dir / p['file']).is_file() for p in pages):
-            (preview_root / 'current.txt').write_text(version, encoding='utf-8')
-            return {'version': version, 'layout': layout}
-
+    auto_lock = system_breaks is None and auto_needs_lock
     breaks_sig = '' if system_breaks is None else ','.join(str(b) for b in system_breaks)
     lock_hint_path = preview_root / 'lock_hint.txt'
     hinted_lock = (
@@ -1751,6 +1766,25 @@ def render_revision_preview(
         and lock_hint_path.read_text(encoding='utf-8').strip() == breaks_sig
     )
     initial_lock = auto_lock or hinted_lock
+
+    def _try_cached_preview(ver: str) -> dict[str, Any] | None:
+        vdir = preview_root / ver
+        lpath = vdir / 'layout.json'
+        if not lpath.is_file():
+            return None
+        cached_layout = _read_json(lpath)
+        pages = cached_layout.get('pages') or []
+        if not pages or not all((vdir / p['file']).is_file() for p in pages):
+            return None
+        if not _layout_matches_system_breaks(cached_layout, expected_breaks):
+            return None
+        (preview_root / 'current.txt').write_text(ver, encoding='utf-8')
+        return {'version': ver, 'layout': cached_layout}
+
+    if (cached := _try_cached_preview(locked_version)) is not None:
+        return cached
+    if not initial_lock and (cached := _try_cached_preview(unlocked_version)) is not None:
+        return cached
 
     def _run_preview_pass(target_dir: Path, *, lock_breaks: bool) -> dict[str, Any]:
         xml_path = target_dir / 'score.musicxml'
@@ -1786,14 +1820,11 @@ def render_revision_preview(
             score_meta.bpm,
         )
 
+    used_lock = initial_lock
     staging = Path(tempfile.mkdtemp(prefix='.render-', dir=preview_root))
     try:
         layout = _run_preview_pass(staging, lock_breaks=initial_lock)
-        if (
-            system_breaks is not None
-            and not hinted_lock
-            and not _layout_matches_system_breaks(layout, system_breaks)
-        ):
+        if not used_lock and not _layout_matches_system_breaks(layout, expected_breaks):
             locked_staging = Path(tempfile.mkdtemp(prefix='.render-lock-', dir=preview_root))
             try:
                 layout = _run_preview_pass(locked_staging, lock_breaks=True)
@@ -1802,9 +1833,13 @@ def render_revision_preview(
                 raise
             shutil.rmtree(staging, ignore_errors=True)
             staging = locked_staging
-            lock_hint_path.write_text(breaks_sig, encoding='utf-8')
+            used_lock = True
+            if breaks_sig:
+                lock_hint_path.write_text(breaks_sig, encoding='utf-8')
         elif system_breaks is None or (not hinted_lock and lock_hint_path.is_file()):
             lock_hint_path.unlink(missing_ok=True)
+        final_version = locked_version if used_lock else unlocked_version
+        ver_dir = preview_root / final_version
         atomic_write_json(staging / 'layout.json', layout)
         if ver_dir.exists():
             shutil.rmtree(ver_dir, ignore_errors=True)
@@ -1813,9 +1848,9 @@ def render_revision_preview(
         shutil.rmtree(staging, ignore_errors=True)
         raise
 
-    (preview_root / 'current.txt').write_text(version, encoding='utf-8')
-    _prune_preview_cache(preview_root, version, max_keep=2)
-    return {'version': version, 'layout': layout}
+    (preview_root / 'current.txt').write_text(final_version, encoding='utf-8')
+    _prune_preview_cache(preview_root, final_version, max_keep=2)
+    return {'version': final_version, 'layout': layout}
 
 
 def get_preview_svg_path(

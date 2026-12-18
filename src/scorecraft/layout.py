@@ -63,11 +63,14 @@ class LayoutConfig:
 
     max_bars_per_system: int = 4
     max_system_width: float = 66.0
-    five_cell_unlocked_margin: float = 9.0
+    five_cell_unlocked_margin: float = 12.0
     single_voice_straight16_discount: float = 1.25
     fast32_slot_width_surcharge: float = 0.35
 
     locked_max_width_extra: float = 14.0
+    locked_four_bar_hard_extra: float = 40.0
+    locked_five_bar_hard_extra: float = 22.0
+    locked_overwidth_penalty: float = 0.35
     locked_six_bar_extra: float = 9.5
     locked_seven_bar_extra: float = 6.0
 
@@ -101,10 +104,14 @@ class LayoutConfig:
             )
         if (
             self.locked_max_width_extra < 0.0
+            or self.locked_four_bar_hard_extra < 0.0
+            or self.locked_five_bar_hard_extra < 0.0
             or self.locked_six_bar_extra < 0.0
             or self.locked_seven_bar_extra < 0.0
         ):
             raise ValueError('locked bar width extensions must be non-negative')
+        if self.locked_overwidth_penalty < 0.0:
+            raise ValueError('locked_overwidth_penalty must be non-negative')
         if (
             self.single_voice_straight16_discount < 0.0
             or self.fast32_slot_width_surcharge < 0.0
@@ -502,6 +509,7 @@ def auto_system_breaks(
     parent = [-1] * (total + 1)
     dp[0] = 0.0
     max_cells = eff_max_bars + 3
+    w_soft = eff_max_width + layout_config.locked_max_width_extra
 
     for a in range(total):
         if dp[a] >= inf:
@@ -516,8 +524,10 @@ def auto_system_breaks(
             has_mr = musical_bars > length
             if not has_mr and length > eff_max_bars + 2:
                 break
-            if length <= eff_max_bars + 1:
-                w_hard = eff_max_width + layout_config.locked_max_width_extra
+            if length <= eff_max_bars:
+                w_hard = eff_max_width + layout_config.locked_four_bar_hard_extra
+            elif length == eff_max_bars + 1:
+                w_hard = eff_max_width + layout_config.locked_five_bar_hard_extra
             elif length == eff_max_bars + 2:
                 w_hard = eff_max_width + layout_config.locked_six_bar_extra
             else:
@@ -557,13 +567,18 @@ def auto_system_breaks(
                     layout_config,
                 )
 
+            crowd_pen = (
+                layout_config.locked_overwidth_penalty * max(0.0, raw_lw - w_soft)
+                if length > 1
+                else 0.0
+            )
             interior_pen = sum(
                 boundaries[j]
                 for j in range(a + 1, b)
                 if not (a == 0 and j == 1 and first_is_prelude and not first_bar1_is_pickup)
             )
             tie_eps = 1e-4 * (0 if is_four_eq else (total - a))
-            cost = dp[a] + lcost + interior_pen + tie_eps
+            cost = dp[a] + lcost + crowd_pen + interior_pen + tie_eps
             if cost < dp[b] - 1e-9:
                 dp[b] = cost
                 parent[b] = a

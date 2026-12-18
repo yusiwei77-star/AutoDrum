@@ -116,13 +116,19 @@ def _musescore_env() -> dict[str, str] | None:
     return None
 
 
+_SHORT_LAST_SYSTEM_MAX_CELLS = 3
+_SHORT_LAST_SYSTEM_FILL_LIMIT = 0.9
+_SHORT_LAST_SYSTEM_STRETCH = 1.3
+
+
 def _collect_mscx_systems(
     staff: ET.Element,
-) -> list[tuple[list[ET.Element], int, set[int]]]:
-    systems: list[tuple[list[ET.Element], int, set[int]]] = []
+) -> list[tuple[list[ET.Element], int, set[int], list[ET.Element]]]:
+    systems: list[tuple[list[ET.Element], int, set[int], list[ET.Element]]] = []
     cur_real: list[ET.Element] = []
     cur_mmr_extra = 0
     cur_in_mmr: set[int] = set()
+    cur_mmr_wrappers: list[ET.Element] = []
     remaining_mmr = 0
 
     for measure in staff.findall('Measure'):
@@ -135,6 +141,7 @@ def _collect_mscx_systems(
             cur_mmr_extra += mmr_n - 1
             if cur_real:
                 cur_in_mmr.add(len(cur_real) - 1)
+            cur_mmr_wrappers.append(measure)
             remaining_mmr = mmr_n - 1
             continue
 
@@ -148,19 +155,171 @@ def _collect_mscx_systems(
             for lb in measure.findall('LayoutBreak')
         ):
             if cur_real:
-                systems.append((cur_real, cur_mmr_extra, cur_in_mmr))
+                systems.append((cur_real, cur_mmr_extra, cur_in_mmr, cur_mmr_wrappers))
             cur_real = []
             cur_mmr_extra = 0
             cur_in_mmr = set()
+            cur_mmr_wrappers = []
             remaining_mmr = 0
 
     if cur_real:
-        systems.append((cur_real, cur_mmr_extra, cur_in_mmr))
+        systems.append((cur_real, cur_mmr_extra, cur_in_mmr, cur_mmr_wrappers))
     return systems
 
 
-def _lock_mscz_systems(mscz_path: Path) -> bool:
-    """Lock multi-cell systems in a MuseScore `.mscz` archive so dense rows stay on one line."""
+def _inspect_musicxml_systems(src_xml: Path) -> list[tuple[int, int]]:
+    """Return `(visual_cells, mmr_count)` per MusicXML system split by new-system/new-page."""
+    try:
+        raw = src_xml.read_bytes()
+    except OSError:
+        return []
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return []
+
+    part = root.find('part')
+    if part is None:
+        return []
+
+    systems: list[tuple[int, int]] = []
+    cells = 0
+    mmrs = 0
+    skip_mmr = 0
+    for measure in part.findall('measure'):
+        if skip_mmr > 0:
+            skip_mmr -= 1
+            continue
+        pr = measure.find('print')
+        if (
+            pr is not None
+            and (pr.attrib.get('new-system') == 'yes' or pr.attrib.get('new-page') == 'yes')
+            and cells > 0
+        ):
+            systems.append((cells, mmrs))
+            cells = 0
+            mmrs = 0
+        cells += 1
+        mr_text = measure.findtext('./attributes/measure-style/multiple-rest')
+        if mr_text is not None:
+            try:
+                mr_n = int(mr_text.strip())
+            except ValueError:
+                mr_n = 0
+            if mr_n >= 2:
+                mmrs += 1
+                skip_mmr = mr_n - 1
+
+    if cells > 0:
+        systems.append((cells, mmrs))
+    return systems
+
+
+def _has_sparse_multirest_systems(systems: Sequence[tuple[int, int]]) -> bool:
+    return any(
+        n_mmr >= 1 and n_cells <= 3 and (n_cells - n_mmr) >= 1
+        for n_cells, n_mmr in systems[:-1]
+    )
+
+
+def _musicxml_has_sparse_multirest_system(src_xml: Path) -> bool:
+    """Return True if any non-last system pairs a multirest with 1-2 content bars."""
+    return _has_sparse_multirest_systems(_inspect_musicxml_systems(src_xml))
+
+
+def _apply_mscx_system_locks(
+    score: ET.Element,
+    lockable: Sequence[tuple[list[ET.Element], set[int]]],
+) -> None:
+    """Apply MuseScore `<SystemLocks>` (or legacy `<LayoutBreak>nobreak</LayoutBreak>`) to systems."""
+    use_system_locks = all(
+        bool((real_ms[0].findtext('eid') or '').strip())
+        and bool((real_ms[-1].findtext('eid') or '').strip())
+        for real_ms, _ in lockable
+    )
+    if use_system_locks:
+        for old_locks in list(score.findall('SystemLocks')):
+            score.remove(old_locks)
+        locks_el = ET.SubElement(score, 'SystemLocks')
+        for real_ms, _ in lockable:
+            lock_el = ET.SubElement(locks_el, 'systemLock')
+            ET.SubElement(lock_el, 'startMeasure').text = (
+                real_ms[0].findtext('eid') or ''
+            ).strip()
+            ET.SubElement(lock_el, 'endMeasure').text = (
+                real_ms[-1].findtext('eid') or ''
+            ).strip()
+        return
+
+    for real_ms, in_mmr in lockable:
+        for idx in range(len(real_ms) - 1):
+            if idx in in_mmr and (idx + 1) in in_mmr:
+                continue
+            measure = real_ms[idx]
+            if any(
+                (lb.findtext('subtype') or '').strip() == 'nobreak'
+                for lb in measure.findall('LayoutBreak')
+            ):
+                continue
+            lb_el = ET.Element('LayoutBreak')
+            ET.SubElement(lb_el, 'subtype').text = 'nobreak'
+            insert_pos = 1 if measure.find('eid') is not None else 0
+            measure.insert(insert_pos, lb_el)
+
+
+def _balance_sparse_mmr_in_root(
+    systems: Sequence[tuple[list[ET.Element], int, set[int], list[ET.Element]]],
+) -> list[tuple[list[ET.Element], set[int]]]:
+    """Widen multimeasure rests on non-last sparse systems so content bars aren't over-stretched."""
+    balanced: list[tuple[list[ET.Element], set[int]]] = []
+    for real_ms, mmr_extra, in_mmr, mmr_wrappers in systems[:-1]:
+        visual_cells = len(real_ms) - mmr_extra
+        n_mmr = len(mmr_wrappers)
+        n_content = visual_cells - n_mmr
+        if n_mmr < 1 or n_content < 1 or visual_cells > 3:
+            continue
+        target_stretch = (9.0 if n_content == 1 else 3.0) / n_mmr
+        stretch_text = f'{target_stretch:.4g}'
+        for wrapper in mmr_wrappers:
+            for old in list(wrapper.findall('stretch')):
+                wrapper.remove(old)
+            ET.SubElement(wrapper, 'stretch').text = stretch_text
+        balanced.append((real_ms, in_mmr))
+    return balanced
+
+
+def _balance_short_last_system_in_root(
+    systems: Sequence[tuple[list[ET.Element], int, set[int], list[ET.Element]]],
+) -> tuple[bool, list[tuple[list[ET.Element], set[int]]]]:
+    """Apply comfortable stretch and lock to multi-system endings shorter than 4 visual cells."""
+    if len(systems) < 2:
+        return False, []
+    real_ms, mmr_extra, in_mmr, _mmr_wrappers = systems[-1]
+    visual_cells = len(real_ms) - mmr_extra
+    if not (1 <= visual_cells <= _SHORT_LAST_SYSTEM_MAX_CELLS):
+        return False, []
+
+    stretch_text = f'{_SHORT_LAST_SYSTEM_STRETCH:.4g}'
+    modified = False
+    for idx, measure in enumerate(real_ms):
+        if idx in in_mmr:
+            continue
+        for old in list(measure.findall('stretch')):
+            measure.remove(old)
+        ET.SubElement(measure, 'stretch').text = stretch_text
+        modified = True
+    lock_entries = [(real_ms, in_mmr)] if visual_cells >= 2 else []
+    return modified, lock_entries
+
+
+def _rewrite_mscz_systems(
+    mscz_path: Path,
+    *,
+    lock_all: bool,
+    balance_sparse_mmr: bool,
+    balance_short_last: bool = False,
+) -> bool:
+    """Apply system locks and/or stretch balancing to an `.mscz` file."""
     try:
         with zipfile.ZipFile(mscz_path, 'r') as zf:
             entries = [(info, zf.read(info.filename)) for info in zf.infolist()]
@@ -185,46 +344,29 @@ def _lock_mscz_systems(mscz_path: Path) -> bool:
         return False
 
     systems = _collect_mscx_systems(staff)
-    lockable = [
-        (real_ms, in_mmr)
-        for real_ms, mmr_extra, in_mmr in systems
-        if len(real_ms) - mmr_extra >= 2
-    ]
-    if not lockable:
+    balanced = _balance_sparse_mmr_in_root(systems) if balance_sparse_mmr else []
+    short_last_modified, short_last_lock = (
+        _balance_short_last_system_in_root(systems) if balance_short_last else (False, [])
+    )
+    if lock_all:
+        lockable = [
+            (real_ms, in_mmr)
+            for real_ms, mmr_extra, in_mmr, _wrappers in systems
+            if len(real_ms) - mmr_extra >= 2
+        ]
+    else:
+        seen_first_ids: set[int] = set()
+        lockable = []
+        for entry in (*balanced, *short_last_lock):
+            first_id = id(entry[0][0])
+            if first_id not in seen_first_ids:
+                seen_first_ids.add(first_id)
+                lockable.append(entry)
+    if not lockable and not short_last_modified:
         return True
 
-    use_system_locks = all(
-        bool((real_ms[0].findtext('eid') or '').strip())
-        and bool((real_ms[-1].findtext('eid') or '').strip())
-        for real_ms, _ in lockable
-    )
-    if use_system_locks:
-        for old_locks in list(score.findall('SystemLocks')):
-            score.remove(old_locks)
-        locks_el = ET.SubElement(score, 'SystemLocks')
-        for real_ms, _ in lockable:
-            lock_el = ET.SubElement(locks_el, 'systemLock')
-            ET.SubElement(lock_el, 'startMeasure').text = (
-                real_ms[0].findtext('eid') or ''
-            ).strip()
-            ET.SubElement(lock_el, 'endMeasure').text = (
-                real_ms[-1].findtext('eid') or ''
-            ).strip()
-    else:
-        for real_ms, in_mmr in lockable:
-            for idx in range(len(real_ms) - 1):
-                if idx in in_mmr and (idx + 1) in in_mmr:
-                    continue
-                measure = real_ms[idx]
-                if any(
-                    (lb.findtext('subtype') or '').strip() == 'nobreak'
-                    for lb in measure.findall('LayoutBreak')
-                ):
-                    continue
-                lb_el = ET.Element('LayoutBreak')
-                ET.SubElement(lb_el, 'subtype').text = 'nobreak'
-                insert_pos = 1 if measure.find('eid') is not None else 0
-                measure.insert(insert_pos, lb_el)
+    if lockable:
+        _apply_mscx_system_locks(score, lockable)
 
     updated_mscx = ET.tostring(root, encoding='utf-8', xml_declaration=True)
     fd, tmp_name = tempfile.mkstemp(
@@ -244,10 +386,54 @@ def _lock_mscz_systems(mscz_path: Path) -> bool:
     return True
 
 
-def _musescore_style_xml(disable_first_indent: bool = True) -> str:
+def _lock_mscz_systems(mscz_path: Path) -> bool:
+    """Lock multi-cell systems and balance sparse multimeasure rests / short endings in `.mscz`."""
+    return _rewrite_mscz_systems(
+        mscz_path,
+        lock_all=True,
+        balance_sparse_mmr=True,
+        balance_short_last=True,
+    )
+
+
+def _balance_mscz_sparse_multirests(mscz_path: Path) -> bool:
+    """Widen sparse multimeasure rests and lock those rows in an `.mscz` archive."""
+    return _rewrite_mscz_systems(
+        mscz_path,
+        lock_all=False,
+        balance_sparse_mmr=True,
+        balance_short_last=False,
+    )
+
+
+def _balance_mscz_systems(
+    mscz_path: Path,
+    *,
+    balance_sparse_mmr: bool,
+    balance_short_last: bool,
+) -> bool:
+    """Apply sparse-MMR and/or short-ending stretch balancing in an `.mscz` archive."""
+    return _rewrite_mscz_systems(
+        mscz_path,
+        lock_all=False,
+        balance_sparse_mmr=balance_sparse_mmr,
+        balance_short_last=balance_short_last,
+    )
+
+
+def _musescore_style_xml(
+    disable_first_indent: bool = True,
+    *,
+    last_system_fill_limit: float | None = None,
+) -> str:
     indent_line = (
         '    <enableIndentationOnFirstSystem>0</enableIndentationOnFirstSystem>\n'
         if disable_first_indent
+        else ''
+    )
+    fill_line = (
+        f'    <lastSystemFillLimit>{last_system_fill_limit:.4g}</lastSystemFillLimit>\n'
+        if last_system_fill_limit is not None
         else ''
     )
     return (
@@ -259,6 +445,7 @@ def _musescore_style_xml(disable_first_indent: bool = True) -> str:
         '    <mmRestConstantWidth>1</mmRestConstantWidth>\n'
         '    <titleAlign>center,center</titleAlign>\n'
         f'{indent_line}'
+        f'{fill_line}'
         '  </Style>\n'
         '</museScore>\n'
     )
@@ -622,12 +809,28 @@ def render_with_musescore(
     pages: dict[str, tuple[str, ...]] = {}
     disable_first_indent = not _musicxml_has_part_name(src_xml)
     env = _musescore_env()
+    xml_systems = _inspect_musicxml_systems(src_xml) if norm_formats else []
+    last_cells = xml_systems[-1][0] if xml_systems else 0
+    last_fill_limit = (
+        _SHORT_LAST_SYSTEM_FILL_LIMIT
+        if 1 <= last_cells <= _SHORT_LAST_SYSTEM_MAX_CELLS
+        else None
+    )
+    needs_sparse_mmr = bool(norm_formats) and _has_sparse_multirest_systems(xml_systems)
+    needs_short_last = (
+        bool(norm_formats)
+        and len(xml_systems) >= 2
+        and 1 <= last_cells <= _SHORT_LAST_SYSTEM_MAX_CELLS
+    )
     with tempfile.TemporaryDirectory(prefix='scorecraft-mss-') as style_dir:
         style_path = Path(style_dir) / 'scorecraft.mss'
-        style_path.write_text(_musescore_style_xml(disable_first_indent), encoding='utf-8')
+        style_path.write_text(
+            _musescore_style_xml(disable_first_indent, last_system_fill_limit=last_fill_limit),
+            encoding='utf-8',
+        )
         render_source = src_xml
         formats_to_render = list(norm_formats)
-        if lock_system_breaks and norm_formats:
+        if (lock_system_breaks or needs_sparse_mmr or needs_short_last) and norm_formats:
             locked_mscz = Path(style_dir) / f'{stem}.mscz'
             _run_musescore_export(
                 executable,
@@ -639,13 +842,22 @@ def render_with_musescore(
                 png_dpi=png_dpi,
                 env=env,
             )
-            if locked_mscz.is_file() and _lock_mscz_systems(locked_mscz):
+            post_ok = locked_mscz.is_file() and (
+                _lock_mscz_systems(locked_mscz)
+                if lock_system_breaks
+                else _balance_mscz_systems(
+                    locked_mscz,
+                    balance_sparse_mmr=needs_sparse_mmr,
+                    balance_short_last=needs_short_last,
+                )
+            )
+            if post_ok:
                 render_source = locked_mscz
                 if 'mscz' in formats_to_render:
                     shutil.copy2(locked_mscz, targets['mscz'])
                     _record_produced('mscz', [targets['mscz']], outputs, pages)
                     formats_to_render = [f for f in formats_to_render if f != 'mscz']
-            else:
+            elif lock_system_breaks:
                 warnings.append('system-lock fallback: rendering unlocked MusicXML')
         if len(formats_to_render) >= 2:
             # Order read-only exports before `.mscz` so saving `.mscz` never mutates engine state
