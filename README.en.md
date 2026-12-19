@@ -8,7 +8,7 @@ Everything **runs locally** with **no account required**, no file uploads, no li
 
 📖 Technical write-up: <https://www.siweiyu.com/posts/drumunet/>
 
-🚀 Online demo: <https://autodrum.siweiyu.com/> (no install required; shared GPU so speed may vary, audio/video uploads only, results auto-deleted after 1 hour)
+🚀 Online demo: <https://autodrum.siweiyu.com/> (no install required; shared GPU so speed may vary, audio/video uploads only, outputs auto-deleted after 1 hour)
 
 ## Example Scores
 
