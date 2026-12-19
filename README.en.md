@@ -4,7 +4,7 @@
 
 A free, open-source local **drum transcription** tool that turns drum tracks in full songs into print-ready PDF/PNG sheet music, editable MuseScore/MusicXML projects, and tempo-aligned MIDI.
 
-Everything **runs locally** with **no account required**, no file uploads, and no limits on track length or count. Drag and drop whole folders for batch processing, and run completely offline once the models are downloaded.
+Everything **runs locally** with **no account required**, no file uploads, no limits on track length or count, and support for downloading audio from web links.
 
 📖 Technical write-up: <https://www.siweiyu.com/posts/drumunet/>
 
