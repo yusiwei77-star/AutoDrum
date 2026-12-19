@@ -39,8 +39,8 @@
     </td>
     <td align="center" valign="top" width="20%">
       <a href="examples/man-in-the-mirror.pdf">
-        <img src="images/examples/man-in-the-mirror.png" width="180" alt="Man In The Mirror 鼓谱"><br>
-        <sub><b>Man In The Mirror</b></sub>
+        <img src="images/examples/man-in-the-mirror.png" width="180" alt="Man in the Mirror 鼓谱"><br>
+        <sub><b>Man in the Mirror</b></sub>
       </a><br>
       <sub>流行 · ♩=100 · 3 页</sub>
     </td>

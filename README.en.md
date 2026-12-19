@@ -39,8 +39,8 @@ All 5 scores below are raw AutoDrum outputs with zero manual edits. Click any th
     </td>
     <td align="center" valign="top" width="20%">
       <a href="examples/man-in-the-mirror.pdf">
-        <img src="images/examples/man-in-the-mirror.png" width="180" alt="Man In The Mirror drum score"><br>
-        <sub><b>Man In The Mirror</b></sub>
+        <img src="images/examples/man-in-the-mirror.png" width="180" alt="Man in the Mirror drum score"><br>
+        <sub><b>Man in the Mirror</b></sub>
       </a><br>
       <sub>Pop · ♩=100 · 3p</sub>
     </td>
