@@ -307,7 +307,8 @@ body.revise-page {
   border-color: var(--muted);
   color: var(--text);
 }
-.drum-pill .drum-key {
+.drum-pill .drum-key,
+.drum-tool-btn .drum-key {
   font-family: var(--mono);
   font-size: 10px;
   opacity: 0.45;
@@ -317,7 +318,8 @@ body.revise-page {
   color: var(--bg);
   border-color: var(--text);
 }
-.drum-pill.is-on .drum-key { opacity: 0.65; }
+.drum-pill.is-on .drum-key,
+.drum-tool-btn.is-on .drum-key { opacity: 0.65; }
 .drum-pill.is-live {
   background: var(--live-bg);
   color: #fff;
@@ -325,7 +327,8 @@ body.revise-page {
   box-shadow: 0 0 0 2px var(--live-ring);
   transition: none;
 }
-.drum-pill.is-live .drum-key { opacity: 0.8; }
+.drum-pill.is-live .drum-key,
+.drum-tool-btn.is-live .drum-key { opacity: 0.8; }
 
 .drum-slot-actions {
   display: inline-flex;
@@ -345,6 +348,9 @@ body.revise-page {
   }
 }
 .drum-tool-btn {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
   padding: 2px 7px;
   font-size: 12px;
   line-height: 1.4;

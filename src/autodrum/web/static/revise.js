@@ -2181,7 +2181,16 @@ function renderDrumStrip() {
 
   const flamBtn = $('drum-flam-btn');
   const clearBtn = $('drum-clear-btn');
-  flamBtn.textContent = t('flamShort');
+  const flamLabel = t('flamShort');
+  if (flamBtn.dataset.label !== flamLabel) {
+    flamBtn.dataset.label = flamLabel;
+    const lblSpan = document.createElement('span');
+    lblSpan.textContent = flamLabel;
+    const keySpan = document.createElement('span');
+    keySpan.className = 'drum-key';
+    keySpan.textContent = 'F';
+    flamBtn.replaceChildren(lblSpan, keySpan);
+  }
   flamBtn.title = t('flamTip');
   clearBtn.textContent = t('clearShort');
   clearBtn.title = t('clearTip');

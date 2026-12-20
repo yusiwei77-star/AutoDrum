@@ -3958,6 +3958,11 @@ const st = () => JSON.parse(JSON.stringify(ctx.__api.state()));
 
   let s = st();
   assert.deepStrictEqual([s.selected.barIndex, s.selected.bar_tick], [0, 0]);
+  const flamKids = getEl('drum-flam-btn').children;
+  assert.strictEqual(flamKids.length, 2);
+  assert.strictEqual(flamKids[0].textContent, 'Flam');
+  assert.strictEqual(flamKids[1].textContent, 'F');
+  assert.strictEqual(flamKids[1].className, 'drum-key');
 
   // Cmd/Ctrl+Right jumps adjacent onsets across bars
   key('ArrowRight', { metaKey: true });
