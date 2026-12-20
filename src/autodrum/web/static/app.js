@@ -155,12 +155,23 @@ const store = {
 let lang = store.get('lang') || (navigator.language.startsWith('zh') ? 'zh' : 'en');
 const themeQuery = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
 let themePref = store.get('theme');
-let state = {
-  jobs: [], warmup: {}, musescore: true, offline: false, hosted: false,
-  url_downloads: true, max_upload_bytes: null, max_duration_seconds: null, output_dir: '',
-  donate: [],
-};
-let skew = 0;
+function loadInitialState() {
+  const defaults = {
+    jobs: [], warmup: {}, musescore: true, offline: false, hosted: false,
+    url_downloads: true, max_upload_bytes: null, max_duration_seconds: null, output_dir: '',
+    donate: [],
+  };
+  const node = $('initial-state');
+  if (!node) return defaults;
+  try {
+    const parsed = JSON.parse(node.textContent || '{}');
+    if (parsed && typeof parsed === 'object') return { ...defaults, ...parsed };
+  } catch { /* fallback to defaults */ }
+  return defaults;
+}
+
+let state = loadInitialState();
+let skew = typeof state.now === 'number' ? state.now - Date.now() / 1000 : 0;
 let pending = [];
 let uploading = false;
 let resolving = false;
@@ -883,6 +894,7 @@ for (const input of document.querySelectorAll('input[name=purpose]')) {
   input.addEventListener('change', () => { store.set('purposes', chosenPurposes().join(',')); render(); });
 }
 $('out').addEventListener('change', () => store.set('out', $('out').value.trim()));
+if (!state.hosted && !$('out').value) $('out').value = store.get('out') || state.output_dir || '';
 $('byline').value = store.get('byline') || '';
 $('byline').addEventListener('change', () => store.set('byline', $('byline').value.trim()));
 

@@ -40,6 +40,10 @@
 
 * { box-sizing: border-box; }
 
+:root[data-hosted="1"] #pick-dir,
+:root[data-hosted="1"] #out-row,
+:root[data-no-url="1"] #url-row { display: none; }
+
 body {
   margin: 0;
   background: var(--bg);

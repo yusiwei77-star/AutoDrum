@@ -232,6 +232,18 @@ def _short_id(value: str | None) -> str | None:
     return value[:8] if value else None
 
 
+def _json_for_html_script(payload: dict[str, Any]) -> str:
+    """Serialize JSON safely for embedding inside an HTML `<script>` element."""
+    return (
+        json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+        .replace('<', '\\u003c')
+        .replace('>', '\\u003e')
+        .replace('&', '\\u0026')
+        .replace('\u2028', '\\u2028')
+        .replace('\u2029', '\\u2029')
+    )
+
+
 def _release_hosted_gpu_cache() -> None:
     """Release unused CUDA allocator slabs so co-resident GPU workloads keep VRAM."""
     try:
@@ -1766,20 +1778,32 @@ class Handler(BaseHTTPRequestHandler):
         parts = [p for p in path.split('/') if p]
         if path in ('/', '/index.html'):
             page = (STATIC_DIR / 'index.html').read_text(encoding='utf-8')
+            attrs: list[str] = []
+            if self.app.hosted:
+                attrs.append('data-hosted="1"')
+            if not (self.app.allow_url_downloads and not self.app.offline):
+                attrs.append('data-no-url="1"')
+            html_attrs = f" {' '.join(attrs)}" if attrs else ''
             if self.app.hosted:
                 sid, csrf = self.app.ensure_session(
                     self._request_sid(), client_ip=self._client_ip()
                 )
+                initial_state = self.app.snapshot(sid)
                 body = (
-                    page.replace('{{TOKEN}}', html.escape(csrf, quote=True))
+                    page.replace('{{HTML_ATTRS}}', html_attrs)
+                    .replace('{{TOKEN}}', html.escape(csrf, quote=True))
                     .replace('{{SESSION}}', html.escape(sid, quote=True))
+                    .replace('{{INITIAL_STATE}}', _json_for_html_script(initial_state))
                     .encode('utf-8')
                 )
                 extra = self._session_cookie_header(sid)
             else:
+                initial_state = self.app.snapshot(None)
                 body = (
-                    page.replace('{{TOKEN}}', self.app.token)
+                    page.replace('{{HTML_ATTRS}}', html_attrs)
+                    .replace('{{TOKEN}}', html.escape(self.app.token, quote=True))
                     .replace('{{SESSION}}', '')
+                    .replace('{{INITIAL_STATE}}', _json_for_html_script(initial_state))
                     .encode('utf-8')
                 )
                 extra = None

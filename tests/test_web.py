@@ -3413,5 +3413,76 @@ def test_hosted_vram_coexistence_batch_and_cache_release(
     assert release_calls == 3
 
 
+def test_index_inlines_initial_state_and_mode_attrs(serve, tmp_path: Path) -> None:
+    def _extract_bootstrap(page_bytes: bytes) -> tuple[str, dict[str, Any]]:
+        html_text = page_bytes.decode('utf-8')
+        assert '{{HTML_ATTRS}}' not in html_text
+        assert '{{TOKEN}}' not in html_text
+        assert '{{SESSION}}' not in html_text
+        assert '{{INITIAL_STATE}}' not in html_text
+        tag_m = re.search(r'<html\b([^>]*)>', html_text)
+        assert tag_m is not None
+        script_m = re.search(
+            r'<script id="initial-state" type="application/json">(.*?)</script>',
+            html_text,
+            re.DOTALL,
+        )
+        assert script_m is not None
+        raw_script = script_m.group(1)
+        assert '</script' not in raw_script.lower()
+        assert '<img' not in raw_script.lower()
+        return tag_m.group(1), json.loads(raw_script)
+
+    # 1. Local mode: no data-hosted or data-no-url, output_dir and url_downloads=True inline.
+    local_app, local_port = serve(FakePipeline)
+    local_app.output_dir = tmp_path / 'out</script><img src=x>&'
+    st, local_page = call(port=local_port, method='GET', path='/')
+    assert st == 200
+    attrs_local, boot_local = _extract_bootstrap(local_page)
+    assert 'data-hosted="1"' not in attrs_local
+    assert 'data-no-url="1"' not in attrs_local
+    assert boot_local['hosted'] is False
+    assert boot_local['offline'] is False
+    assert boot_local['url_downloads'] is True
+    assert boot_local['output_dir'] == str(local_app.output_dir)
+
+    # XSS check on CSS + JS bootstrap as well: verify app.css has first-paint hiding rules.
+    css_st, css_body = call(local_port, 'GET', '/app.css')
+    assert css_st == 200
+    css_text = css_body.decode('utf-8')
+    assert ':root[data-hosted="1"] #pick-dir' in css_text
+    assert ':root[data-hosted="1"] #out-row' in css_text
+    assert ':root[data-no-url="1"] #url-row' in css_text
+
+    # 2. Local --offline mode: sets data-no-url="1" without data-hosted="1".
+    _off_app, off_port = serve(FakePipeline, offline=True)
+    st_off, off_page = call(off_port, 'GET', '/')
+    assert st_off == 200
+    attrs_off, boot_off = _extract_bootstrap(off_page)
+    assert 'data-hosted="1"' not in attrs_off
+    assert 'data-no-url="1"' in attrs_off
+    assert boot_off['hosted'] is False
+    assert boot_off['offline'] is True
+    assert boot_off['url_downloads'] is False
+
+    # 3. Hosted mode (with donate QR assets): sets both data-hosted="1" and data-no-url="1".
+    donate_dir = tmp_path / 'donate'
+    donate_dir.mkdir()
+    (donate_dir / 'wechat.png').write_bytes(b'\x89PNG\r\n\x1a\nwechat')
+    (donate_dir / 'alipay.jpg').write_bytes(b'\xff\xd8\xffalipay')
+    hosted_app, hosted_port = serve(FakePipeline, hosted=True, donate_dir=donate_dir)
+    _sid, _tok, hosted_page, _cookie = _open_hosted_session(hosted_port)
+    attrs_hosted, boot_hosted = _extract_bootstrap(hosted_page)
+    assert 'data-hosted="1"' in attrs_hosted
+    assert 'data-no-url="1"' in attrs_hosted
+    assert boot_hosted['hosted'] is True
+    assert boot_hosted['url_downloads'] is False
+    assert boot_hosted['output_dir'] == ''
+    assert boot_hosted['donate'] == ['wechat', 'alipay']
+    assert boot_hosted['max_upload_bytes'] == hosted_app.max_upload_bytes
+    assert boot_hosted['max_duration_seconds'] == hosted_app.max_duration_seconds
+
+
+
 
 
