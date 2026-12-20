@@ -3733,7 +3733,7 @@ def test_revise_js_keyboard_jump_range_select_and_shift() -> None:
                 'measures': [
                     {
                         'bar_start': 0,
-                        'bar_end': 0,
+                        'bar_end': 1,
                         'page': 1,
                         'x': 40,
                         'y': 100,
@@ -3744,7 +3744,7 @@ def test_revise_js_keyboard_jump_range_select_and_shift() -> None:
                     },
                     {
                         'bar_start': 1,
-                        'bar_end': 1,
+                        'bar_end': 2,
                         'page': 1,
                         'x': 400,
                         'y': 100,
@@ -3830,8 +3830,14 @@ function makeEl(tag = 'div', id = '') {
     focus: () => {},
     blur: () => {},
     select: () => {},
+    scrollTo: () => {},
     closest: () => null,
     getBoundingClientRect: () => ({ left: 0, top: 0, bottom: 100, width: 840, height: 100 }),
+    createSVGPoint: () => {
+      const pt = { x: 0, y: 0, matrixTransform: () => ({ x: pt.x, y: pt.y }) };
+      return pt;
+    },
+    getScreenCTM: () => ({ inverse: () => ({}) }),
     querySelectorAll: () => [],
     addEventListener: (type, fn) => {
       if (!listeners.has(type)) listeners.set(type, []);
@@ -3928,9 +3934,13 @@ ctx.window = ctx;
 ctx.globalThis = ctx;
 
 const wrapped = `${src}\n;globalThis.__api = {
-  state: () => ({ rev, selected, selectedOnsets, activeSubdiv, undoLen: undoStack.length }),
+  state: () => ({
+    rev, selected, selectedOnsets, selectionAnchor, selectionFocus, activeSubdiv,
+    undoLen: undoStack.length,
+  }),
   setSubdiv: (v) => { activeSubdiv = v; },
   select: (b, t) => selectSlot(b, t),
+  measure: (b) => measureByBar[b],
 };`;
 vm.runInContext(wrapped, ctx);
 
@@ -3948,6 +3958,20 @@ function key(k, opts = {}) {
   };
   for (const fn of docListeners.get('keydown') || []) fn(ev);
   return prevented;
+}
+
+function clickMeasure(barIdx, tick, { shiftKey = false } = {}) {
+  const m = ctx.__api.measure(barIdx);
+  const hud = pages.children[0].children[1];
+  const hit = hud.children[1].children[barIdx];
+  const x = m.x + m.w * (0.08 + 0.88 * (tick / 1920));
+  hit.dispatchEvent('click', {
+    clientX: x,
+    clientY: m.y + m.h * 0.5,
+    shiftKey,
+    preventDefault() {},
+    stopPropagation() {},
+  });
 }
 
 const st = () => JSON.parse(JSON.stringify(ctx.__api.state()));
@@ -4101,6 +4125,93 @@ const st = () => JSON.parse(JSON.stringify(ctx.__api.state()));
   ]);
   key(',', { code: 'Comma', ctrlKey: true });
   assert.deepStrictEqual([st().selected.barIndex, st().selected.bar_tick], [0, 0]);
+  key('z', { metaKey: true });
+  key('z', { metaKey: true });
+  assert.deepStrictEqual(st().rev.bars[1].events.map((e) => e.bar_tick), [0, 120, 480]);
+
+  // Shift+Click multi-selects only the clicked hits (without filling notes in between)
+  clickMeasure(0, 0);
+  clickMeasure(1, 120, { shiftKey: true });
+  assert.deepStrictEqual(st().selectedOnsets, [
+    { barIndex: 0, bar_tick: 0 },
+    { barIndex: 1, bar_tick: 120 },
+  ]);
+
+  // Add another non-adjacent hit (0, 1800)
+  clickMeasure(0, 1800, { shiftKey: true });
+  assert.deepStrictEqual(st().selectedOnsets, [
+    { barIndex: 0, bar_tick: 0 },
+    { barIndex: 0, bar_tick: 1800 },
+    { barIndex: 1, bar_tick: 120 },
+  ]);
+
+  // Shift+Click empty slot leaves selection untouched
+  clickMeasure(0, 240, { shiftKey: true });
+  assert.deepStrictEqual(st().selectedOnsets, [
+    { barIndex: 0, bar_tick: 0 },
+    { barIndex: 0, bar_tick: 1800 },
+    { barIndex: 1, bar_tick: 120 },
+  ]);
+
+  // Shift+Click already-selected (1, 120) toggles it off cleanly
+  clickMeasure(1, 120, { shiftKey: true });
+  assert.deepStrictEqual(st().selectedOnsets, [
+    { barIndex: 0, bar_tick: 0 },
+    { barIndex: 0, bar_tick: 1800 },
+  ]);
+
+  // Alt+Right shifts ONLY non-contiguous [(0, 0), (0, 1800)], leaving (0, 480) untouched
+  key('ArrowRight', { altKey: true });
+  s = st();
+  assert.deepStrictEqual(s.selectedOnsets, [
+    { barIndex: 0, bar_tick: 120 },
+    { barIndex: 1, bar_tick: 0 },
+  ]);
+  assert.deepStrictEqual(s.rev.bars[0].events.map((e) => e.bar_tick), [120, 480]);
+  assert.deepStrictEqual(
+    s.rev.bars[1].events[0].labels,
+    ['kick', 'snare', 'hihat_closed'],
+  );
+
+  // Undo restores non-contiguous selection and events, then Shift+Click collapses to single (0, 0)
+  key('z', { metaKey: true });
+  clickMeasure(0, 1800, { shiftKey: true });
+  s = st();
+  assert.strictEqual(s.selectedOnsets.length, 0);
+  assert.deepStrictEqual([s.selected.barIndex, s.selected.bar_tick], [0, 0]);
+
+  // Multi-select off-grid snap in triplet grid (step=160) matches shifting each note individually:
+  // (0, 1800) -> 1760 and (1, 120) -> 0 (merges onto (1, 0))
+  ctx.__api.setSubdiv(12);
+  clickMeasure(0, 1800);
+  clickMeasure(1, 120, { shiftKey: true });
+  key('ArrowLeft', { altKey: true });
+  s = st();
+  assert.deepStrictEqual(s.selectedOnsets, [
+    { barIndex: 0, bar_tick: 1760 },
+    { barIndex: 1, bar_tick: 0 },
+  ]);
+  assert.ok(s.rev.bars[0].events.some((e) => e.bar_tick === 1760));
+  assert.strictEqual(s.rev.bars[1].events.some((e) => e.bar_tick === 120), false);
+  key('z', { metaKey: true });
+
+  // Two closely-spaced selected hits snapping onto the same slot merge cleanly without duplicates:
+  // in triplet grid (step=160), both (1, 0) and (1, 120) snap right to (1, 160)
+  ctx.__api.setSubdiv(12);
+  clickMeasure(1, 0);
+  clickMeasure(1, 120, { shiftKey: true });
+  key('ArrowRight', { altKey: true });
+  s = st();
+  assert.strictEqual(s.selectedOnsets.length, 0);
+  assert.deepStrictEqual([s.selected.barIndex, s.selected.bar_tick], [1, 160]);
+  assert.deepStrictEqual(
+    s.rev.bars[1].events.map((e) => e.bar_tick),
+    [160, 480],
+  );
+  assert.deepStrictEqual(
+    s.rev.bars[1].events[0].labels,
+    ['kick', 'hihat_open'],
+  );
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -4112,7 +4223,439 @@ const st = () => JSON.parse(JSON.stringify(ctx.__api.state()));
     )
 
 
+def test_upload_contrib_zip_retries_transient_ssl_eof_and_formats_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import ssl
+    import urllib.error
+    import urllib.request
+
+    from autodrum.web.revise import ContribUploadError, upload_contrib_zip
+
+    zip_path = tmp_path / 'sample.zip'
+    zip_path.write_bytes(b'PK\x05\x06' + b'\x00' * 18)
+    meta = {'version': '0.1.0', 'title': 'Song', 'audio_sha256': 'a' * 64}
+
+    # 1. Transient SSLEOFError on first two attempts succeeds on 3rd try with Connection: close
+    attempts: list[dict[str, str]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def read(self) -> bytes:
+            return self._payload
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    def flaky_urlopen(req: Any, **_kwargs: Any) -> _FakeResp:
+        attempts.append({k.lower(): v for k, v in req.header_items()})
+        if len(attempts) <= 2:
+            raise ssl.SSLEOFError(
+                1,
+                '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol '
+                '(_ssl.c:1010)',
+            )
+        return _FakeResp(json.dumps({'ok': True, 'id': 'sub-123', 'bytes': 22}).encode('utf-8'))
+
+    monkeypatch.setattr(urllib.request, 'urlopen', flaky_urlopen)
+    receipt = upload_contrib_zip(
+        zip_path,
+        size_bytes=zip_path.stat().st_size,
+        sha256_hex='b' * 64,
+        upload_meta=meta,
+        endpoint='https://example.invalid/v1/contrib',
+        retry_backoff=0.0,
+    )
+    assert receipt['id'] == 'sub-123'
+    assert len(attempts) == 3
+    assert attempts[0].get('connection') == 'close'
+
+    # 2. Exhausted transient SSL EOF formats a clean, cause-explaining error (no _ssl.c noise)
+    def always_eof(*_args: Any, **_kwargs: Any) -> Any:
+        raise urllib.error.URLError(
+            ssl.SSLEOFError(
+                1,
+                '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol '
+                '(_ssl.c:1010)',
+            )
+        )
+
+    monkeypatch.setattr(urllib.request, 'urlopen', always_eof)
+    with pytest.raises(ContribUploadError) as eof_exc:
+        upload_contrib_zip(
+            zip_path,
+            size_bytes=zip_path.stat().st_size,
+            sha256_hex='b' * 64,
+            upload_meta=meta,
+            endpoint='https://example.invalid/v1/contrib',
+            max_retries=1,
+            retry_backoff=0.0,
+        )
+    assert eof_exc.value.status == 502
+    assert 'TLS connection was closed unexpectedly' in str(eof_exc.value)
+    assert '_ssl.c' not in str(eof_exc.value)
+
+    # 3. 429 HTTPError is never retried and preserves server JSON error text
+    calls_429 = 0
+
+    def rate_limit_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal calls_429
+        calls_429 += 1
+        raise urllib.error.HTTPError(
+            'https://example.invalid/v1/contrib',
+            429,
+            'Too Many Requests',
+            hdrs={},
+            fp=io.BytesIO(json.dumps({'error': 'Too many uploads'}).encode('utf-8')),
+        )
+
+    monkeypatch.setattr(urllib.request, 'urlopen', rate_limit_urlopen)
+    with pytest.raises(ContribUploadError) as rate_exc:
+        upload_contrib_zip(
+            zip_path,
+            size_bytes=zip_path.stat().st_size,
+            sha256_hex='b' * 64,
+            upload_meta=meta,
+            endpoint='https://example.invalid/v1/contrib',
+            max_retries=2,
+            retry_backoff=0.0,
+        )
+    assert calls_429 == 1
+    assert rate_exc.value.status == 429
+    assert 'Too many uploads' in str(rate_exc.value)
+
+    # 4. SSL certificate verification errors are not retried and explain proxy/clock check
+    calls_cert = 0
+
+    def cert_fail_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal calls_cert
+        calls_cert += 1
+        raise ssl.SSLCertVerificationError(1, 'certificate verify failed (_ssl.c:1010)')
+
+    monkeypatch.setattr(urllib.request, 'urlopen', cert_fail_urlopen)
+    with pytest.raises(ContribUploadError) as cert_exc:
+        upload_contrib_zip(
+            zip_path,
+            size_bytes=zip_path.stat().st_size,
+            sha256_hex='b' * 64,
+            upload_meta=meta,
+            endpoint='https://example.invalid/v1/contrib',
+            max_retries=2,
+            retry_backoff=0.0,
+        )
+    assert calls_cert == 1
+    assert 'TLS certificate verification failed' in str(cert_exc.value)
 
 
+def test_web_error_formatting_and_modal_partial_success(
+    serve: Callable[..., tuple[App, int]],
+) -> None:
+    import urllib.request
 
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node executable not available')
+
+    static_dir = Path(__file__).resolve().parents[1] / 'src' / 'autodrum' / 'web' / 'static'
+    errors_js_path = static_dir / 'errors.js'
+    app_js_path = static_dir / 'app.js'
+    revise_js_path = static_dir / 'revise.js'
+    revise_html = (static_dir / 'revise.html').read_text(encoding='utf-8')
+    assert revise_html.index('/errors.js') < revise_html.index('/revise.js')
+
+    subprocess.run(
+        [node, '--check', str(errors_js_path), str(app_js_path), str(revise_js_path)],
+        check=True,
+    )
+
+    _app, port = serve(lambda: FakePipeline())
+    with urllib.request.urlopen(f'http://127.0.0.1:{port}/') as resp:
+        index_html = resp.read().decode('utf-8')
+    assert index_html.index('/errors.js') < index_html.index('/app.js')
+    with urllib.request.urlopen(f'http://127.0.0.1:{port}/errors.js') as resp:
+        assert resp.status == 200
+        assert 'AutoDrumErrors' in resp.read().decode('utf-8')
+
+    rev_doc = {
+        'title': 'Test',
+        'original_title': 'Test',
+        'byline': '',
+        'original_byline': '',
+        'name': 'test',
+        'duration_seconds': 2.0,
+        'system_breaks': None,
+        'auto_system_breaks': [],
+        'audio': {'mix': False, 'drums': False},
+        'kit': [
+            {
+                'id': 'kick',
+                'name_zh': '底鼓',
+                'name_en': 'Kick',
+                'key_hint': '1',
+                'group': 'core',
+                'allowFlam': False,
+                'staff_step': 'F',
+                'staff_octave': 4,
+                'notehead': 'normal',
+            },
+        ],
+        'mutex_groups': [],
+        'original_bars': [
+            {
+                'bar_index': 0,
+                'bar_number': 1,
+                'start_tick': 0,
+                'duration_ticks': 1920,
+                'start_seconds': 0.0,
+                'end_seconds': 2.0,
+                'subdivision': 16,
+                'events': [],
+            },
+        ],
+        'bars': [
+            {
+                'bar_index': 0,
+                'bar_number': 1,
+                'start_tick': 0,
+                'duration_ticks': 1920,
+                'start_seconds': 0.0,
+                'end_seconds': 2.0,
+                'subdivision': 16,
+                'events': [],
+            },
+        ],
+        'render': {'version': 'v1', 'layout': {'pages': [], 'measures': []}},
+        'out_dir': '/tmp/out',
+        'hosted': False,
+        'purposes': ['read'],
+    }
+
+    driver_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const errorsSrc = fs.readFileSync(process.argv[1], 'utf8');
+const reviseSrc = fs.readFileSync(process.argv[2], 'utf8');
+const revDoc = JSON.parse(process.argv[3]);
+
+// 1. Test AutoDrumErrors.formatError across key failure classes in zh & en
+const errCtx = vm.createContext({ console, globalThis: {} });
+errCtx.window = errCtx;
+errCtx.globalThis = errCtx;
+vm.runInContext(errorsSrc, errCtx);
+const { formatError } = errCtx.AutoDrumErrors;
+
+const sslRaw = (
+  'Contribution upload failed: [SSL: UNEXPECTED_EOF_WHILE_READING] '
+  + 'EOF occurred in violation of protocol (_ssl.c:1010)'
+);
+const sslZh = formatError(sslRaw, { lang: 'zh', status: 502, context: 'contrib' });
+assert.ok(sslZh.includes('贡献包上传失败') && sslZh.includes('TLS'), sslZh);
+assert.ok(!sslZh.includes('_ssl.c'), sslZh);
+const sslEn = formatError(sslRaw, { lang: 'en', status: 502, context: 'contrib' });
+assert.ok(sslEn.includes('TLS connection dropped'), sslEn);
+assert.ok(!sslEn.includes('_ssl.c'), sslEn);
+
+assert.ok(
+  formatError('TypeError: Failed to fetch', { lang: 'zh' }).includes('无法连接到 AutoDrum'),
+);
+assert.ok(
+  formatError('Failed to fetch', { lang: 'en' }).includes('Could not reach AutoDrum'),
+);
+assert.ok(
+  formatError('Contribution upload is disabled in offline mode', { lang: 'zh' })
+    .includes('离线模式'),
+);
+assert.ok(
+  formatError('Too many uploads', { lang: 'zh', status: 429, context: 'contrib' })
+    .includes('限流'),
+);
+assert.ok(
+  formatError('file too large (max 30 MB)', { lang: 'zh', status: 400 }).includes('30 MB'),
+);
+assert.ok(
+  formatError('audio too long (650s; max 420s)', { lang: 'zh' }).includes('7 分钟'),
+);
+assert.ok(
+  formatError('YouTube blocked automated access ("confirm you\'re not a bot")', { lang: 'zh' })
+    .includes('YouTube'),
+);
+assert.ok(
+  formatError(
+    'MuseScore rendering failed: font missing; the MusicXML was kept instead',
+    { lang: 'zh' },
+  ).includes('MusicXML'),
+);
+const modelsZh = formatError(
+  'models failed to load: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed (_ssl.c:1010)',
+  { lang: 'zh' },
+);
+assert.ok(
+  modelsZh.includes('依赖模型加载失败')
+    && modelsZh.includes('证书')
+    && !modelsZh.includes('_ssl.c'),
+  modelsZh,
+);
+
+const customZh = formatError('weird crash (_ssl.c:999)', { lang: 'zh', context: 'draft' });
+assert.ok(
+  customZh.startsWith('保存修订失败：')
+    && customZh.includes('weird crash')
+    && !customZh.includes('_ssl.c'),
+  customZh,
+);
+
+// Chinese HTTP error strings remain idempotent on second formatError pass
+const http502Zh = formatError('Bad Gateway', { lang: 'zh', status: 502, context: 'contrib' });
+assert.strictEqual(formatError(http502Zh, { lang: 'zh', context: 'contrib' }), http502Zh);
+
+// 2. Test runUnifiedExport keeps local score result visible when contrib upload fails
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (c) => set.add(c),
+    remove: (c) => set.delete(c),
+    toggle: (c, f) => {
+      const next = f === undefined ? !set.has(c) : Boolean(f);
+      if (next) set.add(c); else set.delete(c);
+    },
+    contains: (c) => set.has(c),
+  };
+}
+function makeEl(id = '') {
+  return {
+    id,
+    children: [],
+    hidden: false,
+    disabled: false,
+    checked: false,
+    value: '',
+    textContent: '',
+    innerHTML: '',
+    style: { setProperty() {} },
+    dataset: {},
+    classList: makeClassList(),
+    setAttribute() {},
+    append(...nodes) { this.children.push(...nodes); },
+    appendChild(n) { this.children.push(n); return n; },
+    replaceChildren(...nodes) { this.children = [...nodes]; },
+    addEventListener() {},
+    querySelectorAll: () => [],
+  };
+}
+const byId = new Map();
+function getEl(id) {
+  if (!byId.has(id)) byId.set(id, makeEl(id));
+  return byId.get(id);
+}
+const readCb = makeEl('cb-read');
+readCb.name = 'export-purpose';
+readCb.value = 'read';
+readCb.checked = true;
+getEl('export-contrib-cb').checked = true;
+getEl('contrib-all-verified-cb').checked = true;
+getEl('contrib-user').value = 'tester';
+
+const fakeDoc = {
+  documentElement: {
+    dataset: {},
+    style: { setProperty() {} },
+    clientHeight: 800,
+    scrollTop: 0,
+    scrollHeight: 1000,
+  },
+  body: { classList: makeClassList(), appendChild() {}, append() {} },
+  title: '',
+  getElementById: getEl,
+  createElement: () => makeEl(),
+  createElementNS: () => makeEl(),
+  querySelector: (sel) => {
+    if (sel === 'meta[name=token]') return { content: 'tok' };
+    if (sel === 'meta[name=session]') return { content: 'sess' };
+    if (sel === 'meta[name=job-id]') return { content: 'job1' };
+    return null;
+  },
+  querySelectorAll: (sel) => (sel === 'input[name="export-purpose"]:checked' ? [readCb] : []),
+  addEventListener() {},
+};
+const ctx = vm.createContext({
+  console,
+  Math,
+  JSON,
+  Set,
+  Map,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Promise,
+  Error,
+  document: fakeDoc,
+  navigator: { platform: 'MacIntel', language: 'zh-CN' },
+  localStorage: { getItem: () => null, setItem: () => {} },
+  Image: class { set src(_v) { if (this.onload) this.onload(); } },
+  fetch: async (path) => {
+    const url = String(path);
+    if (url.endsWith('/batch')) return { ok: true, status: 200, json: async () => ({}) };
+    if (url.endsWith('/engrave')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ purposes: ['read'], path: '/tmp/out/song.pdf', warning: '' }),
+      };
+    }
+    if (url.endsWith('/contrib')) {
+      return {
+        ok: false,
+        status: 502,
+        statusText: 'Bad Gateway',
+        json: async () => ({ error: sslRaw }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(revDoc)) };
+  },
+  innerHeight: 800,
+  scrollY: 0,
+  pageYOffset: 0,
+  addEventListener() {},
+  scrollTo() {},
+  setTimeout: () => 1,
+  clearTimeout() {},
+  requestAnimationFrame: () => 1,
+  cancelAnimationFrame() {},
+  matchMedia: null,
+});
+ctx.window = ctx;
+ctx.globalThis = ctx;
+
+vm.runInContext(errorsSrc, ctx);
+vm.runInContext(`${reviseSrc}\n;globalThis.__runExport = () => runUnifiedExport();`, ctx);
+
+(async () => {
+  await new Promise((r) => setImmediate(r));
+  await ctx.__runExport();
+  assert.strictEqual(getEl('modal-result').hidden, false);
+  assert.strictEqual(getEl('modal-score-result').hidden, false);
+  assert.strictEqual(getEl('modal-score-path').textContent, '/tmp/out/song.pdf');
+  assert.strictEqual(getEl('modal-contrib-result').hidden, true);
+  assert.strictEqual(getEl('modal-status').classList.contains('error'), true);
+  assert.ok(getEl('modal-status').textContent.includes('TLS'), getEl('modal-status').textContent);
+  assert.ok(!getEl('modal-status').textContent.includes('_ssl.c'));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    subprocess.run(
+        [node, '-e', driver_js, str(errors_js_path), str(revise_js_path), json.dumps(rev_doc)],
+        check=True,
+    )
 

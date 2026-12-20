@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import http.client
 import importlib.metadata
 import json
 import os
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -2277,6 +2279,101 @@ def build_contrib_zip(
     return size_bytes, sha256_hex, diff, upload_meta
 
 
+_CONTRIB_SSL_LINE_RE = re.compile(r'\s*\(_ssl\.c:\d+\)')
+_CONTRIB_RETRYABLE_HTTP_CODES = frozenset({502, 503, 504})
+_CONTRIB_RETRYABLE_MARKERS = (
+    'unexpected_eof',
+    'eof occurred',
+    'connection reset',
+    'broken pipe',
+    'timed out',
+    'remote end closed',
+    'temporarily unavailable',
+)
+
+
+def _is_retryable_contrib_error(exc: BaseException) -> bool:
+    """Return True only for transient transport/gateway failures worth retrying."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in _CONTRIB_RETRYABLE_HTTP_CODES
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return False
+    if isinstance(
+        reason,
+        (
+            ssl.SSLEOFError,
+            ssl.SSLZeroReturnError,
+            ConnectionResetError,
+            BrokenPipeError,
+            TimeoutError,
+            http.client.RemoteDisconnected,
+            http.client.IncompleteRead,
+        ),
+    ):
+        return True
+    lower = str(reason).lower()
+    if 'certificate' in lower and 'verify' in lower:
+        return False
+    return any(marker in lower for marker in _CONTRIB_RETRYABLE_MARKERS)
+
+
+def _format_contrib_transport_error(exc: BaseException) -> str:
+    """Convert raw socket/TLS errors into clear, cause-explaining messages."""
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    lower = str(reason).lower()
+    if (
+        isinstance(reason, ssl.SSLCertVerificationError)
+        or 'certificate_verify_failed' in lower
+        or 'certificate verify failed' in lower
+    ):
+        return (
+            'Contribution upload failed: TLS certificate verification failed '
+            '(check proxy certificate or system time)'
+        )
+    if (
+        isinstance(
+            reason,
+            (ssl.SSLEOFError, ssl.SSLZeroReturnError, http.client.RemoteDisconnected),
+        )
+        or 'unexpected_eof' in lower
+        or 'eof occurred in violation of protocol' in lower
+        or 'remote end closed' in lower
+    ):
+        return (
+            'Contribution upload failed: TLS connection was closed unexpectedly '
+            '(check network or proxy and try again)'
+        )
+    if (
+        isinstance(reason, (ConnectionResetError, BrokenPipeError))
+        or 'connection reset' in lower
+        or 'broken pipe' in lower
+    ):
+        return (
+            'Contribution upload failed: connection was reset by the network or proxy '
+            '(please try again)'
+        )
+    if isinstance(reason, TimeoutError) or 'timed out' in lower or 'timeout' in lower:
+        return (
+            'Contribution upload failed: connection timed out while reaching '
+            'the contribution server'
+        )
+    if (
+        isinstance(reason, socket.gaierror)
+        or 'nodename nor servname' in lower
+        or 'name or service not known' in lower
+        or 'getaddrinfo failed' in lower
+    ):
+        return (
+            'Contribution upload failed: could not resolve contribution server hostname '
+            '(check internet or DNS)'
+        )
+    if isinstance(reason, ConnectionRefusedError) or 'connection refused' in lower:
+        return 'Contribution upload failed: connection refused by server or proxy'
+    cleaned = ' '.join(_CONTRIB_SSL_LINE_RE.sub('', str(reason)).split())
+    return f'Contribution upload failed: {cleaned or type(reason).__name__}'
+
+
 def upload_contrib_zip(
     zip_path: Path,
     *,
@@ -2285,13 +2382,16 @@ def upload_contrib_zip(
     upload_meta: dict[str, str],
     endpoint: str | None = None,
     timeout: float = CONTRIB_UPLOAD_TIMEOUT_SECONDS,
+    max_retries: int = 2,
+    retry_backoff: float = 0.6,
 ) -> dict[str, Any]:
-    """Stream a built contribution ZIP via HTTPS POST to the remote AutoDrum endpoint."""
+    """Stream a built contribution ZIP via HTTPS POST with retry on transient TLS drops."""
     url = (endpoint or active_contrib_endpoint()).strip()
     version = upload_meta.get('version') or _autodrum_version()
     headers = {
         'Content-Type': 'application/zip',
         'Content-Length': str(size_bytes),
+        'Connection': 'close',
         'X-Content-SHA256': sha256_hex,
         'X-AutoDrum-Version': version,
         'X-AutoDrum-Title': urllib.parse.quote(upload_meta.get('title') or '', safe=''),
@@ -2307,29 +2407,41 @@ def upload_contrib_zip(
     if verified in ('true', 'false'):
         headers['X-AutoDrum-All-Bars-Verified'] = verified
 
-    try:
-        with zip_path.open('rb') as fp:
-            req = urllib.request.Request(url, data=fp, headers=headers, method='POST')
-            with urllib.request.urlopen(
-                req,
-                timeout=timeout,
-                context=ssl.create_default_context(),
-            ) as resp:
-                raw_resp = resp.read()
-    except urllib.error.HTTPError as exc:
-        msg = f'Contribution upload failed (HTTP {exc.code})'
+    ssl_context = ssl.create_default_context()
+    raw_resp: bytes = b''
+    total_attempts = max(0, int(max_retries)) + 1
+    for attempt in range(total_attempts):
         try:
-            err_payload = exc.read().decode('utf-8', errors='replace')
-            parsed = json.loads(err_payload)
-            if isinstance(parsed, dict) and parsed.get('error'):
-                msg = str(parsed['error'])
-        except (OSError, UnicodeDecodeError, ValueError):
-            pass
-        status = exc.code if 400 <= exc.code < 600 else 502
-        raise ContribUploadError(msg, status=status) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        reason = getattr(exc, 'reason', exc)
-        raise ContribUploadError(f'Contribution upload failed: {reason}', status=502) from exc
+            with zip_path.open('rb') as fp:
+                req = urllib.request.Request(url, data=fp, headers=headers, method='POST')
+                with urllib.request.urlopen(
+                    req,
+                    timeout=timeout,
+                    context=ssl_context,
+                ) as resp:
+                    raw_resp = resp.read()
+            break
+        except urllib.error.HTTPError as exc:
+            if _is_retryable_contrib_error(exc) and attempt + 1 < total_attempts:
+                if retry_backoff > 0:
+                    time.sleep(retry_backoff * (attempt + 1))
+                continue
+            msg = f'Contribution upload failed (HTTP {exc.code})'
+            try:
+                err_payload = exc.read().decode('utf-8', errors='replace')
+                parsed = json.loads(err_payload)
+                if isinstance(parsed, dict) and parsed.get('error'):
+                    msg = str(parsed['error'])
+            except (OSError, UnicodeDecodeError, ValueError):
+                pass
+            status = exc.code if 400 <= exc.code < 600 else 502
+            raise ContribUploadError(msg, status=status) from exc
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
+            if _is_retryable_contrib_error(exc) and attempt + 1 < total_attempts:
+                if retry_backoff > 0:
+                    time.sleep(retry_backoff * (attempt + 1))
+                continue
+            raise ContribUploadError(_format_contrib_transport_error(exc), status=502) from exc
 
     try:
         body = json.loads(raw_resp.decode('utf-8'))

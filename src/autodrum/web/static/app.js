@@ -218,17 +218,40 @@ function megabytes(bytes) {
 
 const now = () => Date.now() / 1000 + skew;
 
-async function api(method, path, body, headers = {}) {
+function formatUserError(errOrMsg, opts = {}) {
+  const formatter = globalThis.AutoDrumErrors?.formatError
+    || (typeof window !== 'undefined' ? window.AutoDrumErrors?.formatError : null);
+  if (typeof formatter === 'function') {
+    return formatter(errOrMsg, { lang, ...opts });
+  }
+  if (errOrMsg instanceof Error) return errOrMsg.message || String(errOrMsg);
+  return String(errOrMsg || '');
+}
+
+async function api(method, path, body, headers = {}, opts = {}) {
   const auth = { 'X-Token': activeToken };
   if (activeSid) auth['X-Session'] = activeSid;
-  const response = await fetch(path, {
-    method,
-    headers: { ...auth, ...headers },
-    body,
-  });
+  const context = opts.context || '';
+  let response;
+  try {
+    response = await fetch(path, {
+      method,
+      headers: { ...auth, ...headers },
+      body,
+    });
+  } catch (err) {
+    throw new Error(formatUserError(err, { context }));
+  }
   const data = await response.json().catch(() => ({}));
-  if (response.status === 403) throw new Error(t('reload'));
-  if (!response.ok) throw new Error(data.error || response.statusText);
+  if (response.status === 403) {
+    throw new Error(formatUserError(data.error || t('reload'), { status: response.status, context }));
+  }
+  if (!response.ok) {
+    throw new Error(formatUserError(data.error || response.statusText || `HTTP ${response.status}`, {
+      status: response.status,
+      context,
+    }));
+  }
   return data;
 }
 
@@ -244,7 +267,7 @@ function stageLines(name, stage) {
     return [];
   }
   if (stage.state === 'skipped') return [[t('reason')[info.reason] || '']];
-  if (stage.state === 'error') return [info.message || ''];
+  if (stage.state === 'error') return [formatUserError(info.message || '', { context: name })];
   if (stage.state !== 'done') return [];
   if (name === 'AudioPrep') return [[clock(info.duration)]];
   if (name === 'BarDecoder') {
@@ -317,7 +340,7 @@ async function copyText(text) {
 
 async function revealFile(filePath, fallbackDir) {
   try {
-    const res = await api('POST', '/api/reveal', JSON.stringify({ path: filePath }));
+    const res = await api('POST', '/api/reveal', JSON.stringify({ path: filePath }), {}, { context: 'reveal' });
     if (res && res.status === 'unsupported') {
       const target = res.path || fallbackDir || filePath;
       const copied = await copyText(target);
@@ -464,8 +487,8 @@ function jobView(job) {
     }
   }
   const stagesFailed = STAGES.some((name) => job.stages[name].state === 'error');
-  if (job.error && !stagesFailed) foot.push(el('span', { class: 'error-text' }, job.error));
-  if (job.warning) foot.push(el('span', { class: 'error-text' }, job.warning));
+  if (job.error && !stagesFailed) foot.push(el('span', { class: 'error-text' }, formatUserError(job.error, { context: 'job' })));
+  if (job.warning) foot.push(el('span', { class: 'error-text' }, formatUserError(job.warning, { context: 'engrave' })));
 
   return el('article', { class: 'job', 'data-status': job.status },
     el('div', { class: 'job-head' },
@@ -485,7 +508,7 @@ function renderStatus() {
   status.classList.toggle('error', warmup.state === 'error');
   if (!warmup.total) status.textContent = '';
   else if (warmup.state === 'ready') status.textContent = t('ready', DEVICES[warmup.device] || warmup.device);
-  else if (warmup.state === 'error') status.textContent = t('loadFailed', warmup.error);
+  else if (warmup.state === 'error') status.textContent = t('loadFailed', formatUserError(warmup.error, { context: '' }));
   else status.textContent = t('loading', Math.min(warmup.done + 1, warmup.total), warmup.total, warmup.step || '…');
 }
 
@@ -699,7 +722,8 @@ function tick() {
 
 function say(text, isError = false) {
   const message = $('message');
-  message.textContent = text;
+  const displayText = text ? (isError ? formatUserError(text) : text) : '';
+  message.textContent = displayText;
   message.classList.toggle('error', isError);
 }
 
@@ -806,6 +830,7 @@ async function addUrl() {
     const data = await api(
       'POST', '/api/resolve', JSON.stringify({ url: raw }),
       { 'Content-Type': 'application/json' },
+      { context: 'resolve' },
     );
     if (!pending.some((item) => item.type === 'url' && item.url === data.url)) {
       const title = data.title || data.url;
@@ -977,7 +1002,7 @@ $('start').addEventListener('click', async () => {
           title: item.title.trim() || item.stem,
           byline,
           out_dir: out,
-        }), { 'Content-Type': 'application/json' });
+        }), { 'Content-Type': 'application/json' }, { context: 'upload' });
       } else {
         await api('POST', '/api/jobs', item.file, {
           'Content-Type': 'application/octet-stream',
@@ -987,7 +1012,7 @@ $('start').addEventListener('click', async () => {
           'X-Title': encodeURIComponent(item.title.trim() || item.stem),
           'X-Byline': encodeURIComponent(byline),
           'X-Out-Dir': encodeURIComponent(out),
-        });
+        }, { context: 'upload' });
       }
       pending = pending.filter((p) => p !== item);
     }

@@ -46,8 +46,8 @@ const TEXT = {
     clearTip: '清空当前拍 (Delete)',
     drumStripAria: '当前时刻鼓件面板',
     drumKeyTip: (name, key) => `${name} (快捷键 ${key})`,
-    slotNavTip: `单击选格，拖动画框批量选中击打，双击起播，←/→ 或 ,/. 步进，${MOD_KEY}+←/→ 跳音符，Shift+←/→ 连选音符，${ALT_KEY}+←/→ 平移`,
-    multiNavTip: `已连选/框选多处击打：仅高亮共有鼓件；${ALT_KEY}+←/→ 平移，可一键清空、加装饰音或批量增删鼓件，Esc 取消`,
+    slotNavTip: `单击选格，Shift+单击多选，拖动画框或 Shift+←/→ 连选，双击起播，←/→ 或 ,/. 步进，${MOD_KEY}+←/→ 跳音符，${ALT_KEY}+←/→ 平移`,
+    multiNavTip: `已多选/连选击打：仅高亮共有鼓件；${ALT_KEY}+←/→ 平移，Shift+单击可增减选中，可清空、加装饰音或批量增删鼓件，Esc 取消`,
     reveal: ON_MAC ? '在访达中显示' : '打开所在文件夹',
     revealUnsupportedCopied: (p) => `当前环境无法自动弹出文件夹，已复制路径：${p}`,
     revealUnsupported: (p) => `当前环境无法自动弹出文件夹，请手动打开：${p}`,
@@ -118,8 +118,8 @@ const TEXT = {
     clearTip: 'Clear beat (Delete)',
     drumStripAria: 'Current beat drum inspector',
     drumKeyTip: (name, key) => `${name} (key ${key})`,
-    slotNavTip: `Click to select, drag to box-select, double-click to play, ←/→ or ,/. step, ${MOD_KEY}+←/→ jump, Shift+←/→ select range, ${ALT_KEY}+←/→ nudge`,
-    multiNavTip: `Multiple hits selected: shared drums highlight; ${ALT_KEY}+←/→ nudge, batch clear/flam/edit drums, Esc to cancel`,
+    slotNavTip: `Click to select, Shift+click multi-select, drag or Shift+←/→ range-select, double-click play, ←/→ or ,/. step, ${MOD_KEY}+←/→ jump, ${ALT_KEY}+←/→ nudge`,
+    multiNavTip: `Multiple hits selected: shared drums highlight; Shift+click toggle, ${ALT_KEY}+←/→ nudge, batch clear/flam/edit drums, Esc to cancel`,
     reveal: ON_MAC ? 'Show in Finder' : 'Show in folder',
     revealUnsupportedCopied: (p) => `Cannot open folder here; copied path: ${p}`,
     revealUnsupported: (p) => `Cannot open folder here; open manually: ${p}`,
@@ -221,13 +221,36 @@ function clock(sec) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 
-async function api(method, path, body, headers = {}) {
+function formatUserError(errOrMsg, opts = {}) {
+  const formatter = globalThis.AutoDrumErrors?.formatError
+    || (typeof window !== 'undefined' ? window.AutoDrumErrors?.formatError : null);
+  if (typeof formatter === 'function') {
+    return formatter(errOrMsg, { lang, ...opts });
+  }
+  if (errOrMsg instanceof Error) return errOrMsg.message || String(errOrMsg);
+  return String(errOrMsg || '');
+}
+
+async function api(method, path, body, headers = {}, opts = {}) {
   const auth = { 'X-Token': TOKEN };
   if (SESSION) auth['X-Session'] = SESSION;
-  const res = await fetch(path, { method, headers: { ...auth, ...headers }, body });
+  const context = opts.context || '';
+  let res;
+  try {
+    res = await fetch(path, { method, headers: { ...auth, ...headers }, body });
+  } catch (err) {
+    throw new Error(formatUserError(err, { context }));
+  }
   const data = await res.json().catch(() => ({}));
-  if (res.status === 403) throw new Error(t('reload'));
-  if (!res.ok) throw new Error(data.error || res.statusText);
+  if (res.status === 403) {
+    throw new Error(formatUserError(data.error || t('reload'), { status: res.status, context }));
+  }
+  if (!res.ok) {
+    throw new Error(formatUserError(data.error || res.statusText || `HTTP ${res.status}`, {
+      status: res.status,
+      context,
+    }));
+  }
   return data;
 }
 
@@ -266,6 +289,7 @@ async function revealPathInHost(targetPath, onMessage) {
       '/api/reveal',
       JSON.stringify({ path: targetPath }),
       { 'Content-Type': 'application/json' },
+      { context: 'reveal' },
     );
     if (res && res.status === 'unsupported') {
       const target = res.path || targetPath;
@@ -273,7 +297,7 @@ async function revealPathInHost(targetPath, onMessage) {
       onMessage(copied ? t('revealUnsupportedCopied', target) : t('revealUnsupported', target), !copied);
     }
   } catch (err) {
-    onMessage(err.message, true);
+    onMessage(formatUserError(err, { context: 'reveal' }), true);
   }
 }
 
@@ -281,9 +305,10 @@ function setNotice(text, { isError = false, revealPath = null } = {}) {
   const box = $('notice');
   const txt = $('notice-text');
   const btn = $('notice-reveal');
-  txt.textContent = text || '';
+  const displayText = text ? (isError ? formatUserError(text) : text) : '';
+  txt.textContent = displayText;
   box.classList.toggle('error', isError);
-  box.hidden = !text;
+  box.hidden = !displayText;
   if (revealPath) {
     btn.hidden = false;
     btn.textContent = t('reveal');
@@ -754,6 +779,7 @@ function flushDraft() {
           `/api/revise/${encodeURIComponent(JOB_ID)}/draft`,
           JSON.stringify(payload),
           { 'Content-Type': 'application/json' },
+          { context: 'draft' },
         );
         if (seq === renderSeq && res.render) {
           await preloadRender(res.render);
@@ -772,7 +798,7 @@ function flushDraft() {
         if ($('notice-text').textContent === t('saved')) setNotice('');
       }, 1200);
     } catch (err) {
-      setNotice(err.message, { isError: true });
+      setNotice(formatUserError(err, { context: 'draft' }), { isError: true });
     } finally {
       syncRunning = false;
     }
@@ -1735,6 +1761,18 @@ function handleMeasureClick(event, measure, hudSvg) {
   if (suppressNextClick) return;
   const slot = resolveMeasureClick(event, measure, hudSvg);
   if (!slot) return;
+  if (event.shiftKey) {
+    event.preventDefault();
+    if (isPlaying()) {
+      const tCur = activeAudio().currentTime || 0;
+      if (!selected) selected = resolveLiveSlot(tCur);
+      stopPlayLoop();
+      skipPauseSnap = true;
+      activeAudio().pause();
+    }
+    toggleOnsetSelectionAtSlot(slot);
+    return;
+  }
   clearMultiSelection();
   if (isPlaying()) {
     selected = slot;
@@ -1825,26 +1863,30 @@ function stepSelection(dir, { jumpToEvent = false } = {}) {
   }
 
   const stepTk = SUBDIV_STEP_TICKS[activeSubdiv] || 120;
-  const bar = rev.bars[selected.barIndex];
-  const dur = Math.max(1, bar?.duration_ticks || 1920);
-  const nextTick = dir > 0
-    ? (Math.floor(selected.bar_tick / stepTk) + 1) * stepTk
-    : (Math.ceil(selected.bar_tick / stepTk) - 1) * stepTk;
-
-  if (nextTick >= dur) {
-    if (selected.barIndex + 1 < rev.bars.length) {
-      selectSlot(selected.barIndex + 1, 0, { scroll: true });
-    }
-  } else if (nextTick < 0) {
-    if (selected.barIndex > 0) {
-      const prevBar = rev.bars[selected.barIndex - 1];
-      const prevDur = Math.max(1, prevBar?.duration_ticks || 1920);
-      const lastSlot = Math.max(0, Math.floor((prevDur - 1) / stepTk)) * stepTk;
-      selectSlot(selected.barIndex - 1, lastSlot, { scroll: true });
-    }
-  } else {
-    selectSlot(selected.barIndex, nextTick, { scroll: true });
+  const nextSlot = stepBarGrid(selected.barIndex, selected.bar_tick, dir, stepTk);
+  if (nextSlot) {
+    selectSlot(nextSlot.barIndex, nextSlot.bar_tick, { scroll: true });
   }
+}
+
+function stepBarGrid(barIndex, barTick, dir, stepTk) {
+  const bar = rev?.bars?.[barIndex];
+  if (!bar) return null;
+  const dur = Math.max(1, bar.duration_ticks || 1920);
+  const nextTick = dir > 0
+    ? (Math.floor(barTick / stepTk) + 1) * stepTk
+    : (Math.ceil(barTick / stepTk) - 1) * stepTk;
+  if (nextTick >= dur) {
+    if (barIndex + 1 >= rev.bars.length) return null;
+    return { barIndex: barIndex + 1, bar_tick: 0 };
+  }
+  if (nextTick < 0) {
+    if (barIndex <= 0) return null;
+    const prevDur = Math.max(1, rev.bars[barIndex - 1]?.duration_ticks || 1920);
+    const lastSlot = Math.max(0, Math.floor((prevDur - 1) / stepTk)) * stepTk;
+    return { barIndex: barIndex - 1, bar_tick: lastSlot };
+  }
+  return { barIndex, bar_tick: nextTick };
 }
 
 function findSelectedCol() {
@@ -1868,6 +1910,51 @@ function listAllOnsets() {
 function findOnsetIdx(all, target) {
   if (!target) return -1;
   return all.findIndex((o) => o.barIndex === target.barIndex && o.bar_tick === target.bar_tick);
+}
+
+function toggleOnsetSelectionAtSlot(targetSlot) {
+  if (!rev?.bars?.length || !targetSlot) return;
+  const bar = rev.bars[targetSlot.barIndex];
+  const hasOnset = Boolean(
+    bar?.events?.some((c) => c.bar_tick === targetSlot.bar_tick && c.labels?.length),
+  );
+  if (!hasOnset) return;
+
+  let cur = [];
+  if (selectedOnsets.length >= 2) {
+    pruneSelectedOnsets();
+    cur = selectedOnsets.map((o) => ({ barIndex: o.barIndex, bar_tick: o.bar_tick }));
+  } else if (selected && findSelectedCol()?.labels?.length) {
+    cur = [{ barIndex: selected.barIndex, bar_tick: selected.bar_tick }];
+  }
+
+  const target = { barIndex: targetSlot.barIndex, bar_tick: targetSlot.bar_tick };
+  const wasPresent = cur.some(
+    (o) => o.barIndex === target.barIndex && o.bar_tick === target.bar_tick,
+  );
+  const next = wasPresent
+    ? cur.filter((o) => !(o.barIndex === target.barIndex && o.bar_tick === target.bar_tick))
+    : [...cur, target].sort((a, b) => a.barIndex - b.barIndex || a.bar_tick - b.bar_tick);
+
+  if (next.length >= 2) {
+    selectedOnsets = next;
+    const anchorInNext = selectionAnchor && next.some(
+      (o) => o.barIndex === selectionAnchor.barIndex && o.bar_tick === selectionAnchor.bar_tick,
+    );
+    selectionAnchor = { ...(anchorInNext ? selectionAnchor : next[0]) };
+    selectionFocus = { ...(wasPresent ? next[next.length - 1] : target) };
+    selected = { barIndex: next[0].barIndex, bar_tick: next[0].bar_tick, multirest: null };
+    seekAudioOnly(slotToSeconds(next[0].barIndex, next[0].bar_tick));
+    renderHudOverlays();
+    updatePlayhead();
+    renderDrumStrip();
+    return;
+  }
+  if (next.length === 1) {
+    selectSlot(next[0].barIndex, next[0].bar_tick);
+    return;
+  }
+  selectSlot(target.barIndex, target.bar_tick);
 }
 
 function extendOnsetRangeSelection(dir) {
@@ -1975,32 +2062,12 @@ function shiftSelectedOnsets(dir) {
   }
   if (!targets.length) return;
 
-  const barStarts = new Array(rev.bars.length);
-  let totalTicks = 0;
-  for (let b = 0; b < rev.bars.length; b += 1) {
-    barStarts[b] = totalTicks;
-    totalTicks += Math.max(1, rev.bars[b]?.duration_ticks || 1920);
-  }
-  const absTickToBarTick = (absTick) => {
-    let lo = 0;
-    let hi = rev.bars.length - 1;
-    while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1;
-      if (barStarts[mid] <= absTick) lo = mid;
-      else hi = mid - 1;
-    }
-    return { barIndex: lo, bar_tick: absTick - barStarts[lo] };
-  };
-
   const stepTk = SUBDIV_STEP_TICKS[activeSubdiv] || 120;
   const plan = [];
   for (const src of targets) {
-    const curAbs = barStarts[src.barIndex] + src.bar_tick;
-    const newAbs = targets.length === 1
-      ? (dir > 0 ? (Math.floor(curAbs / stepTk) + 1) * stepTk : (Math.ceil(curAbs / stepTk) - 1) * stepTk)
-      : curAbs + dir * stepTk;
-    if (newAbs < 0 || newAbs >= totalTicks) return;
-    plan.push({ src, dst: absTickToBarTick(newAbs) });
+    const dst = stepBarGrid(src.barIndex, src.bar_tick, dir, stepTk);
+    if (!dst) return;
+    plan.push({ src, dst });
   }
 
   const anchorAtEnd = (
@@ -2037,7 +2104,15 @@ function shiftSelectedOnsets(dir) {
     rev.bars[bIdx].events.sort((a, b) => a.bar_tick - b.bar_tick);
   }
 
-  const newHits = plan.map(({ dst }) => ({ barIndex: dst.barIndex, bar_tick: dst.bar_tick }));
+  const hitSeen = new Set();
+  const newHits = [];
+  for (const { dst } of plan) {
+    const key = `${dst.barIndex}:${dst.bar_tick}`;
+    if (hitSeen.has(key)) continue;
+    hitSeen.add(key);
+    newHits.push({ barIndex: dst.barIndex, bar_tick: dst.bar_tick });
+  }
+  newHits.sort((a, b) => a.barIndex - b.barIndex || a.bar_tick - b.bar_tick);
   if (newHits.length === 1) {
     const h = newHits[0];
     clearMultiSelection();
@@ -2445,17 +2520,20 @@ async function runUnifiedExport() {
   $('modal-score-result').hidden = true;
   $('modal-contrib-result').hidden = true;
 
+  let activeContext = 'draft';
   try {
     await syncPendingDraft();
     const payload = buildDraftPayload();
 
     if (purposes.length > 0) {
+      activeContext = 'engrave';
       statusEl.textContent = t('modalExportingScore');
       const res = await api(
         'POST',
         `/api/revise/${encodeURIComponent(JOB_ID)}/engrave`,
         JSON.stringify({ ...payload, purposes }),
         { 'Content-Type': 'application/json' },
+        { context: 'engrave' },
       );
       if (rev && Array.isArray(res.purposes)) rev.purposes = res.purposes;
       if (res.render) {
@@ -2476,17 +2554,21 @@ async function runUnifiedExport() {
         $('modal-score-path').textContent = res.path || rev?.out_dir || '';
         $('modal-score-reveal').hidden = !res.path;
         $('modal-score-reveal').onclick = () => revealPathInHost(res.path, (msg, isError) => {
-          statusEl.textContent = msg;
+          statusEl.textContent = isError ? formatUserError(msg, { context: 'reveal' }) : msg;
           statusEl.classList.toggle('error', isError);
         });
         dlEl.hidden = true;
       }
-      $('modal-score-warn').textContent = res.warning || '';
-      $('modal-score-warn').hidden = !res.warning;
+      const warnText = res.warning ? formatUserError(res.warning, { context: 'engrave' }) : '';
+      $('modal-score-warn').textContent = warnText;
+      $('modal-score-warn').hidden = !warnText;
       $('modal-score-result').hidden = false;
+      // Show already-completed score output immediately so a subsequent contrib failure won't hide it.
+      $('modal-result').hidden = false;
     }
 
     if (includeContrib) {
+      activeContext = 'contrib';
       statusEl.textContent = t('modalExportingContrib');
       const allBarsVerified = $('contrib-all-verified-cb').checked;
       const contributor = $('contrib-user').value.trim();
@@ -2496,16 +2578,17 @@ async function runUnifiedExport() {
         `/api/revise/${encodeURIComponent(JOB_ID)}/contrib`,
         JSON.stringify({ ...payload, contributor, all_bars_verified: allBarsVerified }),
         { 'Content-Type': 'application/json' },
+        { context: 'contrib' },
       );
       $('modal-contrib-msg').textContent = t('modalContribDone', zres.id);
       $('modal-contrib-size').textContent = `(${megabytes(zres.size_bytes)})`;
       $('modal-contrib-result').hidden = false;
+      $('modal-result').hidden = false;
     }
 
-    $('modal-result').hidden = false;
     statusEl.textContent = t('modalDone');
   } catch (err) {
-    statusEl.textContent = err.message;
+    statusEl.textContent = formatUserError(err, { context: activeContext });
     statusEl.classList.add('error');
   } finally {
     btn.disabled = false;
@@ -2563,7 +2646,7 @@ function bindEvents() {
   }, { passive: false });
 
   $('viewer').addEventListener('pointerdown', (e) => {
-    if (e.button !== 0 || !rev?.bars?.length || !$('export-modal').hidden) return;
+    if (e.button !== 0 || e.shiftKey || !rev?.bars?.length || !$('export-modal').hidden) return;
     if (e.target.closest('input, textarea, button, a, select, label')) return;
     const viewer = $('viewer');
     const vRect = viewer.getBoundingClientRect();
@@ -2654,7 +2737,7 @@ function bindEvents() {
   window.addEventListener('pointercancel', (e) => finishMarqueeDrag(e, true));
 
   $('viewer').addEventListener('click', (e) => {
-    if (suppressNextClick || !selectedOnsets.length) return;
+    if (suppressNextClick || e.shiftKey || !selectedOnsets.length) return;
     if (e.target.closest('.hud-measure-hit, input, textarea, button, a')) return;
     clearMultiSelection();
     renderHudOverlays();
@@ -3014,7 +3097,7 @@ async function toggleApproveCurrentBatchSong() {
       setNotice('已取消本曲确认状态');
     }
   } catch (err) {
-    setNotice(err.message, { isError: true });
+    setNotice(formatUserError(err, { context: 'load' }), { isError: true });
   } finally {
     btn.disabled = false;
   }
@@ -3025,7 +3108,7 @@ async function init() {
   bindEvents();
   try {
     const [revData, batchData] = await Promise.all([
-      api('GET', `/api/revise/${encodeURIComponent(JOB_ID)}`),
+      api('GET', `/api/revise/${encodeURIComponent(JOB_ID)}`, undefined, {}, { context: 'load' }),
       api('GET', '/api/revise/batch').catch(() => null),
     ]);
     rev = revData;
@@ -3064,7 +3147,7 @@ async function init() {
     updatePlayhead();
     renderDrumStrip();
   } catch (err) {
-    setNotice(err.message, { isError: true });
+    setNotice(formatUserError(err, { context: 'load' }), { isError: true });
   }
 }
 

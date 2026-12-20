@@ -86,7 +86,14 @@ button.plain {
   text-underline-offset: 3px;
 }
 button.plain:hover { text-decoration-color: currentColor; }
-button.primary { background: var(--text); color: var(--bg); border-color: var(--text); padding: 5px 18px; }
+button.primary {
+  background: var(--text);
+  color: var(--bg);
+  border-color: var(--text);
+  padding: 5px 18px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 #github-link[hidden] { display: none; }
 #theme-btn, #github-link {
   display: inline-flex;
@@ -156,7 +163,8 @@ input[type=radio], input[type=checkbox] { accent-color: var(--text); margin: 0; 
 #url:focus, #out:focus, #byline:focus { outline: none; border-bottom-color: var(--text); }
 
 .note { color: var(--muted); font-size: 13px; }
-.note.error, .error-text { color: var(--error); }
+#message { flex: 1 1 auto; min-width: 0; line-height: 1.45; overflow-wrap: anywhere; }
+.note.error, .error-text { color: var(--error); line-height: 1.45; overflow-wrap: anywhere; }
 
 .job { padding: 16px 0 18px; border-bottom: 1px solid var(--rule); }
 .job-head { display: flex; align-items: baseline; gap: 14px; }

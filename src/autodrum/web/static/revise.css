@@ -397,7 +397,14 @@ body.revise-page {
   z-index: 31;
 }
 #notice[hidden] { display: none; }
-#notice.error { color: var(--error); border-color: var(--error); }
+#notice > button { flex-shrink: 0; }
+#notice.error {
+  color: var(--error);
+  border-color: var(--error);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
 
 #viewer {
   position: relative;
@@ -684,6 +691,16 @@ body.is-marquee .row-bars-input { pointer-events: none; user-select: none; }
   align-items: center;
   gap: 12px;
   margin-top: 16px;
+}
+.modal-actions > button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+#modal-status {
+  flex: 1 1 auto;
+  min-width: 0;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 #modal-status.error { color: var(--error); }
 .modal-result {

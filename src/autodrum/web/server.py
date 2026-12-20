@@ -55,6 +55,7 @@ STATIC_DIR = Path(__file__).with_name('static')
 STATIC_TYPES = {
     '/app.css': ('app.css', 'text/css; charset=utf-8'),
     '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
+    '/errors.js': ('errors.js', 'text/javascript; charset=utf-8'),
     '/revise.css': ('revise.css', 'text/css; charset=utf-8'),
     '/revise.js': ('revise.js', 'text/javascript; charset=utf-8'),
 }
