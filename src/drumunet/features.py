@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from .config import FPS, StereoLogMelConfig
 
@@ -183,25 +184,26 @@ def _prepare_stereo_waveform(
     return mono, l_buf, r_buf, is_mono
 
 
-def _compute_relative_ild(
-    mel_lr: torch.Tensor,
+def _compute_relative_ild_from_raw(
+    raw_ild: torch.Tensor,
     mel_long: torch.Tensor,
     cfg: StereoLogMelConfig,
 ) -> torch.Tensor:
-    """Compute song-median centered, tanh-compressed, active-gated ILD `[128, T]`."""
-    clip_db = float(cfg.ild_clip_db)
+    """Center clipped `[128, T]` ILD by active per-band lower median and apply soft tanh gate."""
     soft_db = float(cfg.ild_soft_limit_db)
-    raw_ild = (mel_lr[0] - mel_lr[1]).clamp(-clip_db, clip_db)
+    if raw_ild.shape[1] == 0:
+        return torch.zeros_like(raw_ild)
 
-    frame_mean = mel_long.mean(dim=0)
+    mel_long_q = mel_long.detach().cpu() if mel_long.device.type == 'mps' else mel_long
+    frame_mean = mel_long_q.mean(dim=0)
     max_q_cols = 8192
     if frame_mean.shape[0] > max_q_cols:
         step = max(1, int(frame_mean.shape[0]) // max_q_cols)
         fm_sub = frame_mean[::step]
-        mel_sub = mel_long[:, ::step]
+        mel_sub = mel_long_q[:, ::step]
     else:
         fm_sub = frame_mean
-        mel_sub = mel_long
+        mel_sub = mel_long_q
     thr70 = torch.quantile(fm_sub, 0.70)
     act_cols = fm_sub > thr70
     if int(act_cols.sum().item()) > 0:
@@ -213,25 +215,37 @@ def _compute_relative_ild(
 
     n_mels = int(mel_long.shape[0])
     med_mask = mel_long > med_thr_db
-    if raw_ild.device.type == 'cpu':
-        med_ild = torch.zeros((n_mels,), device=mel_long.device, dtype=raw_ild.dtype)
+    if raw_ild.device.type in ('cpu', 'mps'):
+        raw_cpu = raw_ild.detach().cpu()
+        mask_cpu = med_mask.detach().cpu()
+        med_cpu = torch.zeros((n_mels,), dtype=raw_cpu.dtype)
         for f in range(n_mels):
-            idx = med_mask[f]
+            idx = mask_cpu[f]
             if int(idx.sum().item()) >= _MIN_MEDIAN_FRAMES:
-                med_ild[f] = torch.median(raw_ild[f, idx])
-    elif raw_ild.shape[1] > 0:
+                med_cpu[f] = torch.median(raw_cpu[f, idx])
+        med_ild = med_cpu.to(device=raw_ild.device)
+    else:
         counts = med_mask.sum(dim=1)
         masked_vals = torch.where(med_mask, raw_ild, torch.full_like(raw_ild, float('inf')))
         sorted_vals, _ = torch.sort(masked_vals, dim=1)
         mid_idx = ((counts - 1) // 2).clamp_min(0).unsqueeze(1)
         med_raw = sorted_vals.gather(1, mid_idx).squeeze(1)
         med_ild = torch.where(counts >= _MIN_MEDIAN_FRAMES, med_raw, torch.zeros_like(med_raw))
-    else:
-        med_ild = torch.zeros((n_mels,), device=mel_long.device, dtype=raw_ild.dtype)
 
     rel_ild = raw_ild - med_ild[:, None]
     soft_ild = soft_db * torch.tanh(rel_ild / soft_db)
     return torch.where(mel_long > ild_gate_db, soft_ild, torch.zeros_like(soft_ild))
+
+
+def _compute_relative_ild(
+    mel_lr: torch.Tensor,
+    mel_long: torch.Tensor,
+    cfg: StereoLogMelConfig,
+) -> torch.Tensor:
+    """Compute song-median centered, tanh-compressed, active-gated ILD `[128, T]`."""
+    clip_db = float(cfg.ild_clip_db)
+    raw_ild = (mel_lr[0] - mel_lr[1]).clamp(-clip_db, clip_db)
+    return _compute_relative_ild_from_raw(raw_ild, mel_long, cfg)
 
 
 def _compute_logmel_from_wave(
@@ -241,22 +255,21 @@ def _compute_logmel_from_wave(
     cfg: StereoLogMelConfig,
     win_length: int,
     power_scale: float = 1.0,
+    *,
+    center: bool = True,
 ) -> torch.Tensor:
     """Compute bounded Log-Mel spectrogram `[..., n_mels, T]` for 1D `[N]` or 2D `[B, N]` audio."""
-    spec = (
-        torch.stft(
-            wav,
-            n_fft=cfg.n_fft,
-            hop_length=cfg.hop_length,
-            win_length=win_length,
-            window=window,
-            center=True,
-            pad_mode='constant',
-            return_complex=True,
-        )
-        .abs()
-        .square()
-    )
+    stft_kwargs: dict[str, Any] = {
+        'n_fft': cfg.n_fft,
+        'hop_length': cfg.hop_length,
+        'win_length': win_length,
+        'window': window,
+        'center': center,
+        'return_complex': True,
+    }
+    if center:
+        stft_kwargs['pad_mode'] = 'constant'
+    spec = torch.stft(wav, **stft_kwargs).abs().square()
     if power_scale != 1.0:
         spec = spec * float(power_scale)
     return (10.0 * torch.log10(torch.matmul(fb, spec).clamp_min(1e-10))).clamp(
@@ -271,6 +284,7 @@ def extract_stereo_logmel(
     *,
     cfg: StereoLogMelConfig | None = None,
     device: torch.device | str | None = None,
+    chunk_frames: int = 8192,
 ) -> np.ndarray:
     """Extract `[3, 128, T]` `(Mono_512, Mono_2048, RelSoftTanhILD)` from `[2, N]`/`[N]` audio."""
     m = cfg or _DEFAULT_MEL_CFG
@@ -314,25 +328,111 @@ def extract_stereo_logmel(
     fb, w_short, w_long = _get_mel_buffers(dev, m)
     short_win, long_win = int(m.win_lengths[0]), int(m.win_lengths[1])
     stereo_active = not (is_mono or np.array_equal(left, right))
-    if stereo_active:
-        wav_3 = torch.from_numpy(np.ascontiguousarray(np.stack([mono, left, right], axis=0))).to(
-            dev
-        )
-        mel_short = _compute_logmel_from_wave(wav_3[0], fb, w_short, m, short_win)
-        mel_long_3 = _compute_logmel_from_wave(
-            wav_3, fb, w_long, m, long_win, power_scale=float(m.spec_2048_scale)
-        )
-        mel_long = mel_long_3[0]
-        ild = _compute_relative_ild(mel_long_3[1:], mel_long, m)
-    else:
-        wav_m = torch.from_numpy(mono).to(dev)
-        mel_short = _compute_logmel_from_wave(wav_m, fb, w_short, m, short_win)
-        mel_long = _compute_logmel_from_wave(
-            wav_m, fb, w_long, m, long_win, power_scale=float(m.spec_2048_scale)
-        )
-        ild = torch.zeros_like(mel_long)
+    hop = int(m.hop_length)
+    n_fft = int(m.n_fft)
+    pad = n_fft // 2
+    n_samples = int(mono.shape[0])
+    n_frames = n_samples // hop + 1
+    c_frames = max(1, int(chunk_frames))
 
-    return torch.stack([mel_short, mel_long, ild], dim=0).cpu().numpy().astype(np.float32)
+    if dev.type == 'cuda' and n_frames <= c_frames:
+        if stereo_active:
+            wav_3 = torch.from_numpy(
+                np.ascontiguousarray(np.stack([mono, left, right], axis=0))
+            ).to(dev)
+            mel_short = _compute_logmel_from_wave(wav_3[0], fb, w_short, m, short_win)
+            mel_long_3 = _compute_logmel_from_wave(
+                wav_3, fb, w_long, m, long_win, power_scale=float(m.spec_2048_scale)
+            )
+            mel_long = mel_long_3[0]
+            ild = _compute_relative_ild(mel_long_3[1:], mel_long, m)
+        else:
+            wav_m = torch.from_numpy(mono).to(dev)
+            mel_short = _compute_logmel_from_wave(wav_m, fb, w_short, m, short_win)
+            mel_long = _compute_logmel_from_wave(
+                wav_m, fb, w_long, m, long_win, power_scale=float(m.spec_2048_scale)
+            )
+            ild = torch.zeros_like(mel_long)
+        return torch.stack([mel_short, mel_long, ild], dim=0).cpu().numpy().astype(np.float32)
+
+    clip_db = float(m.ild_clip_db)
+    out = torch.empty((3, int(m.n_mels), n_frames), dtype=torch.float32)
+    raw_ild = torch.empty((int(m.n_mels), n_frames), dtype=torch.float32) if stereo_active else None
+    mono_32 = np.ascontiguousarray(mono, dtype=np.float32)
+    left_32 = np.ascontiguousarray(left, dtype=np.float32) if stereo_active else None
+    right_32 = np.ascontiguousarray(right, dtype=np.float32) if stereo_active else None
+
+    try:
+        for f0 in range(0, n_frames, c_frames):
+            f1 = min(n_frames, f0 + c_frames)
+            raw_s = f0 * hop - pad
+            raw_e = (f1 - 1) * hop + n_fft - pad
+            copy_s = max(0, raw_s)
+            copy_e = max(copy_s, min(n_samples, raw_e))
+            pad_l = copy_s - raw_s
+            pad_r = raw_e - copy_e
+
+            if stereo_active:
+                assert left_32 is not None and right_32 is not None and raw_ild is not None
+                wav_c = torch.from_numpy(
+                    np.ascontiguousarray(
+                        np.stack(
+                            [
+                                mono_32[copy_s:copy_e],
+                                left_32[copy_s:copy_e],
+                                right_32[copy_s:copy_e],
+                            ],
+                            axis=0,
+                        )
+                    )
+                ).to(dev)
+                if pad_l > 0 or pad_r > 0:
+                    wav_c = F.pad(wav_c, (pad_l, pad_r), mode='constant', value=0.0)
+                mel_short_c = _compute_logmel_from_wave(
+                    wav_c[0], fb, w_short, m, short_win, center=False
+                )
+                mel_long_3_c = _compute_logmel_from_wave(
+                    wav_c,
+                    fb,
+                    w_long,
+                    m,
+                    long_win,
+                    power_scale=float(m.spec_2048_scale),
+                    center=False,
+                )
+                out[0, :, f0:f1] = mel_short_c.cpu()
+                out[1, :, f0:f1] = mel_long_3_c[0].cpu()
+                raw_ild[:, f0:f1] = (
+                    (mel_long_3_c[1] - mel_long_3_c[2]).clamp(-clip_db, clip_db).cpu()
+                )
+            else:
+                wav_m_c = torch.from_numpy(np.ascontiguousarray(mono_32[copy_s:copy_e])).to(dev)
+                if pad_l > 0 or pad_r > 0:
+                    wav_m_c = F.pad(wav_m_c, (pad_l, pad_r), mode='constant', value=0.0)
+                mel_short_c = _compute_logmel_from_wave(
+                    wav_m_c, fb, w_short, m, short_win, center=False
+                )
+                mel_long_c = _compute_logmel_from_wave(
+                    wav_m_c,
+                    fb,
+                    w_long,
+                    m,
+                    long_win,
+                    power_scale=float(m.spec_2048_scale),
+                    center=False,
+                )
+                out[0, :, f0:f1] = mel_short_c.cpu()
+                out[1, :, f0:f1] = mel_long_c.cpu()
+    finally:
+        if dev.type == 'mps':
+            torch.mps.empty_cache()
+
+    if stereo_active:
+        assert raw_ild is not None
+        out[2] = _compute_relative_ild_from_raw(raw_ild, out[1], m)
+    else:
+        out[2].zero_()
+    return np.ascontiguousarray(out.numpy(), dtype=np.float32)
 
 
 def extract_stereo_logmel_from_file(

@@ -90,6 +90,22 @@ class DrumUNetConfig:
     song_event_dropout: float = 0.15
     mixstyle_prob: float = 0.0
     mixstyle_alpha: float = 0.3
+    bottleneck_kit_cal: bool = False
+    separate_onset_kit_cal: bool = False
+    metric_field_slots: int = 48
+    metric_field_dim: int = 192
+    metric_field_layers: int = 0
+    metric_field_heads: int = 6
+    metric_field_local_heads: int = 0
+    metric_field_ref_keys: float = 4.0
+    metric_field_dropout: float = 0.20
+    song_ssmax: bool = False
+    song_ssmax_kit_ref: float = 2016.0
+    song_ssmax_event_ref: float = 88.0
+    metric_field_ev_gate: bool = False
+    metric_field_bar_affinity: bool = False
+    detach_onset_kit_cal: bool = False
+    drop_path: float = 0.0
 
     @property
     def effective_decoder_dropout(self) -> float:
@@ -177,6 +193,56 @@ class DrumUNetConfig:
             raise ValueError(f'mixstyle_prob ({self.mixstyle_prob}) must lie in [0, 1]')
         if float(self.mixstyle_alpha) <= 0.0:
             raise ValueError(f'mixstyle_alpha ({self.mixstyle_alpha}) must be positive')
+        if bool(self.separate_onset_kit_cal) and not bool(self.bottleneck_kit_cal):
+            raise ValueError('separate_onset_kit_cal=True requires bottleneck_kit_cal=True')
+        if int(self.metric_field_layers) < 0:
+            raise ValueError(
+                f'metric_field_layers ({self.metric_field_layers}) must be non-negative'
+            )
+        if not (0.0 <= float(self.metric_field_dropout) < 1.0):
+            raise ValueError(
+                f'metric_field_dropout ({self.metric_field_dropout}) must lie in [0, 1)'
+            )
+        if int(self.metric_field_layers) > 0:
+            if int(self.metric_field_slots) < 4:
+                raise ValueError(
+                    f'metric_field_slots ({self.metric_field_slots}) must be >= 4'
+                )
+            if int(self.metric_field_dim) <= 0 or int(self.metric_field_heads) <= 0:
+                raise ValueError('metric_field_dim and metric_field_heads must be positive')
+            if int(self.metric_field_dim) % int(self.metric_field_heads) != 0:
+                raise ValueError(
+                    f'metric_field_dim ({self.metric_field_dim}) must be divisible by '
+                    f'metric_field_heads ({self.metric_field_heads})'
+                )
+            if not (0 <= int(self.metric_field_local_heads) <= int(self.metric_field_heads)):
+                raise ValueError(
+                    f'metric_field_local_heads ({self.metric_field_local_heads}) must lie in '
+                    f'[0, metric_field_heads ({self.metric_field_heads})]'
+                )
+            if float(self.metric_field_ref_keys) <= 0.0:
+                raise ValueError(
+                    f'metric_field_ref_keys ({self.metric_field_ref_keys}) must be positive'
+                )
+        if bool(self.song_ssmax):
+            if float(self.song_ssmax_kit_ref) <= 1.0:
+                raise ValueError(
+                    f'song_ssmax_kit_ref ({self.song_ssmax_kit_ref}) must be > 1.0'
+                )
+            if float(self.song_ssmax_event_ref) <= 1.0:
+                raise ValueError(
+                    f'song_ssmax_event_ref ({self.song_ssmax_event_ref}) must be > 1.0'
+                )
+        if (bool(self.metric_field_ev_gate) or bool(self.metric_field_bar_affinity)) and (
+            int(self.metric_field_layers) <= 0
+        ):
+            raise ValueError(
+                'metric_field_ev_gate / metric_field_bar_affinity require metric_field_layers > 0'
+            )
+        if bool(self.detach_onset_kit_cal) and not bool(self.separate_onset_kit_cal):
+            raise ValueError('detach_onset_kit_cal=True requires separate_onset_kit_cal=True')
+        if not (0.0 <= float(self.drop_path) < 1.0):
+            raise ValueError(f'drop_path ({self.drop_path}) must lie in [0, 1)')
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize all configuration fields into a JSON-compatible dictionary."""
@@ -195,6 +261,9 @@ class DrumUNetConfig:
             'mixstyle_prob',
             'mixstyle_alpha',
             'song_event_dropout',
+            'metric_field_dropout',
+            'drop_path',
+            'detach_onset_kit_cal',
         ):
             doc.pop(key, None)
         return doc

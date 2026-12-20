@@ -418,31 +418,39 @@ class DrumUNetTranscriber:
                 raise ValueError(f'Expected 3D [C, F, T] feature array, got shape {raw_arr.shape}')
             raw_t = torch.from_numpy(np.ascontiguousarray(raw_arr)).to(self.device)
             feat: np.ndarray | torch.Tensor = ((raw_t - self._mean_t) * self._inv_scale_t)[None]
+            del raw_t
             if self._native_fp16:
                 feat = feat.half()
         else:
             feat = normalize_logmel(raw_mel, self.global_mean, self.global_scale)
 
-        with self._autocast_ctx():
-            h1, h2, p2_tf, b1 = encode_song_chunked(
-                self.model,
-                feat,
-                self.device,
-                chunk=self.chunk_frames,
-                halo=self.model.cfg.chunk_halo_frames,
-            )
-            onsets_per_bar, energies_per_bar = self.model.infer_song_bars(
-                h1,
-                h2,
-                p2_tf,
-                b1,
-                bar_list,
-                self.device,
-                threshold=thr,
-                min_dist_frames=min_dist,
-                batch_mode=batch_mode,
-            )
-            del h1, h2, p2_tf, b1
+        try:
+            with self._autocast_ctx():
+                h1, h2, p2_tf, b1 = encode_song_chunked(
+                    self.model,
+                    feat,
+                    self.device,
+                    chunk=self.chunk_frames,
+                    halo=self.model.cfg.chunk_halo_frames,
+                )
+                del feat
+                if self.device.type == 'mps':
+                    torch.mps.empty_cache()
+                onsets_per_bar, energies_per_bar = self.model.infer_song_bars(
+                    h1,
+                    h2,
+                    p2_tf,
+                    b1,
+                    bar_list,
+                    self.device,
+                    threshold=thr,
+                    min_dist_frames=min_dist,
+                    batch_mode=batch_mode,
+                )
+                del h1, h2, p2_tf, b1
+        finally:
+            if self.device.type == 'mps':
+                torch.mps.empty_cache()
 
         out: dict[str, Any] = {
             'mode': 'drumunet',

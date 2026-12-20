@@ -16,12 +16,15 @@ from drumunet import (
     CANONICAL_DRUM_LABELS,
     DEFAULT_GROOVE_HMM_CONFIG,
     DRUMUNET_CHECKPOINT_NAME,
+    BandKitCalibrator,
+    BarPhaseMetricField,
     DrumUNet,
     DrumUNetConfig,
     DrumUNetResourceError,
     DrumUNetTranscriber,
     GrooveHMMConfig,
     MaskedFreqMixStyle,
+    SongEventContext,
     StereoLogMelConfig,
     apply_groove_hmm_to_probs,
     configure_device,
@@ -493,7 +496,7 @@ def test_drumunet_default_checkpoint_download_and_zero_ckpt_cli(
     monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'Xdg'))
     assert res_mod.default_model_cache() == tmp_path / 'Xdg' / 'autodrum' / 'models'
 
-    assert DRUMUNET_CHECKPOINT_NAME == 'drumunet_20261216.pt'
+    assert DRUMUNET_CHECKPOINT_NAME == 'drumunet_20261220.pt'
 
     cache_dir = tmp_path / 'cache'
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1100,3 +1103,476 @@ def test_coarse_event_bucketing_vectorized_ild_and_warmup_decoder(
     monkeypatch.setattr(tr.model, 'infer_song_bars', spy_infer)
     tr.warmup()
     assert called == [0.0]
+
+
+def test_metric_field_config_validation_param_count_and_checkpoint_compat(tmp_path: Path) -> None:
+    for bad_kwargs in (
+        {'separate_onset_kit_cal': True, 'bottleneck_kit_cal': False},
+        {'metric_field_layers': -1},
+        {'metric_field_layers': 2, 'metric_field_slots': 2},
+        {'metric_field_layers': 2, 'metric_field_dim': 10, 'metric_field_heads': 4},
+        {'metric_field_layers': 2, 'metric_field_heads': 4, 'metric_field_local_heads': 5},
+        {'song_ssmax': True, 'song_ssmax_kit_ref': 1.0},
+        {'song_ssmax': True, 'song_ssmax_event_ref': 0.5},
+        {'drop_path': 1.0},
+        {'metric_field_dropout': 1.0},
+    ):
+        with pytest.raises(ValueError):
+            DrumUNetConfig(**bad_kwargs)  # type: ignore[arg-type]
+
+    cfg_mf = DrumUNetConfig(
+        bottleneck_kit_cal=True,
+        separate_onset_kit_cal=True,
+        metric_field_slots=48,
+        metric_field_dim=192,
+        metric_field_layers=2,
+        metric_field_heads=6,
+        metric_field_local_heads=0,
+        metric_field_ref_keys=4.0,
+        metric_field_dropout=0.20,
+        song_ssmax=True,
+        song_ssmax_kit_ref=2016.0,
+        song_ssmax_event_ref=88.0,
+        drop_path=0.05,
+    )
+    inf_doc = cfg_mf.to_inference_dict()
+    assert 'drop_path' not in inf_doc
+    assert 'metric_field_dropout' not in inf_doc
+    assert inf_doc['song_ssmax'] is True
+    assert inf_doc['bottleneck_kit_cal'] is True
+    assert inf_doc['separate_onset_kit_cal'] is True
+
+    cands = _make_s59_candidates()
+    model = DrumUNet(cfg_mf, cands).eval()
+    assert sum(p.numel() for p in model.parameters()) == 12949051
+    assert len(model.state_dict()) == 565
+    assert model.onset_band_kit_cal is not None
+    assert model.metric_field is not None
+    assert not hasattr(model, 'metric_to_event')
+
+    ckpt_path = tmp_path / 'metric_field_roundtrip.pt'
+    torch.save(
+        {
+            'model_arch': 'DrumUNet',
+            'label_vocabulary': list(CANONICAL_DRUM_LABELS),
+            'candidates': cands,
+            'model_config': inf_doc,
+            'mel_config': StereoLogMelConfig().to_dict(),
+            'global_mean': np.zeros((3, 128), dtype=np.float32),
+            'global_scale': np.ones((3, 128), dtype=np.float32),
+            'model_state_dict': model.state_dict(),
+        },
+        ckpt_path,
+    )
+    loaded, _ = load_drumunet_checkpoint(ckpt_path, torch.device('cpu'))
+    assert sum(p.numel() for p in loaded.parameters()) == 12949051
+
+
+def test_ssmax_padding_invariance_and_metric_field_equivariance() -> None:
+    torch.manual_seed(104)
+    cal = BandKitCalibrator(
+        32,
+        8,
+        48,
+        4,
+        dropout=0.0,
+        n_pool_heads=2,
+        return_2d=False,
+        use_ssmax=True,
+        ssmax_ref_len=2016.0,
+    ).eval()
+    torch.nn.init.normal_(cal.attn_score.weight, mean=0.0, std=0.4)
+    kv_short = torch.randn(1, 24, 8, 32)
+    kv_pad = torch.cat((kv_short, torch.randn(1, 40, 8, 32) * 8.0), dim=1)
+    v_short = torch.ones(1, 24, dtype=torch.bool)
+    v_pad = torch.cat((v_short, torch.zeros(1, 40, dtype=torch.bool)), dim=1)
+    with torch.inference_mode():
+        g1, b1, h1 = cal.pool_band_film(kv_short, v_short)
+        g2, b2, h2 = cal.pool_band_film(kv_pad, v_pad)
+        assert bool(h1.all()) and bool(h2.all())
+        assert float((g1 - g2).abs().max().item()) < 1e-5
+        assert float((b1 - b2).abs().max().item()) < 1e-5
+
+    sec = SongEventContext(
+        32, 4, 64, 2, dropout=0.0, ref_keys=4.0, use_ssmax=True, ssmax_ref_len=88.0
+    ).eval()
+    x_short = torch.randn(1, 10, 32)
+    b_short = torch.tensor([[0, 0, 1, 1, 2, 2, 3, 3, 4, 4]], dtype=torch.long)
+    ev_short = torch.ones(1, 10, dtype=torch.bool)
+    x_pad = torch.cat((x_short, torch.randn(1, 12, 32) * 6.0), dim=1)
+    b_pad = torch.cat((b_short, torch.zeros(1, 12, dtype=torch.long)), dim=1)
+    ev_pad = torch.cat((ev_short, torch.zeros(1, 12, dtype=torch.bool)), dim=1)
+    with torch.inference_mode():
+        o_short = sec.forward_packed(x_short, b_short, ev_short)
+        o_pad = sec.forward_packed(x_pad, b_pad, ev_pad)[:, :10]
+        assert float((o_short - o_pad).abs().max().item()) < 1e-5
+
+    # BarPhaseMetricField circular phase-shift equivariance
+    mf = BarPhaseMetricField(
+        16, 24, n_slots=16, n_layers=2, n_heads=4, dropout=0.0, ref_keys=4.0
+    ).eval()
+    n_frames = 64  # exact 4 frames per slot across 16 slots
+    dur = torch.tensor([1.0, 1.0], dtype=torch.float32)
+    rel = (
+        ((torch.arange(n_frames, dtype=torch.float32) + 0.5) / float(n_frames))
+        .unsqueeze(0)
+        .expand(2, -1)
+    )
+    feats = torch.randn(2, n_frames, 16)
+    feats_shift = torch.roll(feats, shifts=3 * (n_frames // 16), dims=1)
+    with torch.inference_mode():
+        g_base = mf.forward_song(
+            mf.encode_bars_to_grid(feats, None, None, rel, dur), [0, 1]
+        )
+        g_shift = mf.forward_song(
+            mf.encode_bars_to_grid(feats_shift, None, None, rel, dur), [0, 1]
+        )
+        assert float((torch.roll(g_base, shifts=3, dims=1) - g_shift).abs().max().item()) < 1e-5
+        s0 = mf.sample_circular_phase(g_base[:1], torch.tensor([[0.0]]), dur[:1])
+        s1 = mf.sample_circular_phase(g_base[:1], torch.tensor([[1.0]]), dur[:1])
+        assert float((s0 - s1).abs().max().item()) < 1e-6
+
+
+def test_chunked_split_trunk_forward_and_transcriber_roundtrip(tmp_path: Path) -> None:
+    torch.manual_seed(2026)
+    cands = _make_s59_candidates()
+    cfg = DrumUNetConfig(
+        in_channels=3,
+        n_mels=16,
+        d_model=24,
+        band_proj_channels=4,
+        freq_downsample=8,
+        tf_layers=1,
+        tf_channels=16,
+        tf_heads=2,
+        tf_dilations=(1,),
+        temporal_dilations=(1, 2),
+        n_heads=4,
+        ffn_dim=48,
+        encoder_layers=1,
+        decoder_layers=1,
+        onset_band_dim=8,
+        band_cal_heads=2,
+        band_offsets=(1.0, 3.0),
+        song_event_layers=1,
+        song_event_heads=4,
+        song_event_ref_keys=4.0,
+        head_mlp_hidden=24,
+        bottleneck_kit_cal=True,
+        separate_onset_kit_cal=True,
+        metric_field_slots=16,
+        metric_field_dim=24,
+        metric_field_layers=2,
+        metric_field_heads=4,
+        metric_field_dropout=0.1,
+        song_ssmax=True,
+        song_ssmax_kit_ref=64.0,
+        song_ssmax_event_ref=12.0,
+        drop_path=0.1,
+        chunk_halo_frames=64,
+    )
+    model = DrumUNet(cfg, cands).eval()
+    feat = torch.randn((1, 3, 16, 260), dtype=torch.float32)
+    bars = [
+        {'bar_index': 0, 'start_seconds': 0.1, 'end_seconds': 0.7},
+        {'bar_index': 1, 'start_seconds': 0.7, 'end_seconds': 1.3},
+    ]
+    with torch.inference_mode():
+        u_e1, u_h2, u_tf, u_b1 = encode_song_chunked(
+            model, feat, torch.device('cpu'), chunk=512, halo=64
+        )
+        c_e1, c_h2, c_tf, c_b1 = encode_song_chunked(
+            model, feat, torch.device('cpu'), chunk=100, halo=64
+        )
+        assert float((u_e1 - c_e1).abs().max()) < 1e-4
+        assert float((u_h2 - c_h2).abs().max()) < 1e-4
+        assert float((u_tf - c_tf).abs().max()) < 1e-4
+        assert float((u_b1 - c_b1).abs().max()) < 1e-4
+
+        s_ts, s_e = model.infer_song_bars(
+            c_e1, c_h2, c_tf, c_b1, bars, torch.device('cpu'), threshold=0.0, batch_mode='serial'
+        )
+        b_ts, b_e = model.infer_song_bars(
+            c_e1, c_h2, c_tf, c_b1, bars, torch.device('cpu'), threshold=0.0, batch_mode='batched'
+        )
+        for st, bt, se, be in zip(s_ts, b_ts, s_e, b_e, strict=True):
+            assert st == pytest.approx(bt, abs=1e-5)
+            assert float(np.max(np.abs(se - be))) < 1e-4
+
+    # Training pass with gradient flow through split trunk, metric field, and SSMax scalars
+    model.train()
+    feat_b = torch.randn(2, 3, 16, 120)
+    on_logits, u_sub, p_sub = model(
+        feat_b,
+        torch.tensor([110, 120]),
+        torch.tensor([0, 10]),
+        torch.tensor([90, 96]),
+        torch.linspace(-0.05, 0.5, 96).unsqueeze(0).expand(2, -1),
+        torch.tensor([0, 5]),
+        torch.tensor([40, 48]),
+        torch.linspace(-0.05, 0.5, 48).unsqueeze(0).expand(2, -1),
+        torch.tensor([0.45, 0.50]),
+        torch.tensor([[10.0, 20.0], [15.0, 0.0]]),
+        torch.tensor([[0.10, 0.22], [0.15, 0.0]]),
+        torch.tensor([[True, True], [True, False]]),
+        song_ids=torch.tensor([7, 7]),
+        bar_indices=torch.tensor([0, 1]),
+    )
+    loss = on_logits.sum() + u_sub.sum() + p_sub.sum()
+    loss.backward()
+    assert model.band_kit_cal.ssmax_raw.grad is not None
+    assert model.onset_band_kit_cal is not None
+    assert model.onset_band_kit_cal.ssmax_raw.grad is not None
+    assert model.song_event_ctx.layers[0].ssmax_raw.grad is not None
+    assert model.onset_metric_gate is not None and model.onset_metric_gate.grad is not None
+
+    ckpt = tmp_path / 'metric_field_infer.pt'
+    _save_dummy_drumunet_ckpt(ckpt, cfg, seed=104, include_groove_hmm=True)
+    tr = DrumUNetTranscriber(
+        ckpt, device='cpu', precision='fp32', decoding='mbr_f1', mbr_threshold=0.42
+    )
+    tr.warmup()
+    mel = np.random.default_rng(104).normal(-25.0, 5.0, size=(3, 16, 180)).astype(np.float32)
+    out = tr.transcribe_mel(mel, bars=bars, threshold=0.0)
+    assert out['decoding'] == 'mbr_f1'
+    assert out['groove_hmm'] == DEFAULT_GROOVE_HMM_CONFIG.to_dict()
+
+
+def test_chunked_extract_stereo_logmel_exact_parity() -> None:
+    rng = np.random.default_rng(20261220)
+    for n_samples in (44100 * 3 + 123, 150):
+        stereo = rng.normal(0.0, 0.08, size=(2, n_samples)).astype(np.float32)
+        mono = rng.normal(0.0, 0.08, size=(n_samples,)).astype(np.float32)
+        for dev in ('cpu', 'mps') if torch.backends.mps.is_available() else ('cpu',):
+            ref_s = extract_stereo_logmel(stereo, 44100, device=dev, chunk_frames=100000)
+            chk_s = extract_stereo_logmel(stereo, 44100, device=dev, chunk_frames=256)
+            assert ref_s.shape == chk_s.shape
+            assert float(np.max(np.abs(ref_s - chk_s))) < 1e-5
+
+            ref_m = extract_stereo_logmel(mono, 44100, device=dev, chunk_frames=100000)
+            chk_m = extract_stereo_logmel(mono, 44100, device=dev, chunk_frames=256)
+            assert ref_m.shape == chk_m.shape
+            assert float(np.max(np.abs(ref_m - chk_m))) < 1e-5
+            assert float(np.max(np.abs(chk_m[2]))) == 0.0
+
+    if torch.backends.mps.is_available():
+        stereo = rng.normal(0.0, 0.08, size=(2, 44100 * 3 + 123)).astype(np.float32)
+        f_cpu = extract_stereo_logmel(stereo, 44100, device='cpu', chunk_frames=256)
+        f_mps = extract_stereo_logmel(stereo, 44100, device='mps', chunk_frames=256)
+        assert float(np.mean(np.abs(f_cpu - f_mps))) < 1e-4
+
+
+def test_streaming_band_kit_cal_exact_parity() -> None:
+    for use_ssmax in (False, True):
+        torch.manual_seed(17 + int(use_ssmax))
+        cal = BandKitCalibrator(
+            32,
+            8,
+            48,
+            4,
+            dropout=0.0,
+            n_pool_heads=3,
+            return_2d=True,
+            use_ssmax=use_ssmax,
+            ssmax_ref_len=2016.0,
+        ).eval()
+        torch.nn.init.normal_(cal.attn_score.weight, mean=0.0, std=0.4)
+        torch.nn.init.normal_(cal.film_head.weight, mean=0.0, std=0.1)
+        torch.nn.init.normal_(cal.film_head.bias, mean=0.0, std=0.1)
+
+        p2_tf = torch.randn(2, 32, 8, 130)
+        kv_tf = p2_tf.permute(0, 3, 2, 1).contiguous()
+        kv_valid = torch.ones((2, 130), dtype=torch.bool)
+        with torch.inference_mode():
+            g_ref, b_ref, h_ref = cal.pool_band_film(kv_tf, kv_valid)
+            g_str, b_str, h_str = cal.pool_band_film_from_tf(p2_tf, chunk_t=37)
+        assert torch.equal(h_ref, h_str)
+        assert float((g_ref - g_str).abs().max().item()) < 1e-5
+        assert float((b_ref - b_str).abs().max().item()) < 1e-5
+
+        p2_empty = torch.randn(2, 32, 8, 0)
+        with torch.inference_mode():
+            ge, be, he = cal.pool_band_film_from_tf(p2_empty, chunk_t=37)
+        assert not bool(he.any()) and ge.shape == (2, 8, 32) and be.shape == (2, 8, 32)
+
+    p2_long = torch.randn(1, 32, 8, 4200, requires_grad=True)
+    g_long = torch.randn(1, 8, 32)
+    b_long = torch.randn(1, 8, 32)
+    dh_grad, p2c_grad = cal.apply_to_tf_and_2d(p2_long, g_long, b_long)
+    with torch.inference_mode():
+        dh_inf, p2c_inf = cal.apply_to_tf_and_2d(p2_long.detach(), g_long, b_long)
+    assert float((dh_grad.detach() - dh_inf).abs().max().item()) < 1e-5
+    assert float((p2c_grad.detach() - p2c_inf).abs().max().item()) < 1e-5
+
+
+def test_chunked_song_event_context_exact_parity() -> None:
+    for use_ssmax in (False, True):
+        torch.manual_seed(91 + int(use_ssmax))
+        sec = SongEventContext(
+            48, 4, 96, 2, dropout=0.1, ref_keys=12.0, use_ssmax=use_ssmax, ssmax_ref_len=88.0
+        ).eval()
+        bsz, seq_len = 2, 160
+        x = torch.randn(bsz, seq_len, 48)
+        bar_idx = torch.stack(
+            [
+                torch.sort(torch.randint(0, 40, (seq_len,), dtype=torch.long)).values,
+                torch.sort(torch.randint(0, 35, (seq_len,), dtype=torch.long)).values,
+            ],
+            dim=0,
+        )
+        valid = torch.ones((bsz, seq_len), dtype=torch.bool)
+        valid[1, 137:] = False
+        bar_idx[1, 137:] = 0
+        with torch.inference_mode():
+            ref = sec.forward_packed(x, bar_idx, valid, q_chunk=1000)
+            chk = sec.forward_packed(x, bar_idx, valid, q_chunk=32)
+        assert float((ref - chk).abs().max().item()) < 1e-5
+        assert float(chk[1, 137:].abs().max().item()) == 0.0
+
+
+def test_metric_field_ev_gate_bar_affinity_detach_and_roundtrip(tmp_path: Path) -> None:
+    torch.manual_seed(20261220)
+    mf = BarPhaseMetricField(
+        16,
+        24,
+        n_slots=16,
+        n_layers=2,
+        n_heads=4,
+        dropout=0.0,
+        ref_keys=4.0,
+        use_bar_affinity=True,
+    ).eval()
+    n_frames = 64
+    dur = torch.tensor([1.0, 1.0], dtype=torch.float32)
+    rel = (
+        ((torch.arange(n_frames, dtype=torch.float32) + 0.5) / float(n_frames))
+        .unsqueeze(0)
+        .expand(2, -1)
+    )
+    feats = torch.randn(2, n_frames, 16)
+    feats_shift = torch.roll(feats, shifts=3 * (n_frames // 16), dims=1)
+    with torch.inference_mode():
+        g_base = mf.forward_song(
+            mf.encode_bars_to_grid(feats, None, None, rel, dur), [0, 1]
+        )
+        g_shift = mf.forward_song(
+            mf.encode_bars_to_grid(feats_shift, None, None, rel, dur), [0, 1]
+        )
+        assert float((torch.roll(g_base, shifts=3, dims=1) - g_shift).abs().max().item()) < 1e-5
+
+    cands = _make_s59_candidates()
+    cfg = DrumUNetConfig(
+        in_channels=3,
+        n_mels=16,
+        d_model=24,
+        band_proj_channels=4,
+        freq_downsample=8,
+        tf_layers=1,
+        tf_channels=16,
+        tf_heads=2,
+        tf_dilations=(1,),
+        temporal_dilations=(1, 2),
+        n_heads=4,
+        ffn_dim=48,
+        encoder_layers=1,
+        decoder_layers=1,
+        onset_band_dim=8,
+        band_cal_heads=2,
+        band_offsets=(1.0, 3.0),
+        song_event_layers=1,
+        song_event_heads=4,
+        song_event_ref_keys=4.0,
+        head_mlp_hidden=24,
+        bottleneck_kit_cal=True,
+        separate_onset_kit_cal=True,
+        detach_onset_kit_cal=True,
+        metric_field_slots=16,
+        metric_field_dim=24,
+        metric_field_layers=2,
+        metric_field_heads=4,
+        metric_field_dropout=0.1,
+        metric_field_ev_gate=True,
+        metric_field_bar_affinity=True,
+        song_ssmax=True,
+        song_ssmax_kit_ref=64.0,
+        song_ssmax_event_ref=12.0,
+        chunk_halo_frames=64,
+    )
+    inf_dict = cfg.to_inference_dict()
+    assert inf_dict['metric_field_ev_gate'] is True
+    assert inf_dict['metric_field_bar_affinity'] is True
+    assert 'detach_onset_kit_cal' not in inf_dict
+
+    model = DrumUNet(cfg, cands).eval()
+    feat = torch.randn((1, 3, 16, 200), dtype=torch.float32)
+    bars = [
+        {'bar_index': 0, 'start_seconds': 0.1, 'end_seconds': 0.65},
+        {'bar_index': 1, 'start_seconds': 0.65, 'end_seconds': 1.2},
+    ]
+    with torch.inference_mode():
+        e1, h2, p2_tf, b1 = encode_song_chunked(
+            model, feat, torch.device('cpu'), chunk=100, halo=64
+        )
+        s_ts, s_e = model.infer_song_bars(
+            e1, h2, p2_tf, b1, bars, torch.device('cpu'), threshold=0.0, batch_mode='serial'
+        )
+        b_ts, b_e = model.infer_song_bars(
+            e1, h2, p2_tf, b1, bars, torch.device('cpu'), threshold=0.0, batch_mode='batched'
+        )
+        for st, bt, se, be in zip(s_ts, b_ts, s_e, b_e, strict=True):
+            assert st == pytest.approx(bt, abs=1e-5)
+            assert float(np.max(np.abs(se - be))) < 1e-4
+
+    # Training pass: verify ev_gate & bar_affinity grads and detach isolation of onset_band_kit_cal
+    model.train()
+    feat_b = torch.randn(2, 3, 16, 120)
+    on_logits, u_sub, p_sub = model(
+        feat_b,
+        torch.tensor([110, 120]),
+        torch.tensor([0, 10]),
+        torch.tensor([90, 96]),
+        torch.linspace(-0.05, 0.5, 96).unsqueeze(0).expand(2, -1),
+        torch.tensor([0, 5]),
+        torch.tensor([40, 48]),
+        torch.linspace(-0.05, 0.5, 48).unsqueeze(0).expand(2, -1),
+        torch.tensor([0.45, 0.50]),
+        torch.tensor([[10.0, 20.0], [15.0, 0.0]]),
+        torch.tensor([[0.10, 0.22], [0.15, 0.0]]),
+        torch.tensor([[True, True], [True, False]]),
+        song_ids=torch.tensor([7, 7]),
+        bar_indices=torch.tensor([0, 1]),
+    )
+    loss = on_logits.sum() + u_sub.sum() + p_sub.sum()
+    loss.backward()
+    assert model.onset_metric_ev_gate is not None
+    ev_lin = model.onset_metric_ev_gate[-1]
+    assert isinstance(ev_lin, torch.nn.Linear)
+    assert ev_lin.weight.grad is not None
+    assert model.metric_field is not None
+    assert model.metric_field.layers[0].bar_aff_gate is not None
+    assert model.metric_field.layers[0].bar_aff_gate.grad is not None
+
+    model.zero_grad(set_to_none=True)
+    p2_in = torch.randn(2, 16, 2, 60, requires_grad=True)
+    h2_in = torch.randn(2, 24, 60, requires_grad=False)
+    _h2_cls, _p2_cal, h2_onset = model._compute_batch_kit_states(
+        p2_in,
+        h2_in,
+        torch.tensor([55, 60]),
+        torch.arange(48).unsqueeze(0).expand(2, -1),
+        torch.ones(2, 48, dtype=torch.bool),
+        torch.tensor([7, 7]),
+    )
+    h2_onset.sum().backward()
+    assert p2_in.grad is None
+
+    ckpt = tmp_path / 'metric_field_gated_infer.pt'
+    _save_dummy_drumunet_ckpt(ckpt, cfg, seed=105, include_groove_hmm=True)
+    tr = DrumUNetTranscriber(
+        ckpt, device='cpu', precision='fp32', decoding='mbr_f1', mbr_threshold=0.44
+    )
+    tr.warmup()
+    mel = np.random.default_rng(105).normal(-25.0, 5.0, size=(3, 16, 180)).astype(np.float32)
+    out = tr.transcribe_mel(mel, bars=bars, threshold=0.0)
+    assert out['decoding'] == 'mbr_f1'
+    assert out['groove_hmm'] == DEFAULT_GROOVE_HMM_CONFIG.to_dict()

@@ -9,13 +9,20 @@ from .config import (
     DrumUNetConfig,
     StereoLogMelConfig,
 )
-from .context import BandKitCalibrator, SongEventContext, SongEventContextLayer
+from .context import (
+    BandKitCalibrator,
+    BarPhaseMetricField,
+    MetricDualAxisBlock,
+    SongEventContext,
+    SongEventContextLayer,
+)
 from .decoder import BandResidualEventDecoder, BandResidualEventDecoderLayer
 from .encoder import (
     BandPreservingProjection,
     ChannelNorm1d,
     ChannelNorm2d,
     DilatedTemporalResidual,
+    DropPath,
     FineBandOnsetHighway,
     GatedSkipFusion,
     MaskedFreqMixStyle,
@@ -70,6 +77,7 @@ __all__ = [
     'BandPreservingProjection',
     'BandResidualEventDecoder',
     'BandResidualEventDecoderLayer',
+    'BarPhaseMetricField',
     'CANONICAL_DRUM_LABELS',
     'ChannelNorm1d',
     'ChannelNorm2d',
@@ -79,6 +87,7 @@ __all__ = [
     'DRUMUNET_CHECKPOINT_SHA256',
     'DRUMUNET_CHECKPOINT_URL',
     'DilatedTemporalResidual',
+    'DropPath',
     'DrumUNet',
     'DrumUNetConfig',
     'DrumUNetResourceError',
@@ -89,6 +98,7 @@ __all__ = [
     'GrooveHMMConfig',
     'MaskedFreqMixStyle',
     'MetricBarPositionEncoding',
+    'MetricDualAxisBlock',
     'NullSinkAttention',
     'ONSET_GROUP_LABEL_INDICES',
     'ONSET_GROUP_NAMES',

@@ -286,6 +286,7 @@ class NullSinkAttention(nn.Module):
         value: torch.Tensor,
         *,
         key_padding_mask: torch.Tensor | None = None,
+        attn_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz, lq, _ = query.shape
         lk = int(key.shape[1])
@@ -306,11 +307,37 @@ class NullSinkAttention(nn.Module):
                 (bsz, 1, 1, k.shape[2]), device=q.device, dtype=q.dtype
             ).masked_fill(kpm[:, None, None, :], float('-inf'))
 
+        if attn_bias is not None:
+            ab = attn_bias.to(dtype=q.dtype)
+            ab_null = torch.zeros(
+                (ab.shape[0], ab.shape[1], ab.shape[2], 1), device=ab.device, dtype=ab.dtype
+            )
+            ab = torch.cat((ab, ab_null), dim=-1)
+            mask_b = ab if mask_b is None else (mask_b + ab)
+
         dp = self.dropout_p if self.training else 0.0
         ctx = F.scaled_dot_product_attention(
             q, k, v, attn_mask=mask_b, dropout_p=dp, is_causal=False
         )
         return self.out_proj(ctx.transpose(1, 2).contiguous().view(bsz, lq, self.d_model))
+
+
+class DropPath(nn.Module):
+    """Stochastic depth per residual path (per-bar or token-level)."""
+
+    def __init__(self, drop_prob: float = 0.0, *, token_level: bool = False) -> None:
+        super().__init__()
+        self.drop_prob = float(drop_prob)
+        self.token_level = bool(token_level)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.training or self.drop_prob <= 0.0:
+            return x
+        keep_prob = 1.0 - self.drop_prob
+        n_lead = 2 if (self.token_level and x.ndim >= 2) else 1
+        shape = tuple(x.shape[:n_lead]) + (1,) * (x.ndim - n_lead)
+        rand = x.new_empty(shape).bernoulli_(keep_prob)
+        return x.div(keep_prob) * rand
 
 
 class PreNormSelfAttnBlock(nn.Module):
@@ -547,10 +574,10 @@ class TemporalAcousticUNet(nn.Module):
         """Toggle activation checkpointing on `TFDualAxisBlock` layers during training."""
         self._grad_ckpt_tf = bool(enabled)
 
-    def forward_unpadded(
+    def forward_trunk_unpadded(
         self, value: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Mask-free unpadded inference pass -> `(h1, h2, p2_tf, b1)`."""
+        """Mask-free unpadded trunk pass stopping before `skip_fusion` -> `(e1, h2, p2_tf, b1)`."""
         x_in = value.to(memory_format=torch.channels_last) if self._channels_last else value
         x = self.activation(self.stem_norm(self.stem_conv(x_in)))
         x, _ = self.stage1(x, None)
@@ -566,18 +593,56 @@ class TemporalAcousticUNet(nn.Module):
         h2 = self.coarse_proj(p2, None, None)
         for block in self.coarse_blocks:
             h2 = block(h2, None)
-        h1 = self.skip_fusion(h2, e1, None)
-        for block in self.fine_blocks:
-            h1 = block(h1, None)
+        return e1, h2, p2, b1
+
+    def forward_unpadded(
+        self, value: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Mask-free unpadded inference pass -> `(h1, h2, p2_tf, b1)`."""
+        e1, h2, p2, b1 = self.forward_trunk_unpadded(value)
+        h1 = self.finish_fine_unpadded(h2, e1)
         return h1, h2, p2, b1
 
-    def forward(
+    def finish_fine_unpadded(self, h2_in: torch.Tensor, e1: torch.Tensor) -> torch.Tensor:
+        """Fuse (optionally song-calibrated) coarse `h2_in` into fine `e1` and run `fine_blocks`."""
+        h1 = self.skip_fusion(h2_in, e1, None)
+        for block in self.fine_blocks:
+            h1 = block(h1, None)
+        return h1
+
+    def finish_fine_chunked(
+        self,
+        h2_in: torch.Tensor,
+        e1: torch.Tensor,
+        *,
+        chunk: int = 4096,
+        halo: int = 64,
+    ) -> torch.Tensor:
+        """Overlap-discard `skip_fusion` + `fine_blocks` matching `finish_fine_unpadded`."""
+        if chunk % 2 or halo % 2:
+            raise ValueError(f'chunk ({chunk}) and halo ({halo}) must be even')
+        total = int(e1.shape[-1])
+        if total <= chunk:
+            return self.finish_fine_unpadded(h2_in, e1)
+        segs: list[torch.Tensor] = []
+        for core_start in range(0, total, chunk):
+            core_end = min(total, core_start + chunk)
+            start = max(0, core_start - halo)
+            end = min(total, core_end + halo)
+            start2 = start // 2
+            end2 = (end + 1) // 2
+            h1_seg = self.finish_fine_unpadded(h2_in[:, :, start2:end2], e1[:, :, start:end])
+            lo1 = core_start - start
+            n1 = core_end - core_start
+            segs.append(h1_seg[:, :, lo1 : lo1 + n1])
+        return torch.cat(segs, dim=2)
+
+    def _run_trunk(
         self,
         value: torch.Tensor,
         frame_lengths: torch.Tensor,
         song_ids: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Length-masked encoding -> `(h1, frame_lengths, h2, coarse_lengths, p2_tf, b1)`."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         time = torch.arange(value.shape[-1], device=value.device).unsqueeze(0)
         mask1 = (time < frame_lengths.unsqueeze(1)).unsqueeze(1).unsqueeze(1)
         x_in = value.to(memory_format=torch.channels_last) if self._channels_last else value
@@ -604,12 +669,31 @@ class TemporalAcousticUNet(nn.Module):
         h2 = self.coarse_proj(p2, mask2, tmask2)
         for block in self.coarse_blocks:
             h2 = block(h2, tmask2)
+        return p1, mask1, tmask1, p2, h2
 
+    def _run_fine_branch(
+        self,
+        p1: torch.Tensor,
+        mask1: torch.Tensor,
+        tmask1: torch.Tensor,
+        h2: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         e1 = self.fine_proj(p1, mask1, tmask1)
         b1 = self.fine_band_highway(p1, mask1, tmask1)
         h1 = self.skip_fusion(h2, e1, tmask1)
         for block in self.fine_blocks:
             h1 = block(h1, tmask1)
+        return h1, b1
+
+    def forward(
+        self,
+        value: torch.Tensor,
+        frame_lengths: torch.Tensor,
+        song_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Length-masked encoding -> `(h1, frame_lengths, h2, coarse_lengths, p2_tf, b1)`."""
+        p1, mask1, tmask1, p2, h2 = self._run_trunk(value, frame_lengths, song_ids=song_ids)
+        h1, b1 = self._run_fine_branch(p1, mask1, tmask1, h2)
         coarse_lengths = torch.div(frame_lengths + 1, 2, rounding_mode='floor')
         return h1, frame_lengths, h2, coarse_lengths, p2, b1
 
