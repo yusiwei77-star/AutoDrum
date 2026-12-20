@@ -234,6 +234,36 @@ class VoiceSlot:
     tuplet_mark: str | None = None  # 'start', 'stop', or None
 
 
+def _dedup_slot_notes(
+    notes: list[ScoreNote],
+    specs: dict[str, InstrumentSpec],
+) -> tuple[ScoreNote, ...]:
+    """Keep at most one note per `(display_step, display_octave)` within a voice slot."""
+    if len(notes) <= 1:
+        return tuple(notes)
+    best_by_pos: dict[tuple[str, int], tuple[int, tuple[float, bool, bool, bool, int]]] = {}
+    pos_order: list[tuple[str, int]] = []
+    for idx, note in enumerate(notes):
+        spec = specs[note.label]
+        pos = (spec.display_step, int(spec.display_octave))
+        rank = (
+            float(note.confidence),
+            bool(spec.open_hihat_mark),
+            spec.notehead == 'normal',
+            bool(note.flam),
+            int(note.velocity),
+        )
+        prev = best_by_pos.get(pos)
+        if prev is None:
+            pos_order.append(pos)
+            best_by_pos[pos] = (idx, rank)
+        elif rank > prev[1]:
+            best_by_pos[pos] = (idx, rank)
+    if len(pos_order) == len(notes):
+        return tuple(notes)
+    return tuple(notes[best_by_pos[pos][0]] for pos in pos_order)
+
+
 def build_voice_slots(
     bar: ScoreBar,
     voice_id: int,
@@ -289,7 +319,7 @@ def build_voice_slots(
                 tick=rel_tick,
                 duration=dur,
                 is_rest=False,
-                notes=tuple(groups[rel_tick]),
+                notes=_dedup_slot_notes(groups[rel_tick], specs),
                 note_type=ntype,
                 dots=dots,
                 time_mod=tmod,

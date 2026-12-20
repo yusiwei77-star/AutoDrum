@@ -125,6 +125,10 @@ class QuantizeConfig:
     max_debias_ms: float = 15.0
     max_debias_ticks: float = 25.0
     default_note_duration_ticks: int = 120
+    mutually_exclusive_label_groups: tuple[tuple[str, ...], ...] = (
+        ('hihat_open', 'hihat_closed'),
+        ('snare', 'side_stick'),
+    )
 
 
 @dataclass(frozen=True, slots=True)

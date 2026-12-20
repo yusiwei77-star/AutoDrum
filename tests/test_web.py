@@ -3282,12 +3282,12 @@ def test_render_revision_preview_auto_overflow_locks_and_avoids_cache_collision(
 
     monkeypatch.setattr(render_mod, 'render_with_musescore', fake_render)
 
-    # 1. Auto layout (system_breaks=None, auto_needs_lock=False) retries locked when unlocked overflows
+    # 1. Auto layout (system_breaks=None, auto_needs_lock=False) retries locked on overflow
     st_auto = load_revision_state(ws_auto, {'id': 'auto_ovf', 'name': 'Auto Overflow'})
     assert lock_calls == [False, True]
     assert [r['count'] for r in st_auto['render']['layout']['rows']] == [4, 5]
 
-    # 2. Explicit [4] hits locked cache from identical XML bytes; unlocked clean render uses a distinct version
+    # 2. Explicit [4] hits locked cache from identical XML bytes; unlocked clean uses new version
     lock_calls.clear()
     save_revision_draft(ws_auto, {'system_breaks': [4], 'bars': st_auto['bars']})
     st_explicit = load_revision_state(ws_auto, {'id': 'auto_ovf', 'name': 'Auto Overflow'})

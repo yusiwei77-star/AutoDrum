@@ -4267,7 +4267,8 @@ def test_sparse_multirest_balancing_and_musescore_rendering(tmp_path: Path) -> N
     xml_ignored = _write_musicxml(
         'ignored.musicxml',
         '<measure number="1"><attributes><measure-style><multiple-rest>4</multiple-rest>'
-        '</measure-style></attributes></measure><measure number="2"/><measure number="3"/><measure number="4"/>'
+        '</measure-style></attributes></measure><measure number="2"/>'
+        '<measure number="3"/><measure number="4"/>'
         '<measure number="5"><print new-system="yes"/></measure>'
         '<measure number="6"/><measure number="7"/>'
         '<measure number="8"><attributes><measure-style><multiple-rest>2</multiple-rest>'
@@ -4278,7 +4279,7 @@ def test_sparse_multirest_balancing_and_musescore_rendering(tmp_path: Path) -> N
     )
     assert _musicxml_has_sparse_multirest_system(xml_ignored) is False
 
-    # _balance_mscz_sparse_multirests applies stretch only to non-last sparse MMR systems & locks only those
+    # _balance_mscz_sparse_multirests stretches & locks only non-last sparse MMR systems
     mscz_path = tmp_path / 'balance.mscz'
     mscx = """<?xml version="1.0" encoding="UTF-8"?>
 <museScore version="4.70">
@@ -4331,7 +4332,12 @@ def test_sparse_multirest_balancing_and_musescore_rendering(tmp_path: Path) -> N
 
     groove_notes = tuple(
         [ScoreNote(t, 'hihat_closed') for t in range(0, 1920, 240)]
-        + [ScoreNote(0, 'kick'), ScoreNote(960, 'kick'), ScoreNote(480, 'snare'), ScoreNote(1440, 'snare')]
+        + [
+            ScoreNote(0, 'kick'),
+            ScoreNote(960, 'kick'),
+            ScoreNote(480, 'snare'),
+            ScoreNote(1440, 'snare'),
+        ]
     )
     sparse_hit = (ScoreNote(0, 'crash'), ScoreNote(0, 'kick'), ScoreNote(960, 'snare'))
     bars = [
@@ -4484,7 +4490,12 @@ def test_short_last_system_fill_limit_and_stretch_balancing(tmp_path: Path) -> N
 
     groove_notes = tuple(
         [ScoreNote(t, 'hihat_closed') for t in range(0, 1920, 240)]
-        + [ScoreNote(0, 'kick'), ScoreNote(960, 'kick'), ScoreNote(480, 'snare'), ScoreNote(1440, 'snare')]
+        + [
+            ScoreNote(0, 'kick'),
+            ScoreNote(960, 'kick'),
+            ScoreNote(480, 'snare'),
+            ScoreNote(1440, 'snare'),
+        ]
     )
     sparse_notes = (
         ScoreNote(0, 'crash'),
@@ -4492,7 +4503,9 @@ def test_short_last_system_fill_limit_and_stretch_balancing(tmp_path: Path) -> N
         ScoreNote(960, 'snare'),
     )
 
-    def _render_sys_ratios(n_tail: int, tail_notes: tuple[ScoreNote, ...]) -> list[tuple[int, float]]:
+    def _render_sys_ratios(
+        n_tail: int, tail_notes: tuple[ScoreNote, ...]
+    ) -> list[tuple[int, float]]:
         bars = [ScoreBar(i + 1, i * 1920, 1920, 4, 4, groove_notes) for i in range(4)] + [
             ScoreBar(5 + i, (4 + i) * 1920, 1920, 4, 4, tail_notes) for i in range(n_tail)
         ]
@@ -6186,7 +6199,7 @@ def test_locked_prelude_five_bar_cap_and_mr_cadence_pair_eight_bars() -> None:
     assert sorted(layout_fit.system_breaks) == [5, 9, 17]
     assert layout_fit.needs_lock is True
 
-    # Prelude width in (80.0, 88.0] stays on 5 cells via soft crowding; > 88.0 must break before bar 5
+    # Prelude width in (80.0, 88.0] fits 5 cells via soft crowding; > 88.0 must break before bar 5
     bars_wide = list(bars)
     bars_wide[1] = _s16_groove(1, extra_16ths=8, crash_b1=True)
     bars_wide[2] = _s16_groove(2, extra_16ths=8)
@@ -6203,7 +6216,12 @@ def test_locked_prelude_five_bar_cap_and_mr_cadence_pair_eight_bars() -> None:
         extra32 = tuple(ScoreNote(t, 'snare') for t in (60, 180, 300, 420))
         b = bars_wide[bi]
         bars_over[bi] = ScoreBar(
-            b.bar_number, b.start_tick, b.duration_ticks, b.numerator, b.denominator, (*b.notes, *extra32)
+            b.bar_number,
+            b.start_tick,
+            b.duration_ticks,
+            b.numerator,
+            b.denominator,
+            (*b.notes, *extra32),
         )
     layout_over = prepare_score_layout(bars_over)
     w_over = sum(layout_over.prepared[i].width.raw for i in range(5))
@@ -8819,11 +8837,78 @@ def test_auto_breaks_soft_overwidth_crowding_and_hard_caps() -> None:
     ) == [2]
 
     # 4. 6-bar (75.5) and 7-bar (72.0) hard caps remain unchanged.
-    assert DEFAULT_LAYOUT_CONFIG.max_system_width + DEFAULT_LAYOUT_CONFIG.locked_six_bar_extra == pytest.approx(75.5)
-    assert DEFAULT_LAYOUT_CONFIG.max_system_width + DEFAULT_LAYOUT_CONFIG.locked_seven_bar_extra == pytest.approx(72.0)
+    assert (
+        DEFAULT_LAYOUT_CONFIG.max_system_width + DEFAULT_LAYOUT_CONFIG.locked_six_bar_extra
+        == pytest.approx(75.5)
+    )
+    assert (
+        DEFAULT_LAYOUT_CONFIG.max_system_width + DEFAULT_LAYOUT_CONFIG.locked_seven_bar_extra
+        == pytest.approx(72.0)
+    )
     six_over = [_bar16(i, crash_b1=(i == 0), extra16_count=2) for i in range(6)]
     l_six = prepare_score_layout(six_over)
     assert 75.5 < sum(item.width.raw for item in l_six.prepared) <= 80.0
     assert l_six.system_breaks != set()
+
+
+def test_build_voice_slots_and_musicxml_dedup_same_staff_position(tmp_path: Path) -> None:
+    from scorecraft.notation import build_voice_slots
+
+    bar = ScoreBar(
+        1,
+        0,
+        1920,
+        4,
+        4,
+        (
+            # Distinct positions at tick 0 -> keep all (crash A5 + hh_open G5 + snare C5 + kick F4)
+            ScoreNote(0, 'crash', confidence=0.9),
+            ScoreNote(0, 'hihat_open', confidence=0.9),
+            ScoreNote(0, 'snare', confidence=0.9),
+            ScoreNote(0, 'kick', confidence=0.9),
+            # Same-position collision on G5 (hihat_closed + hihat_open, tie -> hihat_open wins)
+            ScoreNote(480, 'hihat_closed', confidence=1.0),
+            ScoreNote(480, 'hihat_open', confidence=1.0),
+            # Same-position collision on C5 (side_stick + snare, tie -> snare normal notehead wins)
+            ScoreNote(960, 'side_stick', confidence=1.0),
+            ScoreNote(960, 'snare', confidence=1.0),
+            # Identical duplicate label on same tick -> single note retained
+            ScoreNote(1440, 'hihat_closed', confidence=0.7),
+            ScoreNote(1440, 'hihat_closed', confidence=0.95),
+        ),
+    )
+
+    slots_v1 = build_voice_slots(bar, 1, STANDARD_PERCUSSION_KIT.instruments, 480)
+    by_tick = {slot.tick: [n.label for n in slot.notes] for slot in slots_v1 if not slot.is_rest}
+    assert by_tick[0] == ['crash', 'hihat_open', 'snare']
+    assert by_tick[480] == ['hihat_open']
+    assert by_tick[960] == ['snare']
+    assert by_tick[1440] == ['hihat_closed']
+    conf_1440 = next(s.notes[0].confidence for s in slots_v1 if s.tick == 1440)
+    assert conf_1440 == pytest.approx(0.95)
+
+    xml_path = tmp_path / 'dedup.musicxml'
+    build_musicxml(xml_path, [bar], ScoreMetadata(title='Dedup Test', bpm=120.0))
+    root = ET.parse(xml_path).getroot()
+    meas = root.find('.//measure')
+    assert meas is not None
+    # Verify no chord group in MusicXML contains duplicate (display-step, display-octave)
+    cur_positions: list[tuple[str, str]] = []
+    for el in meas:
+        if el.tag == 'note':
+            is_chord = el.find('chord') is not None
+            unp = el.find('unpitched')
+            pos = (
+                (unp.findtext('display-step') or '', unp.findtext('display-octave') or '')
+                if unp is not None
+                else ('', '')
+            )
+            if is_chord:
+                assert pos not in cur_positions
+                cur_positions.append(pos)
+            else:
+                cur_positions = [pos] if unp is not None else []
+        else:
+            cur_positions = []
 
 

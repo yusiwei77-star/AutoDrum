@@ -1465,3 +1465,100 @@ def test_multicluster_boundary_crossbar_flam_min_ms_and_t8_calibration_across_ba
         1440,
         1680,
     ]
+
+
+def test_mutually_exclusive_same_tick_dedup_across_backends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rhythmquant._numba import has_numba_kernels
+
+    backends = ['python', 'native']
+    if has_numba_kernels():
+        backends.append('numba')
+
+    # ~68.6 BPM (~3.503s/bar): hihat_open and hihat_closed ~33ms apart snap to beat 3 (tick 960).
+    bar_sec = 3.503
+    bars = [BarSpan(0.0, bar_sec, 4, 4, 0)]
+    t_b3 = bar_sec * 0.5
+
+    def _run_all(events: list[Event], cfg: QuantizeConfig) -> QuantizeResult:
+        ref_doc = None
+        ref_res = None
+        for backend in backends:
+            monkeypatch.setenv('RHYTHMQUANT_BACKEND', backend)
+            res = quantize_song(events, bars, cfg)
+            doc = res.to_dict()
+            if ref_doc is None:
+                ref_doc = doc
+                ref_res = res
+            else:
+                assert doc == ref_doc
+        assert ref_res is not None
+        return ref_res
+
+    base_cfg = QuantizeConfig(
+        debias_quarter_offset=False,
+        detect_swing8=False,
+        detect_swing16=False,
+        flam_eligible_labels=frozenset({'snare', 'tom_high_or_mid', 'tom_floor'}),
+        flam_exclusive_labels=frozenset({'snare', 'tom_high_or_mid', 'tom_floor', 'hihat_closed'}),
+    )
+
+    # 1) Confidence tie prefers hihat_open over hihat_closed and drops colliding closed hit.
+    res_tie = _run_all(
+        [
+            Event(0.0, 'kick', 1.0, event_id='k0'),
+            Event(t_b3 - 0.016, 'hihat_open', 1.0, event_id='hho'),
+            Event(t_b3 + 0.017, 'hihat_closed', 1.0, event_id='hhc'),
+            Event(t_b3 - 0.016, 'kick', 1.0, event_id='k1'),
+        ],
+        base_cfg,
+    )
+    assert [(ev.bar_tick, ev.label) for ev in res_tie.playback_bars[0].events] == [
+        (0, 'kick'),
+        (960, 'hihat_open'),
+        (960, 'kick'),
+    ]
+    assert res_tie.score_bars[0].events == res_tie.playback_bars[0].events
+
+    # 2) Strictly higher confidence wins even for secondary label (hihat_closed > hihat_open).
+    res_conf = _run_all(
+        [
+            Event(0.0, 'kick', 1.0),
+            Event(t_b3 - 0.012, 'hihat_open', 0.65),
+            Event(t_b3 + 0.012, 'hihat_closed', 0.96),
+        ],
+        base_cfg,
+    )
+    assert [(ev.bar_tick, ev.label) for ev in res_conf.score_bars[0].events] == [
+        (0, 'kick'),
+        (960, 'hihat_closed'),
+    ]
+
+    # 3) Snare vs side_stick at same tick resolves cleanly to snare on confidence tie.
+    res_sn = _run_all(
+        [
+            Event(0.0, 'snare', 1.0),
+            Event(0.025, 'side_stick', 1.0),
+        ],
+        base_cfg,
+    )
+    assert [(ev.bar_tick, ev.label) for ev in res_sn.score_bars[0].events] == [(0, 'snare')]
+
+    # 4) Passing mutually_exclusive_label_groups=() disables the merge cleanly.
+    res_off = _run_all(
+        [
+            Event(t_b3 - 0.016, 'hihat_open', 1.0),
+            Event(t_b3 + 0.017, 'hihat_closed', 1.0),
+        ],
+        QuantizeConfig(
+            debias_quarter_offset=False,
+            detect_swing8=False,
+            detect_swing16=False,
+            mutually_exclusive_label_groups=(),
+        ),
+    )
+    assert sorted(ev.label for ev in res_off.score_bars[0].events) == [
+        'hihat_closed',
+        'hihat_open',
+    ]

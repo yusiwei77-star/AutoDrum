@@ -231,7 +231,7 @@ def _apply_mscx_system_locks(
     score: ET.Element,
     lockable: Sequence[tuple[list[ET.Element], set[int]]],
 ) -> None:
-    """Apply MuseScore `<SystemLocks>` (or legacy `<LayoutBreak>nobreak</LayoutBreak>`) to systems."""
+    """Apply MuseScore `<SystemLocks>` (or legacy nobreak `<LayoutBreak>`) to systems."""
     use_system_locks = all(
         bool((real_ms[0].findtext('eid') or '').strip())
         and bool((real_ms[-1].findtext('eid') or '').strip())

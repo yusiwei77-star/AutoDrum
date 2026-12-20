@@ -865,6 +865,8 @@ def quantize_song(
 
     pb_bars, _ = _to_bars(pb_raw)
     sc_bars, _ = _to_bars(sc_raw)
+    pb_bars = _resolve_mutually_exclusive_labels(pb_bars, cfg)
+    sc_bars = _resolve_mutually_exclusive_labels(sc_bars, cfg)
     playback_bars, flam_count = _apply_flam_constraints(pb_bars, cfg)
     score_bars, _ = _apply_flam_constraints(sc_bars, cfg)
     diagnostics = QuantizeDiagnostics(
@@ -1094,6 +1096,57 @@ def _collapse_isolated_32nd_flams(
             new_events.append(promote.get(key, ev))
         out_bars.append(replace(bar, events=tuple(new_events)))
     return tuple(out_bars)
+
+
+def _resolve_mutually_exclusive_labels(
+    bars: tuple[QuantizedBar, ...],
+    cfg: QuantizeConfig,
+) -> tuple[QuantizedBar, ...]:
+    """Keep one winner per mutually-exclusive instrument group at the same `bar_tick`."""
+    groups = cfg.mutually_exclusive_label_groups
+    if not groups:
+        return bars
+    label_to_group: dict[str, tuple[int, int]] = {}
+    for grp_idx, group in enumerate(groups):
+        for prio_idx, lbl in enumerate(group):
+            label_to_group.setdefault(lbl, (grp_idx, prio_idx))
+    if not label_to_group:
+        return bars
+
+    out_bars: list[QuantizedBar] = []
+    changed_any = False
+    for bar in bars:
+        best_for_slot: dict[tuple[int, int], tuple[int, tuple[float, int, float]]] = {}
+        collided = False
+        for idx, ev in enumerate(bar.events):
+            grp_info = label_to_group.get(ev.label)
+            if grp_info is None:
+                continue
+            key = (ev.bar_tick, grp_info[0])
+            rank = (
+                float(ev.confidence),
+                -grp_info[1],
+                -(float(ev.source_time_seconds) if ev.source_time_seconds is not None else 0.0),
+            )
+            prev = best_for_slot.get(key)
+            if prev is None:
+                best_for_slot[key] = (idx, rank)
+            else:
+                collided = True
+                if rank > prev[1]:
+                    best_for_slot[key] = (idx, rank)
+        if not collided:
+            out_bars.append(bar)
+            continue
+        changed_any = True
+        winners = {best_idx for best_idx, _ in best_for_slot.values()}
+        kept = tuple(
+            ev
+            for idx, ev in enumerate(bar.events)
+            if label_to_group.get(ev.label) is None or idx in winners
+        )
+        out_bars.append(replace(bar, events=kept))
+    return tuple(out_bars) if changed_any else bars
 
 
 def _apply_flam_constraints(
@@ -1423,6 +1476,7 @@ def _try_accelerated_quantize(
         out_pb_ev,
         out_pb_fl,
     )
+    pb_bars = _resolve_mutually_exclusive_labels(pb_bars, cfg)
     sw_mode_int = int(sw_mode)
     playback_bars, flam_count = _apply_flam_constraints(pb_bars, cfg)
     if sw_mode_int == 0:
@@ -1440,6 +1494,7 @@ def _try_accelerated_quantize(
             out_sc_ev,
             out_sc_fl,
         )
+        sc_bars = _resolve_mutually_exclusive_labels(sc_bars, cfg)
         score_bars, _ = _apply_flam_constraints(sc_bars, cfg)
     swing_info = SwingInfo(
         mode='SW16' if sw_mode_int == 1 else ('SW8' if sw_mode_int == 2 else 'NONE'),
