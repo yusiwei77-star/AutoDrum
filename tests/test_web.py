@@ -883,11 +883,18 @@ def test_revise_workflow_range_concurrent_engrave_and_contrib_zip(
     rev_status, rev_page = call(port, 'GET', f"/revise/{j1['id']}")
     assert rev_status == 200
     assert b'id="marquee-box"' in rev_page
+    assert b'id="follow-btn"' in rev_page
     assert (
         rev_page.index(b'id="contrib-all-verified-cb"')
         < rev_page.index(b'id="contrib-user"')
     )
-    assert call(port, 'GET', '/revise.css')[0] == 200 and call(port, 'GET', '/revise.js')[0] == 200
+    rev_css_st, rev_css = call(port, 'GET', '/revise.css')
+    rev_js_st, rev_js = call(port, 'GET', '/revise.js')
+    assert rev_css_st == 200 and rev_js_st == 200
+    assert b'.text-seg button.is-paused' in rev_css
+    assert b'scrollToPlayhead' in rev_js
+    assert b'toggleAutoFollow' in rev_js
+    assert b'verticalScrollContext' in rev_js
     status_r1, rev1 = call(port, 'GET', f"/api/revise/{j1['id']}")
     status_r2, rev2 = call(port, 'GET', f"/api/revise/{j2['id']}")
     assert status_r1 == 200 and status_r2 == 200
@@ -2114,7 +2121,13 @@ def test_reveal_handles_windows_shell_api_and_quoting_fallbacks(
         ('CoUninitialize', None),
     ]
 
-    # 5. macOS and Linux paths remain unchanged
+    # 5. macOS reveals synchronously then activates Finder; Linux path remains unchanged
+    run_calls: list[Any] = []
+    monkeypatch.setattr(
+        server_mod.subprocess,
+        'run',
+        lambda cmd, **_kw: run_calls.append(cmd) or SimpleNamespace(returncode=0),
+    )
     monkeypatch.setattr(server_mod.subprocess, 'Popen', lambda cmd, **_kw: popen_calls.append(cmd))
     monkeypatch.setattr(server_mod.shutil, 'which', lambda name: f'/usr/bin/{name}')
     monkeypatch.setenv('DISPLAY', ':0')
@@ -2122,9 +2135,11 @@ def test_reveal_handles_windows_shell_api_and_quoting_fallbacks(
     popen_calls.clear()
     monkeypatch.setattr(server_mod.sys, 'platform', 'darwin')
     assert reveal(spaced) == 'ok'
+    assert run_calls == [['open', '-R', str(spaced)]]
     monkeypatch.setattr(server_mod.sys, 'platform', 'linux')
     assert reveal(spaced) == 'ok'
-    assert popen_calls == [['open', '-R', str(spaced)], ['xdg-open', str(tmp_path)]]
+    assert run_calls == [['open', '-R', str(spaced)]]
+    assert popen_calls == [['open', '-a', 'Finder'], ['xdg-open', str(tmp_path)]]
 
 
 def test_reveal_handles_non_interactive_missing_file_wsl_and_api_status(
@@ -2154,13 +2169,28 @@ def test_reveal_handles_non_interactive_missing_file_wsl_and_api_status(
     assert shell_calls == [] and popen_calls == []
     assert startfile_calls == [os.path.normpath(str(tmp_path))]
 
-    # 3. macOS missing result file opens parent folder
+    # 3. macOS missing result file opens parent folder then activates Finder
+    run_calls: list[Any] = []
+    monkeypatch.setattr(
+        server_mod.subprocess,
+        'run',
+        lambda cmd, **_kw: run_calls.append(cmd) or SimpleNamespace(returncode=0),
+    )
     monkeypatch.setattr(server_mod.sys, 'platform', 'darwin')
     monkeypatch.setattr(
         server_mod.shutil, 'which', lambda name: '/usr/bin/open' if name == 'open' else None
     )
     assert reveal(missing) == 'ok'
-    assert popen_calls[-1] == ['open', str(tmp_path)]
+    assert run_calls == [['open', str(tmp_path)]]
+    assert popen_calls[-1] == ['open', '-a', 'Finder']
+
+    def _raise_oserror(*_a: Any, **_kw: Any) -> Any:
+        raise OSError('open failed')
+
+    popen_calls.clear()
+    monkeypatch.setattr(server_mod.subprocess, 'run', _raise_oserror)
+    assert reveal(missing) == 'unsupported'
+    assert popen_calls == []
 
     # 4. Linux headless (no DISPLAY / WAYLAND_DISPLAY, not WSL) -> unsupported
     popen_calls.clear()

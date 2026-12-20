@@ -1552,9 +1552,27 @@ def reveal(path: Path) -> str:
         else:
             return 'unsupported'
         try:
-            subprocess.Popen(cmd)
+            subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
         except OSError:
             return 'unsupported'
+        except subprocess.TimeoutExpired:
+            return 'ok'
+        try:
+            subprocess.Popen(
+                ['open', '-a', 'Finder'],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            pass
         return 'ok'
     if sys.platform == 'win32':
         if not _is_windows_interactive_desktop():

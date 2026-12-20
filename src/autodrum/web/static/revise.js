@@ -16,6 +16,10 @@ const TEXT = {
     mix: '原曲',
     drums: '纯鼓轨',
     overview: '全览',
+    follow: '跟随',
+    followTipOn: '自动跟随已开启（点击关闭）',
+    followTipOff: '播放时自动跟随乐谱（点击开启）',
+    followTipPaused: '手动滚动已暂缓跟随（点击回到当前位置）',
     undo: '撤销',
     redo: '重做',
     resetBreaks: '恢复自动换行',
@@ -84,6 +88,10 @@ const TEXT = {
     mix: 'Full mix',
     drums: 'Drums',
     overview: 'Overview',
+    follow: 'Follow',
+    followTipOn: 'Auto-follow on (click to turn off)',
+    followTipOff: 'Auto-scroll score during playback (click to enable)',
+    followTipPaused: 'Follow paused after scrolling (click to jump back)',
     undo: 'Undo',
     redo: 'Redo',
     resetBreaks: 'Auto breaks',
@@ -170,6 +178,10 @@ let mutexMap = {};
 let activeTrack = 'mix';
 let playbackRate = 1;
 let zoom = 1;
+let autoFollow = store.get('autoFollow') !== '0';
+let followPausedByScroll = false;
+let lastFollowedSystemKey = null;
+let lastHScrollAt = 0;
 const savedSubdiv = Number(store.get('subdiv'));
 let activeSubdiv = SUBDIV_STEP_TICKS[savedSubdiv] ? savedSubdiv : 16;
 let selected = null;
@@ -396,7 +408,7 @@ function clearLiveHighlights() {
 function updateLiveMonitor() {
   if (!rev?.bars?.length) return;
   updatePlayUi();
-  updatePlayhead();
+  updatePlayhead({ follow: true });
   const tCur = activeAudio().currentTime || 0;
   const { barIndex } = findBarAtTime(tCur);
   const bar = rev.bars[barIndex];
@@ -469,6 +481,9 @@ async function playAt(secondsTarget) {
   pendingSeekSec = null;
   lastLiveSlot = null;
   skipPauseSnap = false;
+  followPausedByScroll = false;
+  lastFollowedSystemKey = null;
+  renderFollowBtn();
   configureAudioElement(audio);
   if (audio.readyState >= 1) audio.currentTime = clamped;
   else {
@@ -482,7 +497,7 @@ async function playAt(secondsTarget) {
   } catch { /* autoplay or decode still warming */ }
   startPlayLoop();
   updatePlayUi();
-  updatePlayhead();
+  updatePlayhead({ follow: true, forceFollow: true });
   renderHudOverlays();
   renderDrumStrip();
 }
@@ -498,6 +513,9 @@ function togglePlay() {
     }
     lastLiveSlot = null;
     skipPauseSnap = false;
+    followPausedByScroll = false;
+    lastFollowedSystemKey = null;
+    renderFollowBtn();
     audio.play().catch(() => {});
   } else {
     audio.pause();
@@ -536,6 +554,7 @@ function setSpeed(rate) {
 
 function setZoom(nextZoom) {
   zoom = Math.max(0.3, Math.min(1.8, Math.round(nextZoom * 100) / 100));
+  lastFollowedSystemKey = null;
   document.documentElement.style.setProperty('--zoom', String(zoom));
   $('zoom-reset').textContent = `${Math.round(zoom * 100)}%`;
 }
@@ -1216,6 +1235,7 @@ function renderAllPages() {
   host.replaceChildren();
   pageModels = [];
   activePlayhead = { pageNum: -1, line: null };
+  lastFollowedSystemKey = null;
 
   for (const p of layout.pages) {
     const sheet = document.createElement('div');
@@ -1318,7 +1338,7 @@ function renderAllPages() {
   if (viewer && prevScroll > 0) viewer.scrollTop = prevScroll;
 }
 
-function updatePlayhead() {
+function updatePlayhead({ follow = false, forceFollow = false } = {}) {
   if (!rev || !pageModels.length) return;
   if (!isPlaying() && selected) {
     if (activePlayhead.line) activePlayhead.line.setAttribute('visibility', 'hidden');
@@ -1360,6 +1380,9 @@ function updatePlayhead() {
   pm.playLine.setAttribute('height', (m.h * 2.1).toFixed(2));
   pm.playLine.setAttribute('visibility', 'visible');
   activePlayhead = { pageNum: m.page, line: pm.playLine };
+  if ((follow || forceFollow) && isPlaying()) {
+    scrollToPlayhead(m, pm, cx, cw, { force: forceFollow });
+  }
 }
 
 // Click Handling & Drum Panel ------------------------------------------------------------------
@@ -1417,20 +1440,122 @@ function resolveMeasureClick(event, measure, hudSvg) {
   return { barIndex, bar_tick: chosenTick, multirest: null };
 }
 
-function ensureSlotVisible(barIndex) {
+function prefersReducedMotion() {
+  return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+}
+
+function scrollBehavior(smooth = true) {
+  return smooth && !prefersReducedMotion() ? 'smooth' : 'auto';
+}
+
+function verticalScrollContext() {
   const viewer = $('viewer');
+  if (!viewer) return null;
+  const vRect = viewer.getBoundingClientRect();
+  if (viewer.scrollHeight > viewer.clientHeight + 2) {
+    return {
+      isViewer: true,
+      viewer,
+      vRect,
+      visTop: vRect.top,
+      visBot: vRect.bottom,
+      scrollTop: viewer.scrollTop,
+      maxScroll: Math.max(0, viewer.scrollHeight - viewer.clientHeight),
+      scrollToTop(top, smooth = true) {
+        viewer.scrollTo({ top, behavior: scrollBehavior(smooth) });
+      },
+    };
+  }
+  const ctrlBottom = $('control-bar')?.getBoundingClientRect().bottom ?? 0;
+  const visTop = Math.max(0, ctrlBottom);
+  const visBot = window.innerHeight || document.documentElement.clientHeight || vRect.bottom;
+  const doc = document.documentElement;
+  return {
+    isViewer: false,
+    viewer,
+    vRect,
+    visTop,
+    visBot,
+    scrollTop: window.scrollY || window.pageYOffset || doc.scrollTop || 0,
+    maxScroll: Math.max(0, doc.scrollHeight - visBot),
+    scrollToTop(top, smooth = true) {
+      window.scrollTo({ top, behavior: scrollBehavior(smooth) });
+    },
+  };
+}
+
+function scrollToPlayhead(m, pm, cx, cw, { force = false } = {}) {
+  if (!autoFollow || followPausedByScroll || !m || !pm?.sheet) return;
+  const ctx = verticalScrollContext();
+  if (!ctx) return;
+  const sRect = pm.sheet.getBoundingClientRect();
+  const scaleY = sRect.height / Math.max(1, pm.height);
+  const sysKey = `${m.page}:${Math.round(m.y)}`;
+  let nextTop = null;
+  if (force || sysKey !== lastFollowedSystemKey) {
+    lastFollowedSystemKey = sysKey;
+    const slotTop = sRect.top + (m.y - m.h * 0.5) * scaleY;
+    const slotBot = sRect.top + (m.y + m.h * 1.5) * scaleY;
+    const visH = Math.max(120, ctx.visBot - ctx.visTop);
+    const marginTop = Math.min(40, visH * 0.10);
+    const marginBottom = Math.min(130, visH * 0.26);
+    if (slotTop < ctx.visTop + marginTop || slotBot > ctx.visBot - marginBottom) {
+      const targetTop = ctx.visTop + Math.min(96, visH * 0.20);
+      const clampedTop = Math.max(0, Math.min(ctx.maxScroll, ctx.scrollTop + slotTop - targetTop));
+      if (Math.abs(clampedTop - ctx.scrollTop) > 4) nextTop = clampedTop;
+    }
+  }
+
+  let nextLeft = null;
+  const viewer = ctx.viewer;
+  if (viewer && viewer.scrollWidth > viewer.clientWidth + 2) {
+    const scaleX = sRect.width / Math.max(1, pm.width);
+    const playLeft = sRect.left + cx * scaleX;
+    const playRight = sRect.left + (cx + cw) * scaleX;
+    const hPad = Math.min(80, viewer.clientWidth * 0.14);
+    const nowMs = performance.now();
+    if (
+      (playLeft < ctx.vRect.left + hPad || playRight > ctx.vRect.right - hPad)
+      && (force || nowMs - lastHScrollAt >= 200)
+    ) {
+      const playCenter = (playLeft + playRight) * 0.5;
+      const targetCenter = ctx.vRect.left + viewer.clientWidth * 0.5;
+      const candidateLeft = Math.max(
+        0,
+        Math.min(viewer.scrollWidth - viewer.clientWidth, viewer.scrollLeft + (playCenter - targetCenter)),
+      );
+      if (Math.abs(candidateLeft - viewer.scrollLeft) > 8) {
+        nextLeft = candidateLeft;
+        lastHScrollAt = nowMs;
+      }
+    }
+  }
+
+  if (nextTop === null && nextLeft === null) return;
+  if (ctx.isViewer) {
+    const opts = { behavior: scrollBehavior(true) };
+    if (nextTop !== null) opts.top = nextTop;
+    if (nextLeft !== null) opts.left = nextLeft;
+    viewer.scrollTo(opts);
+  } else {
+    if (nextTop !== null) ctx.scrollToTop(nextTop, true);
+    if (nextLeft !== null && viewer) viewer.scrollTo({ left: nextLeft, behavior: scrollBehavior(true) });
+  }
+}
+
+function ensureSlotVisible(barIndex) {
   const m = measureByBar[barIndex];
   const pm = m ? pageModels.find((p) => p.page === m.page) : null;
-  if (!viewer || !m || !pm?.sheet) return;
-  const vRect = viewer.getBoundingClientRect();
+  const ctx = verticalScrollContext();
+  if (!ctx || !m || !pm?.sheet) return;
   const sRect = pm.sheet.getBoundingClientRect();
   const scaleY = sRect.height / Math.max(1, pm.height);
   const slotTop = sRect.top + (m.y - m.h * 0.5) * scaleY;
   const slotBot = sRect.top + (m.y + m.h * 1.5) * scaleY;
-  if (slotTop < vRect.top + 16) {
-    viewer.scrollTo({ top: Math.max(0, viewer.scrollTop + slotTop - vRect.top - 48), behavior: 'smooth' });
-  } else if (slotBot > vRect.bottom - 16) {
-    viewer.scrollTo({ top: viewer.scrollTop + slotBot - vRect.bottom + 48, behavior: 'smooth' });
+  if (slotTop < ctx.visTop + 16) {
+    ctx.scrollToTop(Math.max(0, Math.min(ctx.maxScroll, ctx.scrollTop + slotTop - ctx.visTop - 48)), true);
+  } else if (slotBot > ctx.visBot - 16) {
+    ctx.scrollToTop(Math.max(0, Math.min(ctx.maxScroll, ctx.scrollTop + slotBot - ctx.visBot + 48)), true);
   }
 }
 
@@ -1907,6 +2032,33 @@ function toggleTheme() {
   applyTheme(effectiveTheme() === 'dark' ? 'light' : 'dark', { persist: true });
 }
 
+function renderFollowBtn() {
+  const btn = $('follow-btn');
+  if (!btn) return;
+  const isPaused = autoFollow && followPausedByScroll;
+  btn.textContent = t('follow');
+  btn.classList.toggle('is-active', autoFollow && !isPaused);
+  btn.classList.toggle('is-paused', isPaused);
+  btn.setAttribute('aria-pressed', String(autoFollow));
+  btn.title = isPaused ? t('followTipPaused') : (autoFollow ? t('followTipOn') : t('followTipOff'));
+}
+
+function toggleAutoFollow() {
+  if (autoFollow && followPausedByScroll) {
+    followPausedByScroll = false;
+    lastFollowedSystemKey = null;
+    renderFollowBtn();
+    if (isPlaying()) updatePlayhead({ follow: true, forceFollow: true });
+    return;
+  }
+  autoFollow = !autoFollow;
+  store.set('autoFollow', autoFollow ? '1' : '0');
+  followPausedByScroll = false;
+  lastFollowedSystemKey = null;
+  renderFollowBtn();
+  if (autoFollow && isPlaying()) updatePlayhead({ follow: true, forceFollow: true });
+}
+
 function renderControls() {
   if (!rev) return;
   $('song-title').textContent = rev.title || rev.name || '';
@@ -1920,6 +2072,7 @@ function renderControls() {
     btn.classList.toggle('is-active', Number(btn.dataset.speed) === playbackRate);
   }
   $('zoom-overview').textContent = t('overview');
+  renderFollowBtn();
   for (const btn of document.querySelectorAll('#subdiv-seg button')) {
     const sv = Number(btn.dataset.subdiv);
     btn.textContent = t('subdivLabels')[sv] || String(sv);
@@ -2117,6 +2270,25 @@ function bindEvents() {
   $('zoom-in').addEventListener('click', () => setZoom(zoom + 0.12));
   $('zoom-reset').addEventListener('click', () => setZoom(1));
   $('zoom-overview').addEventListener('click', fitOverviewZoom);
+  $('follow-btn')?.addEventListener('click', toggleAutoFollow);
+  window.addEventListener('wheel', (event) => {
+    if (event.ctrlKey || event.metaKey) return;
+    if (
+      isPlaying()
+      && autoFollow
+      && !followPausedByScroll
+      && (Math.abs(event.deltaY) >= 4 || Math.abs(event.deltaX) >= 4)
+    ) {
+      followPausedByScroll = true;
+      renderFollowBtn();
+    }
+  }, { passive: true });
+  window.addEventListener('touchmove', () => {
+    if (isPlaying() && autoFollow && !followPausedByScroll) {
+      followPausedByScroll = true;
+      renderFollowBtn();
+    }
+  }, { passive: true });
   for (const btn of document.querySelectorAll('#subdiv-seg button')) {
     btn.addEventListener('click', () => {
       const next = Number(btn.dataset.subdiv);
@@ -2394,6 +2566,11 @@ function bindEvents() {
     } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !$('batch-bar').hidden) {
       e.preventDefault();
       $('batch-approve-btn').click();
+    } else if (e.key === 'PageUp' || e.key === 'PageDown' || e.key === 'Home' || e.key === 'End') {
+      if (isPlaying() && autoFollow && !followPausedByScroll) {
+        followPausedByScroll = true;
+        renderFollowBtn();
+      }
     }
   });
 
@@ -2405,13 +2582,20 @@ function bindEvents() {
     });
     a.addEventListener('play', () => {
       if (a !== activeAudio()) return;
+      followPausedByScroll = false;
+      lastFollowedSystemKey = null;
+      renderFollowBtn();
       updatePlayUi();
       startPlayLoop();
+      updatePlayhead({ follow: true, forceFollow: true });
       renderDrumStrip();
     });
     a.addEventListener('pause', () => {
       if (a !== activeAudio()) return;
       stopPlayLoop();
+      followPausedByScroll = false;
+      lastFollowedSystemKey = null;
+      renderFollowBtn();
       if (skipPauseSnap) {
         skipPauseSnap = false;
       } else {
@@ -2426,6 +2610,9 @@ function bindEvents() {
     a.addEventListener('ended', () => {
       if (a !== activeAudio()) return;
       stopPlayLoop();
+      followPausedByScroll = false;
+      lastFollowedSystemKey = null;
+      renderFollowBtn();
       updatePlayUi();
       renderHudOverlays();
       updatePlayhead();

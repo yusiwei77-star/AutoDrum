@@ -1,5 +1,22 @@
 :root {
   --zoom: 1;
+  --live-bg: #6b482c;
+  --live-border: #5a3c24;
+  --live-ring: rgba(107, 72, 44, 0.32);
+}
+
+:root[data-theme="dark"] {
+  --live-bg: #a67c52;
+  --live-border: #a67c52;
+  --live-ring: rgba(166, 124, 82, 0.30);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --live-bg: #a67c52;
+    --live-border: #a67c52;
+    --live-ring: rgba(166, 124, 82, 0.30);
+  }
 }
 
 body.revise-page {
@@ -197,6 +214,13 @@ body.revise-page {
   text-underline-offset: 4px;
   text-decoration-thickness: 1.5px;
 }
+.text-seg button.is-paused {
+  color: var(--muted);
+  text-decoration: underline dashed;
+  text-decoration-color: var(--accent);
+  text-underline-offset: 4px;
+  text-decoration-thickness: 1.5px;
+}
 
 #zoom-seg {
   gap: 7px;
@@ -295,10 +319,10 @@ body.revise-page {
 }
 .drum-pill.is-on .drum-key { opacity: 0.65; }
 .drum-pill.is-live {
-  background: var(--accent);
+  background: var(--live-bg);
   color: #fff;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px rgba(138, 99, 67, 0.25);
+  border-color: var(--live-border);
+  box-shadow: 0 0 0 2px var(--live-ring);
   transition: none;
 }
 .drum-pill.is-live .drum-key { opacity: 0.8; }
@@ -340,9 +364,9 @@ body.revise-page {
   border-color: var(--text);
 }
 .drum-tool-btn.is-live {
-  background: var(--accent);
+  background: var(--live-bg);
   color: #fff;
-  border-color: var(--accent);
+  border-color: var(--live-border);
   transition: none;
 }
 
