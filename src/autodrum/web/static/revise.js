@@ -5,6 +5,8 @@ const SESSION = document.querySelector('meta[name=session]')?.content || '';
 const JOB_ID = document.querySelector('meta[name=job-id]').content;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ON_MAC = /Mac/.test(navigator.platform);
+const MOD_KEY = ON_MAC ? '⌘' : 'Ctrl';
+const ALT_KEY = ON_MAC ? '⌥' : 'Alt';
 const PAGE_BASE_W = 840;
 const DEFAULT_BARS_PER_ROW = 4;
 
@@ -44,8 +46,8 @@ const TEXT = {
     clearTip: '清空当前拍 (Delete)',
     drumStripAria: '当前时刻鼓件面板',
     drumKeyTip: (name, key) => `${name} (快捷键 ${key})`,
-    slotNavTip: '单击选格，拖动画框批量选中击打，双击起播，←/→ 步进，Shift+←/→ 跳音符',
-    multiNavTip: '框选多处击打：仅高亮所有击打共有的鼓件；可一键清空、加装饰音或点击鼓件批量加上，Esc 取消',
+    slotNavTip: `单击选格，拖动画框批量选中击打，双击起播，←/→ 或 ,/. 步进，${MOD_KEY}+←/→ 跳音符，Shift+←/→ 连选音符，${ALT_KEY}+←/→ 平移`,
+    multiNavTip: `已连选/框选多处击打：仅高亮共有鼓件；${ALT_KEY}+←/→ 平移，可一键清空、加装饰音或批量增删鼓件，Esc 取消`,
     reveal: ON_MAC ? '在访达中显示' : '打开所在文件夹',
     revealUnsupportedCopied: (p) => `当前环境无法自动弹出文件夹，已复制路径：${p}`,
     revealUnsupported: (p) => `当前环境无法自动弹出文件夹，请手动打开：${p}`,
@@ -116,8 +118,8 @@ const TEXT = {
     clearTip: 'Clear beat (Delete)',
     drumStripAria: 'Current beat drum inspector',
     drumKeyTip: (name, key) => `${name} (key ${key})`,
-    slotNavTip: 'Click to select, drag to box-select hits, double-click to play, ←/→ step, Shift+←/→ jump hit',
-    multiNavTip: 'Box-selected hits: only shared drums highlight; batch clear, add flam, or add drums; Esc to cancel',
+    slotNavTip: `Click to select, drag to box-select, double-click to play, ←/→ or ,/. step, ${MOD_KEY}+←/→ jump, Shift+←/→ select range, ${ALT_KEY}+←/→ nudge`,
+    multiNavTip: `Multiple hits selected: shared drums highlight; ${ALT_KEY}+←/→ nudge, batch clear/flam/edit drums, Esc to cancel`,
     reveal: ON_MAC ? 'Show in Finder' : 'Show in folder',
     revealUnsupportedCopied: (p) => `Cannot open folder here; copied path: ${p}`,
     revealUnsupported: (p) => `Cannot open folder here; open manually: ${p}`,
@@ -186,6 +188,8 @@ const savedSubdiv = Number(store.get('subdiv'));
 let activeSubdiv = SUBDIV_STEP_TICKS[savedSubdiv] ? savedSubdiv : 16;
 let selected = null;
 let selectedOnsets = [];
+let selectionAnchor = null;
+let selectionFocus = null;
 let marqueeDrag = null;
 let suppressNextClick = false;
 let coreKitIds = [];
@@ -573,11 +577,11 @@ function computeClientDiff() {
   if (!rev) return { modified: 0, added: 0, deleted: 0, layout_changed: false };
   const origMap = new Map();
   for (const bar of rev.original_bars) {
-    for (const ev of bar.events) origMap.set(ev.id, ev);
+    for (const ev of bar.events) origMap.set(ev.id, { barIndex: bar.bar_index, ev });
   }
   const curMap = new Map();
   for (const bar of rev.bars) {
-    for (const ev of bar.events) curMap.set(ev.id, ev);
+    for (const ev of bar.events) curMap.set(ev.id, { barIndex: bar.bar_index, ev });
   }
   let deleted = 0;
   let added = 0;
@@ -590,9 +594,10 @@ function computeClientDiff() {
     if (!orig) {
       added += 1;
     } else if (
-      cur.bar_tick !== orig.bar_tick
-      || Boolean(cur.flam) !== Boolean(orig.flam)
-      || cur.labels.join(',') !== orig.labels.join(',')
+      cur.barIndex !== orig.barIndex
+      || cur.ev.bar_tick !== orig.ev.bar_tick
+      || Boolean(cur.ev.flam) !== Boolean(orig.ev.flam)
+      || cur.ev.labels.join(',') !== orig.ev.labels.join(',')
     ) {
       modified += 1;
     }
@@ -626,6 +631,10 @@ function snapshot() {
     byline: rev.byline,
     bars: rev.bars,
     system_breaks: rev.system_breaks,
+    selected,
+    selectedOnsets,
+    selectionAnchor,
+    selectionFocus,
   });
 }
 
@@ -641,12 +650,22 @@ function restoreSnapshot(snap) {
   rev.byline = parsed.byline ?? '';
   rev.bars = parsed.bars;
   rev.system_breaks = parsed.system_breaks;
+  if ('selected' in parsed) selected = parsed.selected;
+  if ('selectedOnsets' in parsed) selectedOnsets = parsed.selectedOnsets || [];
+  if ('selectionAnchor' in parsed) selectionAnchor = parsed.selectionAnchor;
+  if ('selectionFocus' in parsed) selectionFocus = parsed.selectionFocus;
   if (selected && rev.bars.length) {
     selected.barIndex = Math.max(0, Math.min(rev.bars.length - 1, selected.barIndex));
+    const m = measureByBar[selected.barIndex];
+    selected.multirest = m?.is_multirest ? { start: m.bar_start, end: m.bar_end } : null;
   }
   pruneSelectedOnsets();
+  if (selected && !isPlaying()) {
+    seekAudioOnly(slotToSeconds(selected.barIndex, selected.bar_tick));
+  }
   renderControls();
   renderDrumStrip();
+  updatePlayhead();
   refreshDiffAndSave({ immediate: true });
 }
 
@@ -1561,11 +1580,15 @@ function ensureSlotVisible(barIndex) {
 
 function clearMultiSelection() {
   selectedOnsets = [];
+  selectionAnchor = null;
+  selectionFocus = null;
 }
 
 function pruneSelectedOnsets() {
   if (!rev?.bars?.length || !selectedOnsets.length) {
     selectedOnsets = [];
+    selectionAnchor = null;
+    selectionFocus = null;
     return;
   }
   const seen = new Set();
@@ -1589,11 +1612,20 @@ function pruneSelectedOnsets() {
       multirest: m?.is_multirest ? { start: m.bar_start, end: m.bar_end } : null,
     };
     selectedOnsets = [];
+    selectionAnchor = null;
+    selectionFocus = null;
     return;
   }
   selectedOnsets = next;
   if (next.length >= 2) {
     selected = { barIndex: next[0].barIndex, bar_tick: next[0].bar_tick, multirest: null };
+    const hasAnchor = selectionAnchor && seen.has(`${selectionAnchor.barIndex}:${selectionAnchor.bar_tick}`);
+    const hasFocus = selectionFocus && seen.has(`${selectionFocus.barIndex}:${selectionFocus.bar_tick}`);
+    if (!hasAnchor) selectionAnchor = { ...next[0] };
+    if (!hasFocus) selectionFocus = { ...next[next.length - 1] };
+  } else {
+    selectionAnchor = null;
+    selectionFocus = null;
   }
 }
 
@@ -1750,6 +1782,10 @@ function stepSelection(dir, { jumpToEvent = false } = {}) {
     skipPauseSnap = true;
     activeAudio().pause();
   }
+  if (selectedOnsets.length >= 2) {
+    const edge = dir > 0 ? selectedOnsets[selectedOnsets.length - 1] : selectedOnsets[0];
+    selected = { barIndex: edge.barIndex, bar_tick: edge.bar_tick, multirest: null };
+  }
   if (!selected) {
     selectSlot(0, 0, { scroll: true });
     return;
@@ -1816,6 +1852,216 @@ function findSelectedCol() {
   const bar = rev.bars[selected.barIndex];
   if (!bar) return null;
   return bar.events.find((col) => col.bar_tick === selected.bar_tick) || null;
+}
+
+function listAllOnsets() {
+  const all = [];
+  if (!rev?.bars?.length) return all;
+  for (let b = 0; b < rev.bars.length; b += 1) {
+    for (const ev of rev.bars[b]?.events || []) {
+      if (ev.labels?.length) all.push({ barIndex: b, bar_tick: ev.bar_tick });
+    }
+  }
+  return all;
+}
+
+function findOnsetIdx(all, target) {
+  if (!target) return -1;
+  return all.findIndex((o) => o.barIndex === target.barIndex && o.bar_tick === target.bar_tick);
+}
+
+function extendOnsetRangeSelection(dir) {
+  if (!rev?.bars?.length) return;
+  if (isPlaying()) {
+    const tCur = activeAudio().currentTime || 0;
+    selected = resolveLiveSlot(tCur);
+    stopPlayLoop();
+    skipPauseSnap = true;
+    activeAudio().pause();
+  }
+  const all = listAllOnsets();
+  if (!all.length) return;
+
+  let anchorIdx = -1;
+  let nextFocusIdx = -1;
+  if (selectedOnsets.length >= 2) {
+    pruneSelectedOnsets();
+    if (selectedOnsets.length >= 2) {
+      anchorIdx = findOnsetIdx(all, selectionAnchor);
+      if (anchorIdx < 0) anchorIdx = findOnsetIdx(all, selectedOnsets[0]);
+      let focusIdx = findOnsetIdx(all, selectionFocus);
+      if (focusIdx < 0) focusIdx = findOnsetIdx(all, selectedOnsets[selectedOnsets.length - 1]);
+      if (anchorIdx < 0 || focusIdx < 0) return;
+      nextFocusIdx = Math.max(0, Math.min(all.length - 1, focusIdx + dir));
+      if (nextFocusIdx === focusIdx) return;
+    }
+  }
+  if (anchorIdx < 0) {
+    if (selected) {
+      const curIdx = findOnsetIdx(all, selected);
+      if (curIdx >= 0) {
+        anchorIdx = curIdx;
+        nextFocusIdx = Math.max(0, Math.min(all.length - 1, curIdx + dir));
+        if (nextFocusIdx === curIdx) return;
+      } else {
+        const hit = dir > 0
+          ? all.find((o) => (
+            o.barIndex > selected.barIndex
+            || (o.barIndex === selected.barIndex && o.bar_tick > selected.bar_tick)
+          ))
+          : [...all].reverse().find((o) => (
+            o.barIndex < selected.barIndex
+            || (o.barIndex === selected.barIndex && o.bar_tick < selected.bar_tick)
+          ));
+        if (hit) selectSlot(hit.barIndex, hit.bar_tick, { scroll: true });
+        return;
+      }
+    } else {
+      const fallback = all[dir > 0 ? 0 : all.length - 1];
+      selectSlot(fallback.barIndex, fallback.bar_tick, { scroll: true });
+      return;
+    }
+  }
+
+  const lo = Math.min(anchorIdx, nextFocusIdx);
+  const hi = Math.max(anchorIdx, nextFocusIdx);
+  if (lo === hi) {
+    selectSlot(all[lo].barIndex, all[lo].bar_tick, { scroll: true });
+    return;
+  }
+  selectedOnsets = all.slice(lo, hi + 1);
+  selectionAnchor = { ...all[anchorIdx] };
+  selectionFocus = { ...all[nextFocusIdx] };
+  selected = { barIndex: selectedOnsets[0].barIndex, bar_tick: selectedOnsets[0].bar_tick, multirest: null };
+  seekAudioOnly(slotToSeconds(selectedOnsets[0].barIndex, selectedOnsets[0].bar_tick));
+  renderHudOverlays();
+  updatePlayhead();
+  renderDrumStrip();
+  ensureSlotVisible(selectionFocus.barIndex);
+}
+
+function mergeColumns(existing, incoming) {
+  const conflicts = new Set();
+  for (const lbl of incoming.labels || []) {
+    for (const conflict of mutexMap[lbl] || []) conflicts.add(conflict);
+  }
+  const seen = new Set();
+  const merged = [];
+  for (const lbl of [...(existing.labels || []).filter((l) => !conflicts.has(l)), ...(incoming.labels || [])]) {
+    if (!seen.has(lbl)) {
+      seen.add(lbl);
+      merged.push(lbl);
+    }
+  }
+  existing.labels = merged.sort((a, b) => (kitOrder[a] ?? 999) - (kitOrder[b] ?? 999));
+  existing.flam = Boolean(existing.flam || incoming.flam) && existing.labels.some((l) => kitById[l]?.allowFlam);
+  existing.velocity = Math.max(existing.velocity ?? 95, incoming.velocity ?? 95);
+  if (existing.origin !== 'model' && incoming.origin === 'model') {
+    existing.id = incoming.id;
+    existing.origin = incoming.origin;
+    existing.source_time_seconds = incoming.source_time_seconds;
+  }
+}
+
+function shiftSelectedOnsets(dir) {
+  if (!ensureEditSelection()) return;
+  let targets = [];
+  if (selectedOnsets.length >= 2) {
+    targets = getSelectedOnsetCols();
+  } else {
+    const col = findSelectedCol();
+    if (!col) return;
+    targets = [{ bar: rev.bars[selected.barIndex], col, barIndex: selected.barIndex, bar_tick: selected.bar_tick }];
+  }
+  if (!targets.length) return;
+
+  const barStarts = new Array(rev.bars.length);
+  let totalTicks = 0;
+  for (let b = 0; b < rev.bars.length; b += 1) {
+    barStarts[b] = totalTicks;
+    totalTicks += Math.max(1, rev.bars[b]?.duration_ticks || 1920);
+  }
+  const absTickToBarTick = (absTick) => {
+    let lo = 0;
+    let hi = rev.bars.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (barStarts[mid] <= absTick) lo = mid;
+      else hi = mid - 1;
+    }
+    return { barIndex: lo, bar_tick: absTick - barStarts[lo] };
+  };
+
+  const stepTk = SUBDIV_STEP_TICKS[activeSubdiv] || 120;
+  const plan = [];
+  for (const src of targets) {
+    const curAbs = barStarts[src.barIndex] + src.bar_tick;
+    const newAbs = targets.length === 1
+      ? (dir > 0 ? (Math.floor(curAbs / stepTk) + 1) * stepTk : (Math.ceil(curAbs / stepTk) - 1) * stepTk)
+      : curAbs + dir * stepTk;
+    if (newAbs < 0 || newAbs >= totalTicks) return;
+    plan.push({ src, dst: absTickToBarTick(newAbs) });
+  }
+
+  const anchorAtEnd = (
+    targets.length >= 2
+    && selectionAnchor
+    && selectionAnchor.barIndex === targets[targets.length - 1].barIndex
+    && selectionAnchor.bar_tick === targets[targets.length - 1].bar_tick
+  );
+
+  pushUndo();
+  const movedSet = new Set(targets.map((t) => t.col));
+  const touchedBars = new Set();
+  for (const t of targets) {
+    touchedBars.add(t.barIndex);
+  }
+  for (const bIdx of touchedBars) {
+    rev.bars[bIdx].events = (rev.bars[bIdx].events || []).filter((c) => !movedSet.has(c));
+  }
+
+  for (const { src, dst } of plan) {
+    const dstBar = rev.bars[dst.barIndex];
+    src.col.bar_tick = dst.bar_tick;
+    const existing = (dstBar.events || []).find((c) => c.bar_tick === dst.bar_tick);
+    if (existing) {
+      mergeColumns(existing, src.col);
+    } else {
+      dstBar.events.push(src.col);
+    }
+    const barStep = SUBDIV_STEP_TICKS[dstBar.subdivision] || 120;
+    if (dst.bar_tick % barStep !== 0) dstBar.subdivision = activeSubdiv;
+    touchedBars.add(dst.barIndex);
+  }
+  for (const bIdx of touchedBars) {
+    rev.bars[bIdx].events.sort((a, b) => a.bar_tick - b.bar_tick);
+  }
+
+  const newHits = plan.map(({ dst }) => ({ barIndex: dst.barIndex, bar_tick: dst.bar_tick }));
+  if (newHits.length === 1) {
+    const h = newHits[0];
+    clearMultiSelection();
+    const m = measureByBar[h.barIndex];
+    selected = {
+      barIndex: h.barIndex,
+      bar_tick: h.bar_tick,
+      multirest: m?.is_multirest ? { start: m.bar_start, end: m.bar_end } : null,
+    };
+    seekAudioOnly(slotToSeconds(h.barIndex, h.bar_tick));
+    ensureSlotVisible(h.barIndex);
+  } else {
+    selectedOnsets = newHits;
+    selectionAnchor = { ...(anchorAtEnd ? newHits[newHits.length - 1] : newHits[0]) };
+    selectionFocus = { ...(anchorAtEnd ? newHits[0] : newHits[newHits.length - 1]) };
+    selected = { barIndex: newHits[0].barIndex, bar_tick: newHits[0].bar_tick, multirest: null };
+    seekAudioOnly(slotToSeconds(newHits[0].barIndex, newHits[0].bar_tick));
+    ensureSlotVisible(dir > 0 ? newHits[newHits.length - 1].barIndex : newHits[0].barIndex);
+  }
+
+  renderDrumStrip();
+  updatePlayUi();
+  updatePlayhead();
+  refreshDiffAndSave();
 }
 
 function toggleLabelAtSelection(labelId) {
@@ -2381,6 +2627,8 @@ function bindEvents() {
       selectSlot(hits[0].barIndex, hits[0].bar_tick);
     } else if (hits.length >= 2) {
       selectedOnsets = hits;
+      selectionAnchor = { ...hits[0] };
+      selectionFocus = { ...hits[hits.length - 1] };
       selected = { barIndex: hits[0].barIndex, bar_tick: hits[0].bar_tick, multirest: null };
       seekAudioOnly(slotToSeconds(hits[0].barIndex, hits[0].bar_tick));
       renderHudOverlays();
@@ -2536,6 +2784,13 @@ function bindEvents() {
       return;
     }
     if (typing || !$('export-modal').hidden) return;
+    const navDir = (
+      e.key === 'ArrowRight' || e.code === 'Period' || e.key === '.' || e.key === '。'
+        ? 1
+        : (e.key === 'ArrowLeft' || e.code === 'Comma' || e.key === ',' || e.key === '，'
+          ? -1
+          : 0)
+    );
     if (e.code === 'Space') {
       e.preventDefault();
       togglePlay();
@@ -2546,9 +2801,21 @@ function bindEvents() {
     } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
       e.preventDefault();
       redo();
-    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-      e.preventDefault();
-      stepSelection(e.key === 'ArrowRight' ? 1 : -1, { jumpToEvent: e.shiftKey });
+    } else if (navDir !== 0) {
+      const dir = navDir;
+      if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+        e.preventDefault();
+        shiftSelectedOnsets(dir);
+      } else if (e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        extendOnsetRangeSelection(dir);
+      } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        stepSelection(dir, { jumpToEvent: true });
+      } else if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        stepSelection(dir, { jumpToEvent: false });
+      }
     } else if (/^Digit([0-9])$/.test(e.code) && !e.metaKey && !e.ctrlKey && !e.altKey) {
       const digit = Number(e.code.slice(5));
       const idx = digit === 0 ? 9 : digit - 1;

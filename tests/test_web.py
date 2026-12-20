@@ -6,6 +6,8 @@ import http.server
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -3511,6 +3513,599 @@ def test_index_inlines_initial_state_and_mode_attrs(serve, tmp_path: Path) -> No
     assert boot_hosted['donate'] == ['wechat', 'alipay']
     assert boot_hosted['max_upload_bytes'] == hosted_app.max_upload_bytes
     assert boot_hosted['max_duration_seconds'] == hosted_app.max_duration_seconds
+
+
+def test_revise_shift_validation_and_diff() -> None:
+    from autodrum.web.revise import (
+        compute_revision_diff,
+        initial_bars_from_prediction,
+        validate_and_normalize_bars,
+    )
+
+    raw_doc = {
+        'quantized': {
+            'score_bars': [
+                {
+                    'bar_index': 0,
+                    'start_tick': 0,
+                    'duration_ticks': 1920,
+                    'numerator': 4,
+                    'denominator': 4,
+                    'start_seconds': 0.0,
+                    'end_seconds': 2.0,
+                    'events': [
+                        {'bar_tick': 480, 'label': 'snare', 'source_time_seconds': 0.5},
+                    ],
+                },
+                {
+                    'bar_index': 1,
+                    'start_tick': 1920,
+                    'duration_ticks': 1920,
+                    'numerator': 4,
+                    'denominator': 4,
+                    'start_seconds': 2.0,
+                    'end_seconds': 4.0,
+                    'events': [
+                        {'bar_tick': 0, 'label': 'kick', 'source_time_seconds': 2.0},
+                    ],
+                },
+            ]
+        }
+    }
+    orig_bars = initial_bars_from_prediction(raw_doc)
+    ev0_id = orig_bars[0]['events'][0]['id']
+
+    # 1. Small 1/16 nudge (0.125s <= 0.35 * 0.5s): preserve source_time_seconds & count modified
+    small_draft = json.loads(json.dumps(orig_bars))
+    small_draft[0]['events'][0]['bar_tick'] = 600
+    small_norm = validate_and_normalize_bars(small_draft, orig_bars)
+    assert small_norm[0]['events'][0]['id'] == ev0_id
+    assert small_norm[0]['events'][0]['source_time_seconds'] == pytest.approx(0.5)
+    assert compute_revision_diff(orig_bars, small_norm, [], None)['modified'] == 1
+
+    # 2. Cross-bar shift to identical bar_tick (bar 0:480 -> bar 1:480):
+    #    clears stale source_time_seconds while still counting the bar move as modified
+    cross_draft = json.loads(json.dumps(orig_bars))
+    moved_ev = cross_draft[0]['events'].pop(0)
+    cross_draft[1]['events'].append(moved_ev)
+    cross_norm = validate_and_normalize_bars(cross_draft, orig_bars)
+    moved_out = next(e for e in cross_norm[1]['events'] if e['id'] == ev0_id)
+    assert moved_out['origin'] == 'model'
+    assert moved_out['source_time_seconds'] is None
+    assert compute_revision_diff(orig_bars, cross_norm, [], None)['modified'] == 1
+
+
+def test_revise_js_keyboard_jump_range_select_and_shift() -> None:
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node executable not available')
+
+    revise_js_path = (
+        Path(__file__).resolve().parents[1]
+        / 'src'
+        / 'autodrum'
+        / 'web'
+        / 'static'
+        / 'revise.js'
+    )
+    subprocess.run([node, '--check', str(revise_js_path)], check=True)
+
+    rev_doc = {
+        'title': 'Test',
+        'original_title': 'Test',
+        'byline': '',
+        'original_byline': '',
+        'name': 'test',
+        'duration_seconds': 4.0,
+        'system_breaks': None,
+        'auto_system_breaks': [],
+        'audio': {'mix': True, 'drums': True},
+        'kit': [
+            {
+                'id': 'kick',
+                'name_zh': '底鼓',
+                'name_en': 'Kick',
+                'key_hint': '1',
+                'group': 'core',
+                'allowFlam': False,
+                'staff_step': 'F',
+                'staff_octave': 4,
+                'notehead': 'normal',
+            },
+            {
+                'id': 'snare',
+                'name_zh': '军鼓',
+                'name_en': 'Snare',
+                'key_hint': '2',
+                'group': 'core',
+                'allowFlam': True,
+                'staff_step': 'C',
+                'staff_octave': 5,
+                'notehead': 'normal',
+            },
+            {
+                'id': 'hihat_closed',
+                'name_zh': '闭镲',
+                'name_en': 'CHH',
+                'key_hint': '3',
+                'group': 'core',
+                'allowFlam': False,
+                'staff_step': 'G',
+                'staff_octave': 5,
+                'notehead': 'x',
+            },
+            {
+                'id': 'hihat_open',
+                'name_zh': '开镲',
+                'name_en': 'OHH',
+                'key_hint': '4',
+                'group': 'core',
+                'allowFlam': False,
+                'staff_step': 'G',
+                'staff_octave': 5,
+                'notehead': 'x',
+                'openMark': True,
+            },
+        ],
+        'mutex_groups': [['hihat_closed', 'hihat_open']],
+        'original_bars': [
+            {
+                'bar_index': 0,
+                'bar_number': 1,
+                'start_tick': 0,
+                'duration_ticks': 1920,
+                'start_seconds': 0.0,
+                'end_seconds': 2.0,
+                'subdivision': 16,
+                'events': [
+                    {
+                        'id': 'e0',
+                        'bar_tick': 0,
+                        'labels': ['kick'],
+                        'flam': False,
+                        'velocity': 90,
+                        'origin': 'model',
+                        'source_time_seconds': 0.0,
+                    },
+                    {
+                        'id': 'e1',
+                        'bar_tick': 480,
+                        'labels': ['hihat_open'],
+                        'flam': False,
+                        'velocity': 90,
+                        'origin': 'model',
+                        'source_time_seconds': 0.5,
+                    },
+                    {
+                        'id': 'e2',
+                        'bar_tick': 1800,
+                        'labels': ['snare'],
+                        'flam': False,
+                        'velocity': 90,
+                        'origin': 'model',
+                        'source_time_seconds': 1.875,
+                    },
+                ],
+            },
+            {
+                'bar_index': 1,
+                'bar_number': 2,
+                'start_tick': 1920,
+                'duration_ticks': 1920,
+                'start_seconds': 2.0,
+                'end_seconds': 4.0,
+                'subdivision': 16,
+                'events': [
+                    {
+                        'id': 'e3',
+                        'bar_tick': 0,
+                        'labels': ['kick', 'hihat_closed'],
+                        'flam': False,
+                        'velocity': 90,
+                        'origin': 'model',
+                        'source_time_seconds': 2.0,
+                    },
+                    {
+                        'id': 'e4',
+                        'bar_tick': 120,
+                        'labels': ['hihat_open'],
+                        'flam': False,
+                        'velocity': 90,
+                        'origin': 'model',
+                        'source_time_seconds': 2.125,
+                    },
+                    {
+                        'id': 'e5',
+                        'bar_tick': 480,
+                        'labels': ['snare'],
+                        'flam': False,
+                        'velocity': 90,
+                        'origin': 'model',
+                        'source_time_seconds': 2.5,
+                    },
+                ],
+            },
+        ],
+        'render': {
+            'version': 'v1',
+            'layout': {
+                'pages': [{'page': 1, 'width': 840, 'height': 1188}],
+                'measures': [
+                    {
+                        'bar_start': 0,
+                        'bar_end': 0,
+                        'page': 1,
+                        'x': 40,
+                        'y': 100,
+                        'w': 360,
+                        'h': 40,
+                        'is_multirest': False,
+                        'segments': [],
+                    },
+                    {
+                        'bar_start': 1,
+                        'bar_end': 1,
+                        'page': 1,
+                        'x': 400,
+                        'y': 100,
+                        'w': 360,
+                        'h': 40,
+                        'is_multirest': False,
+                        'segments': [],
+                    },
+                ],
+            },
+        },
+    }
+    rev_doc['bars'] = json.loads(json.dumps(rev_doc['original_bars']))
+
+    driver_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const reviseJsPath = process.argv[1];
+const revDoc = JSON.parse(process.argv[2]);
+const src = fs.readFileSync(reviseJsPath, 'utf8');
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (c) => set.add(c),
+    remove: (c) => set.delete(c),
+    toggle: (c, f) => {
+      const next = f === undefined ? !set.has(c) : Boolean(f);
+      if (next) set.add(c); else set.delete(c);
+    },
+    contains: (c) => set.has(c),
+  };
+}
+
+function makeEl(tag = 'div', id = '') {
+  const listeners = new Map();
+  const attrs = new Map();
+  const el = {
+    tagName: tag.toUpperCase(),
+    id,
+    children: [],
+    parentElement: null,
+    style: { setProperty() {} },
+    dataset: {},
+    hidden: false,
+    disabled: false,
+    value: '',
+    textContent: '',
+    innerHTML: '',
+    title: '',
+    alt: '',
+    src: '',
+    draggable: false,
+    paused: true,
+    ended: false,
+    currentTime: 0,
+    duration: 4,
+    playbackRate: 1,
+    scrollTop: 0,
+    scrollLeft: 0,
+    scrollHeight: 1000,
+    clientHeight: 800,
+    clientWidth: 840,
+    clientLeft: 0,
+    clientTop: 0,
+    isConnected: true,
+    classList: makeClassList(),
+    setAttribute: (k, v) => attrs.set(k, String(v)),
+    getAttribute: (k) => attrs.get(k) ?? null,
+    append: (...nodes) => {
+      for (const n of nodes) {
+        if (n && typeof n === 'object') { n.parentElement = el; el.children.push(n); }
+      }
+    },
+    appendChild: (n) => {
+      if (n && typeof n === 'object') { n.parentElement = el; el.children.push(n); }
+      return n;
+    },
+    replaceChildren: (...nodes) => { el.children = []; el.append(...nodes); },
+    remove: () => {},
+    focus: () => {},
+    blur: () => {},
+    select: () => {},
+    closest: () => null,
+    getBoundingClientRect: () => ({ left: 0, top: 0, bottom: 100, width: 840, height: 100 }),
+    querySelectorAll: () => [],
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatchEvent: (type, ev) => {
+      for (const fn of listeners.get(type) || []) fn(ev);
+    },
+    click: () => {
+      for (const fn of listeners.get('click') || []) {
+        fn({ preventDefault() {}, stopPropagation() {} });
+      }
+    },
+  };
+  return el;
+}
+
+const byId = new Map();
+function getEl(id) {
+  if (!byId.has(id)) {
+    const el = makeEl(id.startsWith('audio-') ? 'audio' : 'div', id);
+    if (id === 'export-modal' || id === 'batch-bar' || id === 'notice') el.hidden = true;
+    byId.set(id, el);
+  }
+  return byId.get(id);
+}
+
+const viewer = getEl('viewer');
+const pages = getEl('pages');
+pages.parentElement = viewer;
+viewer.children.push(pages);
+
+const docListeners = new Map();
+const fakeDoc = {
+  documentElement: {
+    dataset: {},
+    style: { setProperty() {} },
+    clientHeight: 800,
+    scrollTop: 0,
+    scrollHeight: 1000,
+  },
+  body: { classList: makeClassList(), appendChild() {} },
+  title: '',
+  getElementById: getEl,
+  createElement: (tag) => makeEl(tag),
+  createElementNS: (_ns, tag) => makeEl(tag),
+  querySelector: (sel) => {
+    if (sel === 'meta[name=token]') return { content: 'tok' };
+    if (sel === 'meta[name=session]') return { content: 'sess' };
+    if (sel === 'meta[name=job-id]') return { content: 'job1' };
+    return null;
+  },
+  querySelectorAll: () => [],
+  addEventListener: (type, fn) => {
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  },
+  execCommand: () => false,
+};
+
+const ctx = vm.createContext({
+  console,
+  Math,
+  JSON,
+  Set,
+  Map,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Promise,
+  document: fakeDoc,
+  navigator: { platform: 'MacIntel', language: 'en-US' },
+  localStorage: { getItem: () => null, setItem: () => {} },
+  Image: class { set src(_v) { if (this.onload) this.onload(); } },
+  fetch: async (path) => ({
+    ok: true,
+    status: 200,
+    json: async () => (String(path).endsWith('/batch') ? {} : JSON.parse(JSON.stringify(revDoc))),
+  }),
+  innerHeight: 800,
+  scrollY: 0,
+  pageYOffset: 0,
+  addEventListener: () => {},
+  scrollTo: () => {},
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  requestAnimationFrame: () => 1,
+  cancelAnimationFrame: () => {},
+  matchMedia: null,
+});
+ctx.window = ctx;
+ctx.globalThis = ctx;
+
+const wrapped = `${src}\n;globalThis.__api = {
+  state: () => ({ rev, selected, selectedOnsets, activeSubdiv, undoLen: undoStack.length }),
+  setSubdiv: (v) => { activeSubdiv = v; },
+  select: (b, t) => selectSlot(b, t),
+};`;
+vm.runInContext(wrapped, ctx);
+
+function key(k, opts = {}) {
+  let prevented = false;
+  const ev = {
+    key: k,
+    code: opts.code || k,
+    altKey: Boolean(opts.altKey),
+    shiftKey: Boolean(opts.shiftKey),
+    metaKey: Boolean(opts.metaKey),
+    ctrlKey: Boolean(opts.ctrlKey),
+    target: { tagName: 'BODY' },
+    preventDefault: () => { prevented = true; },
+  };
+  for (const fn of docListeners.get('keydown') || []) fn(ev);
+  return prevented;
+}
+
+const st = () => JSON.parse(JSON.stringify(ctx.__api.state()));
+
+(async () => {
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  let s = st();
+  assert.deepStrictEqual([s.selected.barIndex, s.selected.bar_tick], [0, 0]);
+
+  // Cmd/Ctrl+Right jumps adjacent onsets across bars
+  key('ArrowRight', { metaKey: true });
+  s = st();
+  assert.deepStrictEqual([s.selected.barIndex, s.selected.bar_tick], [0, 480]);
+  key('ArrowRight', { ctrlKey: true });
+  key('ArrowRight', { metaKey: true });
+  s = st();
+  assert.deepStrictEqual([s.selected.barIndex, s.selected.bar_tick], [1, 0]);
+
+  // Shift+Left/Right extends, shrinks, and flips anchor smoothly
+  key('ArrowRight', { shiftKey: true });
+  s = st();
+  assert.deepStrictEqual(
+    s.selectedOnsets,
+    [{ barIndex: 1, bar_tick: 0 }, { barIndex: 1, bar_tick: 120 }],
+  );
+  key('ArrowLeft', { shiftKey: true });
+  s = st();
+  assert.strictEqual(s.selectedOnsets.length, 0);
+  assert.deepStrictEqual([s.selected.barIndex, s.selected.bar_tick], [1, 0]);
+  key('ArrowLeft', { shiftKey: true });
+  s = st();
+  assert.deepStrictEqual(
+    s.selectedOnsets,
+    [{ barIndex: 0, bar_tick: 1800 }, { barIndex: 1, bar_tick: 0 }],
+  );
+
+  // Plain Right from range moves outward from right edge and collapses multi-selection
+  key('ArrowRight');
+  s = st();
+  assert.strictEqual(s.selectedOnsets.length, 0);
+  assert.deepStrictEqual([s.selected.barIndex, s.selected.bar_tick], [1, 120]);
+
+  // Alt+Left on empty slot is a clean no-op
+  ctx.__api.select(0, 240);
+  assert.strictEqual(key('ArrowLeft', { altKey: true }), true);
+  assert.strictEqual(st().undoLen, 0);
+
+  // Shift+Right from empty slot snaps to next onset without empty multi-select
+  key('ArrowRight', { shiftKey: true });
+  s = st();
+  assert.strictEqual(s.selectedOnsets.length, 0);
+  assert.deepStrictEqual([s.selected.barIndex, s.selected.bar_tick], [0, 480]);
+
+  // Boundary no-op: Alt+Left at bar 0 tick 0
+  ctx.__api.select(0, 0);
+  key('ArrowLeft', { altKey: true });
+  assert.strictEqual(st().undoLen, 0);
+
+  // Multi-select cross-bar shift: select (0, 1800) + (1, 0) + (1, 120) -> Alt+Right
+  ctx.__api.select(0, 1800);
+  key('ArrowRight', { shiftKey: true });
+  key('ArrowRight', { shiftKey: true });
+  s = st();
+  assert.strictEqual(s.selectedOnsets.length, 3);
+  key('ArrowRight', { altKey: true });
+  s = st();
+  assert.deepStrictEqual(s.selectedOnsets, [
+    { barIndex: 1, bar_tick: 0 },
+    { barIndex: 1, bar_tick: 120 },
+    { barIndex: 1, bar_tick: 240 },
+  ]);
+  assert.deepStrictEqual(
+    s.rev.bars[0].events.map((e) => e.bar_tick),
+    [0, 480],
+  );
+  assert.deepStrictEqual(
+    s.rev.bars[1].events.map((e) => [e.bar_tick, e.labels]),
+    [
+      [0, ['snare']],
+      [120, ['kick', 'hihat_closed']],
+      [240, ['hihat_open']],
+      [480, ['snare']],
+    ],
+  );
+
+  // Cmd+Z restores exact pre-shift events and multi-selection
+  key('z', { metaKey: true });
+  s = st();
+  assert.deepStrictEqual(s.rev.bars[0].events.map((e) => e.bar_tick), [0, 480, 1800]);
+  assert.deepStrictEqual(s.rev.bars[1].events.map((e) => e.bar_tick), [0, 120, 480]);
+  assert.deepStrictEqual(s.selectedOnsets, [
+    { barIndex: 0, bar_tick: 1800 },
+    { barIndex: 1, bar_tick: 0 },
+    { barIndex: 1, bar_tick: 120 },
+  ]);
+
+  // Single-column mutex-safe merge: move (1, 120) onto (1, 0)
+  ctx.__api.select(1, 120);
+  key('ArrowLeft', { altKey: true });
+  s = st();
+  assert.deepStrictEqual([s.selected.barIndex, s.selected.bar_tick], [1, 0]);
+  assert.deepStrictEqual(s.rev.bars[1].events[0].labels, ['kick', 'hihat_open']);
+
+  // Single off-grid snap shift: move from 120 in 12-subdiv (160) then nudge in 16-subdiv (120)
+  key('z', { metaKey: true });
+  ctx.__api.setSubdiv(12);
+  ctx.__api.select(1, 120);
+  key('ArrowRight', { altKey: true });
+  assert.strictEqual(st().selected.bar_tick, 160);
+  ctx.__api.setSubdiv(16);
+  key('ArrowLeft', { altKey: true });
+  assert.strictEqual(st().selected.bar_tick, 120);
+
+  // Comma / Period aliases (ASCII, Chinese IME ，/。, Shift </>, macOS Option ≤/≥, Ctrl+,/.)
+  ctx.__api.select(0, 0);
+  key('。', { code: 'Period' });
+  assert.strictEqual(st().selected.bar_tick, 120);
+  key('，', { code: 'Comma' });
+  assert.strictEqual(st().selected.bar_tick, 0);
+
+  key('.', { code: 'Period', ctrlKey: true });
+  assert.strictEqual(st().selected.bar_tick, 480);
+  key('>', { code: 'Period', shiftKey: true });
+  key('>', { code: 'Period', shiftKey: true });
+  assert.deepStrictEqual(st().selectedOnsets, [
+    { barIndex: 0, bar_tick: 480 },
+    { barIndex: 0, bar_tick: 1800 },
+    { barIndex: 1, bar_tick: 0 },
+  ]);
+  key('<', { code: 'Comma', shiftKey: true });
+  assert.deepStrictEqual(st().selectedOnsets, [
+    { barIndex: 0, bar_tick: 480 },
+    { barIndex: 0, bar_tick: 1800 },
+  ]);
+  key('≥', { code: 'Period', altKey: true });
+  assert.deepStrictEqual(st().selectedOnsets, [
+    { barIndex: 0, bar_tick: 600 },
+    { barIndex: 1, bar_tick: 0 },
+  ]);
+  key('≤', { code: 'Comma', altKey: true });
+  assert.deepStrictEqual(st().selectedOnsets, [
+    { barIndex: 0, bar_tick: 480 },
+    { barIndex: 0, bar_tick: 1800 },
+  ]);
+  key(',', { code: 'Comma', ctrlKey: true });
+  assert.deepStrictEqual([st().selected.barIndex, st().selected.bar_tick], [0, 0]);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    subprocess.run(
+        [node, '-e', driver_js, str(revise_js_path), json.dumps(rev_doc)],
+        check=True,
+    )
+
 
 
 

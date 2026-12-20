@@ -733,6 +733,14 @@ def validate_and_normalize_bars(
         if not isinstance(raw_events, list):
             raise ValueError(f'invalid events list at bar {idx}')
 
+        s0 = orig.get('start_seconds')
+        s1 = orig.get('end_seconds')
+        bar_dur_sec = (float(s1) - float(s0)) if (s0 is not None and s1 is not None) else 0.0
+        den = max(1, int(orig.get('denominator', 4)))
+        beat_ticks = float(orig.get('beat_ticks') or max(1.0, TPQ * 4.0 / den))
+        beat_sec = (bar_dur_sec * (beat_ticks / dur)) if (bar_dur_sec > 0 and dur > 0) else 0.5
+        drift_limit = max(0.12, 0.35 * beat_sec)
+
         seen_ticks: dict[int, dict[str, Any]] = {}
         for ev in raw_events:
             if not isinstance(ev, dict):
@@ -752,6 +760,9 @@ def validate_and_normalize_bars(
                 if recov_t is not None and recov_t >= 0.0:
                     origin = 'model'
                     src_time = round(recov_t, 6)
+            grid_t = _grid_time_for_tick(orig, tk)
+            if src_time is not None and grid_t is not None and abs(src_time - grid_t) > drift_limit:
+                src_time = None
             vel = max(1, min(127, int(ev.get('velocity', 100 if origin == 'human' else 90))))
             flam = bool(ev.get('flam', False)) and any(
                 EXTENDED_PERCUSSION_KIT.instruments[lbl].allow_flam for lbl in labels
@@ -778,7 +789,7 @@ def validate_and_normalize_bars(
                 'velocity': vel,
                 'origin': origin,
                 'source_time_seconds': src_time,
-                'grid_time_seconds': _grid_time_for_tick(orig, tk),
+                'grid_time_seconds': grid_t,
             }
             if ghost_list:
                 col['ghost_labels'] = ghost_list
@@ -931,18 +942,24 @@ def compute_revision_diff(
     *,
     meta_changed: bool = False,
 ) -> dict[str, Any]:
-    orig_map = {ev['id']: ev for bar in original_bars for ev in bar['events']}
-    cur_map = {ev['id']: ev for bar in revised_bars for ev in bar['events']}
+    orig_map = {
+        ev['id']: (int(bar['bar_index']), ev) for bar in original_bars for ev in bar['events']
+    }
+    cur_map = {
+        ev['id']: (int(bar['bar_index']), ev) for bar in revised_bars for ev in bar['events']
+    }
 
     deleted = sum(1 for eid in orig_map if eid not in cur_map)
     added = sum(1 for eid in cur_map if eid not in orig_map)
     modified = 0
-    for eid, orig in orig_map.items():
-        cur = cur_map.get(eid)
-        if cur is None:
+    for eid, (orig_bar_idx, orig) in orig_map.items():
+        cur_item = cur_map.get(eid)
+        if cur_item is None:
             continue
+        cur_bar_idx, cur = cur_item
         if (
-            cur['bar_tick'] != orig['bar_tick']
+            cur_bar_idx != orig_bar_idx
+            or cur['bar_tick'] != orig['bar_tick']
             or cur['labels'] != orig['labels']
             or bool(cur['flam']) != bool(orig['flam'])
             or list(cur.get('ghost_labels') or ()) != list(orig.get('ghost_labels') or ())
