@@ -1122,6 +1122,54 @@ def _ensure_kernel() -> Any:
                         assign_sidx[b0 + k, si] = cur_j
                         cur_j = wb_bp[k, cur_j]
 
+                    if b_grp[t] == grp_q4 and st_id_arr[t, si] == st_s32:
+                        has_prv = t > 0 and bucket_off[t] > bucket_off[t - 1]
+                        prv_last_loc = (
+                            cl_rt_loc[bucket_cl[bucket_off[t] - 1]] - float(b_unit[t - 1])
+                            if has_prv
+                            else 0.0
+                        )
+                        has_nxt = t + 1 < total_beats and bucket_off[t + 2] > bucket_off[t + 1]
+                        nxt_first_loc = (
+                            float(unit_t) + cl_rt_loc[bucket_cl[bucket_off[t + 1]]]
+                            if has_nxt
+                            else 0.0
+                        )
+                        if sw_mode == 3:
+                            extra = 0.0
+                            for k in range(k_n):
+                                j = assign_sidx[b0 + k, si]
+                                if (st_sc_pts[t, si, j] % 120) == 60:
+                                    ci = bucket_cl[b0 + k]
+                                    rt_loc = cl_rt_loc[ci]
+                                    if k > 0:
+                                        d_prev = rt_loc - cl_rt_loc[bucket_cl[b0 + k - 1]]
+                                    elif has_prv:
+                                        d_prev = rt_loc - prv_last_loc
+                                    else:
+                                        d_prev = 1e9
+                                    if k + 1 < k_n:
+                                        d_next = cl_rt_loc[bucket_cl[b0 + k + 1]] - rt_loc
+                                    elif has_nxt:
+                                        d_next = nxt_first_loc - rt_loc
+                                    else:
+                                        d_next = 1e9
+                                    d_min = d_prev if d_prev < d_next else d_next
+                                    if d_min > 105.0:
+                                        extra += 0.25 * cl_weight[ci]
+                            best_end_val += extra
+                        if k_n == 1:
+                            j0 = assign_sidx[b0, si]
+                            if (st_sc_pts[t, si, j0] % 120) == 60:
+                                ci0 = bucket_cl[b0]
+                                rt_loc = cl_rt_loc[ci0]
+                                d_prev = (rt_loc - prv_last_loc) if has_prv else 1e9
+                                d_next = (nxt_first_loc - rt_loc) if has_nxt else 1e9
+                                d_min = d_prev if d_prev < d_next else d_next
+                                if d_min > 105.0:
+                                    best_end_val += 0.22 * cl_weight[ci0]
+                        assign_cost[t, si] = best_end_val
+
             # Viterbi DP (1 or 2 passes)
             eb_bonus = np.zeros((3, n_all_states), dtype=np.float64)
             back = np.empty((total_beats, 5), dtype=np.int32)
@@ -1182,6 +1230,11 @@ def _ensure_kernel() -> Any:
                                 psid = st_id_arr[t - 1, psi]
                                 if psid == sid:
                                     trans = 0.0
+                                elif sw_mode == 3 and (
+                                    (psid == st_t8 and sid == st_s32)
+                                    or (psid == st_s32 and sid == st_t8)
+                                ):
+                                    trans = 0.10
                                 elif is_fine_cur or (
                                     psid == st_s32
                                     or psid == st_t16

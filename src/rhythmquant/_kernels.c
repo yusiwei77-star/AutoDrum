@@ -1154,6 +1154,45 @@ RQ_EXPORT int quantize_song_core_c(
                 assign_sidx[(b0 + k) * 5 + si] = cur_j;
                 cur_j = wb_bp[k * RQ_MAX_PTS + cur_j];
             }
+            if (bm->meter_group == GRP_Q4 && st->state_id == ST_S32) {
+                int has_prv = (t > 0 && bucket_off[t] > bucket_off[t - 1]);
+                double prv_last_loc = has_prv ? (cl_rt_loc[bucket_cl[bucket_off[t] - 1]] - (double)beats[t - 1].unit) : 0.0;
+                int has_nxt = (t + 1 < total_beats && bucket_off[t + 2] > bucket_off[t + 1]);
+                double nxt_first_loc = has_nxt ? ((double)bm->unit + cl_rt_loc[bucket_cl[bucket_off[t + 1]]]) : 0.0;
+                if (sw_mode == 3) {
+                    double extra = 0.0;
+                    for (int k = 0; k < k_n; ++k) {
+                        int j = assign_sidx[(b0 + k) * 5 + si];
+                        if ((st->sc_pts[j] % 120) == 60) {
+                            int ci = bucket_cl[b0 + k];
+                            double rt_loc = cl_rt_loc[ci];
+                            double d_prev = (k > 0) ? (rt_loc - cl_rt_loc[bucket_cl[b0 + k - 1]])
+                                                    : (has_prv ? (rt_loc - prv_last_loc) : 1e9);
+                            double d_next = (k + 1 < k_n) ? (cl_rt_loc[bucket_cl[b0 + k + 1]] - rt_loc)
+                                                          : (has_nxt ? (nxt_first_loc - rt_loc) : 1e9);
+                            double d_min = d_prev < d_next ? d_prev : d_next;
+                            if (d_min > 105.0) {
+                                extra += 0.25 * clusters[ci].weight;
+                            }
+                        }
+                    }
+                    best_end_val += extra;
+                }
+                if (k_n == 1) {
+                    int j0 = assign_sidx[b0 * 5 + si];
+                    if ((st->sc_pts[j0] % 120) == 60) {
+                        int ci0 = bucket_cl[b0];
+                        double rt_loc = cl_rt_loc[ci0];
+                        double d_prev = has_prv ? (rt_loc - prv_last_loc) : 1e9;
+                        double d_next = has_nxt ? (nxt_first_loc - rt_loc) : 1e9;
+                        double d_min = d_prev < d_next ? d_prev : d_next;
+                        if (d_min > 105.0) {
+                            best_end_val += 0.22 * clusters[ci0].weight;
+                        }
+                    }
+                }
+                assign_cost[t * 5 + si] = best_end_val;
+            }
         }
     }
     free(wb_node); free(wb_dp); free(wb_bp);
@@ -1197,6 +1236,8 @@ RQ_EXPORT int quantize_song_core_c(
                         double trans = 0.10;
                         if (pname == name) {
                             trans = 0.0;
+                        } else if (sw_mode == 3 && ((pname == ST_T8 && name == ST_S32) || (pname == ST_S32 && name == ST_T8))) {
+                            trans = 0.10;
                         } else if (rq_is_fine_state(name) || rq_is_fine_state(pname)) {
                             trans = 0.04;
                         } else if (name == ST_T8 || pname == ST_T8) {

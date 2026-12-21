@@ -1658,3 +1658,141 @@ def test_t8_dominant_feel_and_sw16_human_jitter_across_backends(
             ref_sw16 = doc_j
         else:
             assert doc_j == ref_sw16
+
+
+def test_s32_rubato_anti_overfit_guardrails_across_backends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rhythmquant._numba import has_numba_kernels
+
+    backends = ['python', 'native']
+    if has_numba_kernels():
+        backends.append('numba')
+
+    def _run_all_backends(
+        events: list[Event],
+        bars: list[BarSpan],
+        cfg: QuantizeConfig,
+    ) -> QuantizeResult:
+        ref_doc = None
+        ref_res = None
+        for backend in backends:
+            monkeypatch.setenv('RHYTHMQUANT_BACKEND', backend)
+            assert get_rhythmquant_backend() == backend
+            res = quantize_song(events, bars, cfg)
+            doc = res.to_dict()
+            if ref_doc is None:
+                ref_doc = doc
+                ref_res = res
+            else:
+                assert doc == ref_doc
+        assert ref_res is not None
+        return ref_res
+
+    base_cfg = QuantizeConfig(
+        debias_quarter_offset=False,
+        detect_swing8=False,
+        detect_swing16=False,
+        song_subdivision_prior=False,
+    )
+
+    # 1a) Slow 4/4 (75 BPM, mpt=1.667ms -> 32nd=100ms, phys penalty=0):
+    # Isolated single-cluster beat at 180t (no neighbor <=105t) must NOT enter S32.
+    bar_sec_slow = 3.2
+    tick_s = bar_sec_slow / 1920.0
+    bars_iso = _uniform_bars(2, bar_sec=bar_sec_slow, num=4, den=4)
+    ev_iso = [
+        Event(0.0, 'kick', 0.95),
+        Event(480.0 * tick_s, 'snare', 0.95),
+        Event(960.0 * tick_s, 'kick', 0.95),
+        # Beat 3 has a single drifted hit at 1620 (in-beat 180t), >105t from 960 and 1920
+        Event(1620.0 * tick_s, 'kick', 0.95),
+        Event(bar_sec_slow, 'crash', 0.95),
+    ]
+    res_iso = _run_all_backends(ev_iso, bars_iso, base_cfg)
+    assert res_iso.score_bars[0].beat_states[3] != 'S32'
+    assert 'S32' not in res_iso.score_bars[0].beat_states
+
+    # 1b) Genuine 32nd-note burst (Flim Bar 51 pattern: 120, 180, 240 inside beat 3) stays S32.
+    ev_roll = [
+        Event(0.0, 'kick', 0.95),
+        Event(480.0 * tick_s, 'snare', 0.95),
+        Event(960.0 * tick_s, 'kick', 0.95),
+        Event(1560.0 * tick_s, 'kick', 0.98),
+        Event(1620.0 * tick_s, 'snare', 0.98),
+        Event(1680.0 * tick_s, 'snare', 0.98),
+        Event(1800.0 * tick_s, 'snare', 0.95),
+        Event(bar_sec_slow, 'kick', 0.95),
+    ]
+    res_roll = _run_all_backends(ev_roll, bars_iso, base_cfg)
+    assert res_roll.score_bars[0].beat_states[3] == 'S32'
+    assert [
+        (ev.bar_tick, ev.label) for ev in res_roll.score_bars[0].events if ev.bar_tick >= 1440
+    ] == [
+        (1560, 'kick'),
+        (1620, 'snare'),
+        (1680, 'snare'),
+        (1800, 'snare'),
+    ]
+
+    # 2) Cross-beat adjacent support (d_prev <= 105t and d_next <= 105t) preserves legitimate S32.
+    ev_cross = [
+        # < 480-35=445 stays in Beat 0: 440t gives d_prev = 540 - 440 = 100 <= 105t.
+        Event(0.0, 'kick', 0.95),
+        Event(440.0 * tick_s, 'snare', 0.95),
+        # Beat 1 has single hit at 540t (in-beat 60t; d_prev = 540 - 440 = 100 <= 105t)
+        Event(540.0 * tick_s, 'snare', 0.98),
+        # Beat 2 has single hit at 1380t (in-beat 420t; d_next = 1440 - 1380 = 60 <= 105t)
+        Event(1380.0 * tick_s, 'snare', 0.98),
+        Event(1440.0 * tick_s, 'kick', 0.98),
+        Event(bar_sec_slow, 'kick', 0.95),
+    ]
+    res_cross = _run_all_backends(ev_cross, bars_iso, base_cfg)
+    assert res_cross.score_bars[0].beat_states[1] == 'S32'
+    assert res_cross.score_bars[0].beat_states[2] == 'S32'
+    assert [(ev.bar_tick, ev.label) for ev in res_cross.score_bars[0].events] == [
+        (0, 'kick'),
+        (420, 'snare'),
+        (540, 'snare'),
+        (1380, 'snare'),
+        (1440, 'kick'),
+    ]
+
+    # 3) T8-dominant slow 3/4 (~75 BPM, >=40 triplet beats): unsupported drifted multi-hit beat
+    # stays T8, while a genuine consecutive 32nd-note burst (0, 60, 120, 180, 240) still uses S32.
+    beat_s = 0.8  # 75 BPM -> 3/4 bar = 2.4s
+    bar_34_s = 3.0 * beat_s
+    t34 = bar_34_s / 1440.0
+    bars_t8 = _uniform_bars(20, bar_sec=bar_34_s, num=3, den=4)
+    ev_t8: list[Event] = []
+    for bi in range(16):
+        b0 = bi * bar_34_s
+        for beat in range(3):
+            tq = b0 + beat * beat_s
+            for sub in range(3):
+                ev_t8.append(Event(tq + sub * (beat_s / 3.0), 'ride', 0.95))
+    # Bar 16 beat 1: unsupported phase-drifted pair (48t and 302t, diff=254t > 105t) -> stays T8.
+    b16 = 16 * bar_34_s
+    ev_t8.extend(
+        [
+            Event(b16 + 0.0, 'ride', 0.95),
+            Event(b16 + 160.0 * t34, 'ride', 0.95),
+            Event(b16 + 320.0 * t34, 'ride', 0.95),
+            Event(b16 + 528.0 * t34, 'ride', 0.95),  # beat 1 in-beat 48t (d_next=254t > 105t)
+            Event(b16 + 782.0 * t34, 'snare', 0.95),  # beat 1 in-beat 302t
+            Event(b16 + 960.0 * t34, 'ride', 0.95),
+        ]
+    )
+    # Bar 18 beat 0: genuine dense 32nd-note burst (0, 60, 120, 180, 240)
+    b18 = 18 * bar_34_s
+    for tk in (0.0, 60.0, 120.0, 180.0, 240.0):
+        ev_t8.append(Event(b18 + tk * t34, 'snare', 0.98))
+    ev_t8.append(Event(19 * bar_34_s, 'crash', 0.95))
+
+    cfg_t8 = QuantizeConfig(debias_quarter_offset=False, detect_swing8=True, detect_swing16=True)
+    res_t8 = _run_all_backends(ev_t8, bars_t8, cfg_t8)
+    assert res_t8.score_bars[16].beat_states[1] == 'T8'
+    assert res_t8.score_bars[18].beat_states[0] == 'S32'
+    assert [
+        ev.bar_tick for ev in res_t8.score_bars[18].events if ev.bar_tick <= 240
+    ] == [0, 60, 120, 180, 240]

@@ -24,6 +24,10 @@ from .types import (
 )
 
 FINE_SUBDIVISION_STATES: frozenset[str] = frozenset({'S32', 'E32', 'C32', 'T16', 'C8T', 'E8T'})
+_S32_ADJ_SUPPORT_TOL_TICKS: float = 105.0
+_SINGLE_S32_UNSUP_PEN: float = 0.22
+_T8_DOM_S32_UNSUP_PEN: float = 0.25
+_T8_S32_DOM_TRANS: float = 0.10
 
 
 @dataclass(slots=True)
@@ -699,22 +703,61 @@ def quantize_song(
         b_cls.sort(key=lambda item: item[1])
 
     m_beats = len(beats_meta)
-    cached_assign: dict[tuple[int, str], tuple[float, list[int]]] = {
-        (t_idx, st.name): _assign_beat_clusters(
-            beat_buckets[t_idx],
-            st,
-            bm,
-            bar_ms_per_tick[bm.bar_idx],
-            beat_buckets[t_idx + 1] if t_idx + 1 < m_beats else (),
-            cfg,
-            exclude_end=(
-                t_idx == m_beats - 1
-                and bm.tick_offset + st.playback_points[-1] >= bar_durs_ticks[-1]
-            ),
-        )
-        for t_idx, bm in enumerate(beats_meta)
-        for st in bm.states
-    }
+    cached_assign: dict[tuple[int, str], tuple[float, list[int]]] = {}
+    for t_idx, bm in enumerate(beats_meta):
+        b_cls = beat_buckets[t_idx]
+        nxt_cls = beat_buckets[t_idx + 1] if t_idx + 1 < m_beats else ()
+        k_n = len(b_cls)
+        adj_supported: list[bool] | None = None
+        if k_n > 0 and bm.meter_group == 'Q4':
+            prv_last_loc = (
+                beat_buckets[t_idx - 1][-1][1] - beats_meta[t_idx - 1].unit
+                if (t_idx > 0 and beat_buckets[t_idx - 1])
+                else None
+            )
+            nxt_first_loc = (
+                bm.unit + beat_buckets[t_idx + 1][0][1]
+                if (t_idx + 1 < m_beats and beat_buckets[t_idx + 1])
+                else None
+            )
+            adj_supported = []
+            for k, (_cl, rt_loc) in enumerate(b_cls):
+                d_prev = (
+                    (rt_loc - b_cls[k - 1][1])
+                    if k > 0
+                    else ((rt_loc - prv_last_loc) if prv_last_loc is not None else 1e9)
+                )
+                d_next = (
+                    (b_cls[k + 1][1] - rt_loc)
+                    if k + 1 < k_n
+                    else ((nxt_first_loc - rt_loc) if nxt_first_loc is not None else 1e9)
+                )
+                adj_supported.append(min(d_prev, d_next) <= _S32_ADJ_SUPPORT_TOL_TICKS)
+
+        for st in bm.states:
+            cost, s_idx = _assign_beat_clusters(
+                b_cls,
+                st,
+                bm,
+                bar_ms_per_tick[bm.bar_idx],
+                nxt_cls,
+                cfg,
+                exclude_end=(
+                    t_idx == m_beats - 1
+                    and bm.tick_offset + st.playback_points[-1] >= bar_durs_ticks[-1]
+                ),
+            )
+            if st.name == 'S32' and adj_supported is not None:
+                s_pts = st.score_points
+                if t8_dominant:
+                    extra = 0.0
+                    for k, j in enumerate(s_idx):
+                        if (s_pts[j] % 120 == 60) and (not adj_supported[k]):
+                            extra += _T8_DOM_S32_UNSUP_PEN * b_cls[k][0].weight
+                    cost += extra
+                if k_n == 1 and (s_pts[s_idx[0]] % 120 == 60) and (not adj_supported[0]):
+                    cost += _SINGLE_S32_UNSUP_PEN * b_cls[0][0].weight
+            cached_assign[(t_idx, st.name)] = (cost, s_idx)
 
     def _run_dp(eb_bonus: dict[tuple[str, str], float] | None) -> list[str]:
         dp_prev: dict[str, float] = {}
@@ -757,6 +800,11 @@ def quantize_song(
                     for pname, pval in dp_prev.items():
                         if pname == name:
                             trans = 0.0
+                        elif t8_dominant and (
+                            (pname == 'T8' and name == 'S32')
+                            or (pname == 'S32' and name == 'T8')
+                        ):
+                            trans = _T8_S32_DOM_TRANS
                         elif name in FINE_SUBDIVISION_STATES or pname in FINE_SUBDIVISION_STATES:
                             trans = 0.04
                         elif name == 'T8' or pname == 'T8':
