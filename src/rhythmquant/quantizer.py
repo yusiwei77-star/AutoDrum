@@ -195,7 +195,7 @@ def _apply_debias(
     return out
 
 
-def _detect_swing_clusters(
+def _detect_feel_clusters(
     clusters_pb: list[list[_OnsetCluster]],
     bars: Sequence[BarSpan],
     *,
@@ -203,9 +203,9 @@ def _detect_swing_clusters(
     detect_swing16: bool = True,
     max_debias_ms: float = 15.0,
     max_debias_ticks: float = 25.0,
-) -> SwingInfo:
+) -> tuple[SwingInfo, bool]:
     if not detect_swing8 and not detect_swing16:
-        return SwingInfo()
+        return SwingInfo(), False
     shift_ticks, _ = _estimate_quarter_debias_clusters(
         clusters_pb,
         bars,
@@ -240,12 +240,7 @@ def _detect_swing_clusters(
                 if u4 >= 0.68:
                     off16_hi += 1
 
-    if (
-        detect_swing8
-        and len(off8) >= 40
-        and first16 <= 0.20 * len(off8)
-        and trip1 <= 0.22 * len(off8)
-    ):
+    if detect_swing8 and len(off8) >= 40 and first16 <= 0.20 * len(off8):
         arr8 = np.asarray(off8, dtype=np.float64)
         r_hat = float(np.median(arr8))
         mad8 = float(np.median(np.abs(arr8 - r_hat)))
@@ -260,15 +255,21 @@ def _detect_swing_clusters(
             and inl8 >= 0.60
             and inl8 > inl50 + 0.25
         ):
-            r8_ref = float(np.clip(float(np.median(arr8[inl8_mask])), 0.57, 0.70))
-            return SwingInfo(
-                mode='SW8',
-                playback_ratio=r8_ref,
-                swing8_feel_ratio=round(r8_ref, 4),
-                n_offbeats=len(off8),
-                residual_error=round(mad8, 4),
-                straight_error=round(e50_8, 4),
-            )
+            if trip1 <= 0.22 * len(off8):
+                r8_ref = float(np.clip(float(np.median(arr8[inl8_mask])), 0.57, 0.70))
+                return (
+                    SwingInfo(
+                        mode='SW8',
+                        playback_ratio=r8_ref,
+                        swing8_feel_ratio=round(r8_ref, 4),
+                        n_offbeats=len(off8),
+                        residual_error=round(mad8, 4),
+                        straight_error=round(e50_8, 4),
+                    ),
+                    False,
+                )
+            if 0.61 <= r_hat <= 0.70:
+                return SwingInfo(), True
 
     if (
         detect_swing16
@@ -287,22 +288,45 @@ def _detect_swing_clusters(
         inl50_16 = float(np.mean(np.abs(arr16 - 0.50) <= 0.06))
         if (
             0.58 <= r_hat16 <= 0.70
-            and mad16 <= 0.035
+            and mad16 <= 0.045
             and mad16 + 0.040 < e50_16
             and inl16 >= 0.60
             and inl16 > inl50_16 + 0.25
         ):
             r16_ref = float(np.clip(float(np.median(arr16[inl16_mask])), 0.58, 0.70))
-            return SwingInfo(
-                mode='SW16',
-                playback_ratio=r16_ref,
-                swing8_feel_ratio=None,
-                n_offbeats=len(off16),
-                residual_error=round(mad16, 4),
-                straight_error=round(e50_16, 4),
+            return (
+                SwingInfo(
+                    mode='SW16',
+                    playback_ratio=r16_ref,
+                    swing8_feel_ratio=None,
+                    n_offbeats=len(off16),
+                    residual_error=round(mad16, 4),
+                    straight_error=round(e50_16, 4),
+                ),
+                False,
             )
 
-    return SwingInfo()
+    return SwingInfo(), False
+
+
+def _detect_swing_clusters(
+    clusters_pb: list[list[_OnsetCluster]],
+    bars: Sequence[BarSpan],
+    *,
+    detect_swing8: bool = True,
+    detect_swing16: bool = True,
+    max_debias_ms: float = 15.0,
+    max_debias_ticks: float = 25.0,
+) -> SwingInfo:
+    swing_info, _t8_dominant = _detect_feel_clusters(
+        clusters_pb,
+        bars,
+        detect_swing8=detect_swing8,
+        detect_swing16=detect_swing16,
+        max_debias_ms=max_debias_ms,
+        max_debias_ticks=max_debias_ticks,
+    )
+    return swing_info
 
 
 def estimate_quarter_debias(
@@ -364,6 +388,7 @@ def _build_beat_templates(
     sw_mode: str,
     sw16_tk: int,
     sw8_tk: int = 320,
+    t8_dominant: bool = False,
 ) -> tuple[_BeatTemplate, ...]:
     if mgrp == 'C8':
         c16 = tuple(range(0, b_len + 1, 120))
@@ -387,10 +412,11 @@ def _build_beat_templates(
     t8 = (0, 160, 320, 480)
     s32 = (0, 60, 120, 180, 240, 300, 360, 420, 480)
     t16 = (0, 80, 160, 240, 320, 400, 480)
-    s16_pen = 0.015 if sw_mode in ('SW8', 'SW16') else 0.0
+    s16_pen = 0.015 if (sw_mode in ('SW8', 'SW16') or t8_dominant) else 0.0
+    t8_pen = 0.0 if t8_dominant else 0.020
     states = [
         _BeatTemplate('S16', s16, s16, 120, s16_pen),
-        _BeatTemplate('T8', t8, t8, 160, 0.020),
+        _BeatTemplate('T8', t8, t8, 160, t8_pen),
         _BeatTemplate('S32', s32, s32, 60, 0.075),
         _BeatTemplate('T16', t16, t16, 80, 0.070),
     ]
@@ -560,8 +586,8 @@ def quantize_song(
     per_bar = _map_events_to_bars(events, bars)
     clusters_pb = _cluster_bar_events(per_bar, cfg.cluster_tolerance_ticks)
 
-    swing_info = (
-        _detect_swing_clusters(
+    swing_info, t8_dominant = (
+        _detect_feel_clusters(
             clusters_pb,
             bars,
             detect_swing8=cfg.detect_swing8,
@@ -570,7 +596,7 @@ def quantize_song(
             max_debias_ticks=cfg.max_debias_ticks,
         )
         if (cfg.detect_swing8 or cfg.detect_swing16)
-        else SwingInfo()
+        else (SwingInfo(), False)
     )
 
     debias_ticks = 0.0
@@ -607,7 +633,12 @@ def quantize_song(
         for bl in range(n_beats):
             b_len = min(unit, bd - bl * unit)
             states = _build_beat_templates(
-                mgrp, b_len, sw_mode=sw_mode, sw16_tk=sw16_tk, sw8_tk=sw8_tk
+                mgrp,
+                b_len,
+                sw_mode=sw_mode,
+                sw16_tk=sw16_tk,
+                sw8_tk=sw8_tk,
+                t8_dominant=t8_dominant,
             )
             beat_index_of_bar[(bi, bl)] = len(beats_meta)
             beats_meta.append(_BeatMeta(bi, bl * unit, unit, mgrp, states))
@@ -696,11 +727,12 @@ def quantize_song(
                 if bm.meter_group == 'Q4'
                 else ('C16' if bm.meter_group == 'C8' else 'E16')
             )
-            primary = (
-                sw_mode
-                if (bm.meter_group == 'Q4' and sw_mode in ('SW8', 'SW16'))
-                else default_primary
-            )
+            if bm.meter_group == 'Q4' and sw_mode in ('SW8', 'SW16'):
+                primary = sw_mode
+            elif bm.meter_group == 'Q4' and t8_dominant:
+                primary = 'T8'
+            else:
+                primary = default_primary
             emit: dict[str, float] = {}
             for st in bm.states:
                 err_col, _ = cached_assign[(t_idx, st.name)]

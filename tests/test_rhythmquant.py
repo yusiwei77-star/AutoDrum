@@ -1562,3 +1562,99 @@ def test_mutually_exclusive_same_tick_dedup_across_backends(
         'hihat_closed',
         'hihat_open',
     ]
+
+
+def test_t8_dominant_feel_and_sw16_human_jitter_across_backends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rhythmquant._numba import has_numba_kernels
+
+    backends = ['python', 'native']
+    if has_numba_kernels():
+        backends.append('numba')
+
+    # 1) Triplet-dominant song feel (T8-primary without Swing 8ths header):
+    # Bars 0..9 supply >=40 full triplet beats so trip1 > 0.22 * len(off8).
+    # Bars 10..24 add many pure-onbeat quarter beats (0 tick only) so EB leans S16 without
+    # T8-dominant feel, pulling Bar 17 beat 0's slightly late pickup (338 ticks) onto 360.
+    # With T8-dominant feel, pure-onbeat and empty /4 beats stay T8 and 338 snaps to 320.
+    beat_sec = 60.0 / 140.0
+    bar_sec = 4.0 * beat_sec
+    bars = [BarSpan(i * bar_sec, (i + 1) * bar_sec, 4, 4, i) for i in range(25)]
+    ev_t8_dom: list[Event] = []
+    for bi in range(10):
+        b0 = bi * bar_sec
+        for beat in range(4):
+            tq = b0 + beat * beat_sec
+            for sub in range(3):
+                ev_t8_dom.append(Event(tq + sub * (beat_sec / 3.0), 'ride', 0.9))
+    for bi in range(10, 24):
+        b0 = bi * bar_sec
+        for beat in range(4):
+            ev_t8_dom.append(Event(b0 + beat * beat_sec, 'kick', 0.95))
+            if bi == 17 and beat == 0:
+                ev_t8_dom.append(Event(b0 + (338.0 / 480.0) * beat_sec, 'kick', 0.90))
+    ev_t8_dom.append(Event(24 * bar_sec, 'crash', 0.95))
+
+    cfg_on = QuantizeConfig(debias_quarter_offset=False, detect_swing8=True, detect_swing16=True)
+    ref_doc = None
+    for backend in backends:
+        monkeypatch.setenv('RHYTHMQUANT_BACKEND', backend)
+        res = quantize_song(ev_t8_dom, bars, cfg_on)
+        assert res.diagnostics.swing.mode == 'NONE'
+        assert res.playback_bars[17].beat_states[0] == 'T8'
+        assert [ev.bar_tick for ev in res.score_bars[17].events[:2]] == [0, 320]
+        assert res.playback_bars[24].beat_states == ('T8', 'T8', 'T8', 'T8')
+        assert res.score_bars == res.playback_bars
+        doc = res.to_dict()
+        if ref_doc is None:
+            ref_doc = doc
+        else:
+            assert doc == ref_doc
+
+    res_off = quantize_song(
+        ev_t8_dom,
+        bars,
+        QuantizeConfig(debias_quarter_offset=False, detect_swing8=False, detect_swing16=True),
+    )
+    assert res_off.diagnostics.swing.mode == 'NONE'
+    assert res_off.playback_bars[17].beat_states[0] == 'S16'
+    assert [ev.bar_tick for ev in res_off.score_bars[17].events[:2]] == [0, 360]
+    assert res_off.playback_bars[24].beat_states == ('S16', 'S16', 'S16', 'S16')
+
+    # 2) SW16 with human timing jitter in (0.035, 0.045] MAD still triggers SW16 cleanly;
+    # similarly jittered straight 16ths do not false-trigger SW16.
+    sw16_jitter: list[Event] = []
+    straight_jitter: list[Event] = []
+    bars10 = _uniform_bars(10, bar_sec=2.0)
+    idx = 0
+    for bi in range(10):
+        b0 = bi * 2.0
+        for beat in range(4):
+            tq = b0 + beat * 0.5
+            for half_i in range(2):
+                h0 = tq + half_i * 0.25
+                delta = -0.040 if (idx % 2 == 0) else 0.040
+                sw16_jitter.append(Event(h0, 'hihat_closed', 0.9))
+                sw16_jitter.append(Event(h0 + 0.25 * (0.625 + delta), 'hihat_closed', 0.9))
+                straight_jitter.append(Event(h0, 'hihat_closed', 0.9))
+                straight_jitter.append(Event(h0 + 0.25 * (0.50 + delta), 'hihat_closed', 0.9))
+                idx += 1
+
+    assert detect_swing(sw16_jitter, bars10).mode == 'SW16'
+    assert detect_swing(straight_jitter, bars10).mode == 'NONE'
+
+    ref_sw16 = None
+    for backend in backends:
+        monkeypatch.setenv('RHYTHMQUANT_BACKEND', backend)
+        res_j = quantize_song(sw16_jitter, bars10, QuantizeConfig(debias_quarter_offset=False))
+        assert res_j.diagnostics.swing.mode == 'SW16'
+        assert res_j.diagnostics.swing.residual_error == pytest.approx(0.040, abs=1e-4)
+        assert quantize_song(
+            straight_jitter, bars10, QuantizeConfig(debias_quarter_offset=False)
+        ).diagnostics.swing.mode == 'NONE'
+        doc_j = res_j.to_dict()
+        if ref_sw16 is None:
+            ref_sw16 = doc_j
+        else:
+            assert doc_j == ref_sw16

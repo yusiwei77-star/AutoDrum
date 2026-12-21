@@ -131,6 +131,7 @@ static int rq_is_fine_state(int st_id) {
 static int rq_is_primary_empty_state(int st_id, int mgrp, int sw_mode) {
     if (mgrp == GRP_Q4 && sw_mode == 1) return st_id == ST_SW16;
     if (mgrp == GRP_Q4 && sw_mode == 2) return st_id == ST_SW8;
+    if (mgrp == GRP_Q4 && sw_mode == 3) return st_id == ST_T8;
     return (st_id == ST_S16 || st_id == ST_E16 || st_id == ST_C16);
 }
 
@@ -236,13 +237,13 @@ static void rq_fill_template_pts(RqTemplate *tpl, int state_id, int mgrp, int b_
             memcpy(tpl->pb_pts, s16, sizeof(s16));
             memcpy(tpl->sc_pts, s16, sizeof(s16));
             tpl->min_step_ticks = 120;
-            tpl->base_penalty = (sw_mode == 1 || sw_mode == 2) ? 0.015 : 0.0;
+            tpl->base_penalty = (sw_mode == 1 || sw_mode == 2 || sw_mode == 3) ? 0.015 : 0.0;
         } else if (state_id == ST_T8) {
             tpl->n_pts = 4;
             memcpy(tpl->pb_pts, t8, sizeof(t8));
             memcpy(tpl->sc_pts, t8, sizeof(t8));
             tpl->min_step_ticks = 160;
-            tpl->base_penalty = 0.020;
+            tpl->base_penalty = (sw_mode == 3) ? 0.0 : 0.020;
         } else if (state_id == ST_S32) {
             tpl->n_pts = 9;
             memcpy(tpl->pb_pts, s32, sizeof(s32));
@@ -489,7 +490,7 @@ static void rq_detect_swing(
     }
 
     int detected = 0;
-    if (detect_swing8 && n_off8 >= 40 && (double)first16 <= 0.20 * (double)n_off8 && (double)trip1 <= 0.22 * (double)n_off8) {
+    if (detect_swing8 && n_off8 >= 40 && (double)first16 <= 0.20 * (double)n_off8) {
         memcpy(tmp_a, off8, (size_t)n_off8 * sizeof(double));
         double r_hat = rq_median(tmp_a, n_off8);
         int n_inl = 0, inl50_cnt = 0;
@@ -506,16 +507,21 @@ static void rq_detect_swing(
         double inl8 = (double)n_inl / (double)n_off8;
         double inl50 = (double)inl50_cnt / (double)n_off8;
         if (0.57 <= r_hat && r_hat <= 0.70 && mad8 <= 0.040 && mad8 + 0.035 < e50_8 && inl8 >= 0.60 && inl8 > inl50 + 0.25) {
-            double r8_ref = rq_median(tmp_c, n_inl);
-            if (r8_ref < 0.57) r8_ref = 0.57;
-            if (r8_ref > 0.70) r8_ref = 0.70;
-            detected = 2;
-            *out_sw_mode = 2;
-            *out_pb_ratio = r8_ref;
-            *out_sw8_ratio = r8_ref;
-            *out_n_off = n_off8;
-            *out_er = mad8;
-            *out_e50 = e50_8;
+            if ((double)trip1 <= 0.22 * (double)n_off8) {
+                double r8_ref = rq_median(tmp_c, n_inl);
+                if (r8_ref < 0.57) r8_ref = 0.57;
+                if (r8_ref > 0.70) r8_ref = 0.70;
+                detected = 2;
+                *out_sw_mode = 2;
+                *out_pb_ratio = r8_ref;
+                *out_sw8_ratio = r8_ref;
+                *out_n_off = n_off8;
+                *out_er = mad8;
+                *out_e50 = e50_8;
+            } else if (0.61 <= r_hat && r_hat <= 0.70) {
+                detected = 3;
+                *out_sw_mode = 3;
+            }
         }
     }
 
@@ -537,7 +543,7 @@ static void rq_detect_swing(
             double e50_16 = rq_median(tmp_b, n_off16);
             double inl16 = (double)n_inl16 / (double)n_off16;
             double inl50_16 = (double)inl50_cnt16 / (double)n_off16;
-            if (0.58 <= r_hat16 && r_hat16 <= 0.70 && mad16 <= 0.035 && mad16 + 0.040 < e50_16 && inl16 >= 0.60 && inl16 > inl50_16 + 0.25) {
+            if (0.58 <= r_hat16 && r_hat16 <= 0.70 && mad16 <= 0.045 && mad16 + 0.040 < e50_16 && inl16 >= 0.60 && inl16 > inl50_16 + 0.25) {
                 double r16_ref = rq_median(tmp_c, n_inl16);
                 if (r16_ref < 0.58) r16_ref = 0.58;
                 if (r16_ref > 0.70) r16_ref = 0.70;
@@ -1326,7 +1332,7 @@ RQ_EXPORT int quantize_song_core_c(
     int n_pb = rq_render_dedup(pb_raw, raw_cur, ev_times, ev_confs, annotate_flam, flam_window_ms, flam_min_ms,
                                out_pb_bar_idx, out_pb_bar_tick, out_pb_ev_idx, out_pb_flam, &flam_pb);
     int n_sc;
-    if (sw_mode == 0) {
+    if (sw_mode == 0 || sw_mode == 3) {
         n_sc = n_pb;
         if (n_pb > 0) {
             memcpy(out_sc_bar_idx, out_pb_bar_idx, (size_t)n_pb * sizeof(int));
@@ -1356,7 +1362,7 @@ RQ_EXPORT int quantize_song_core_c(
     out_counts[3] = flam_pb;
     out_diag[0] = debias_ticks;
     out_diag[1] = debias_ms;
-    out_diag[2] = (double)sw_mode;
+    out_diag[2] = (sw_mode == 3) ? 0.0 : (double)sw_mode;
     out_diag[3] = sw_pb_ratio;
     out_diag[4] = sw8_feel_ratio;
     out_diag[5] = (double)sw_n_off;

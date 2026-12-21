@@ -419,7 +419,6 @@ def _ensure_kernel() -> Any:
                     detect_swing8
                     and n_off8 >= 40
                     and float(first16) <= 0.20 * float(n_off8)
-                    and float(trip1) <= 0.22 * float(n_off8)
                 ):
                     r_hat = float(np.median(off8[:n_off8]))
                     d_r8 = np.empty(n_off8, dtype=np.float64)
@@ -448,18 +447,22 @@ def _ensure_kernel() -> Any:
                         and inl8 >= 0.60
                         and inl8 > inl50 + 0.25
                     ):
-                        r8_ref = float(np.median(inl8_arr[:n_inl]))
-                        if r8_ref < 0.57:
-                            r8_ref = 0.57
-                        elif r8_ref > 0.70:
-                            r8_ref = 0.70
-                        detected = 2
-                        sw_mode = 2
-                        sw_pb_ratio = r8_ref
-                        sw8_feel_ratio = r8_ref
-                        sw_n_off = n_off8
-                        sw_er = mad8
-                        sw_e50 = e50_8
+                        if float(trip1) <= 0.22 * float(n_off8):
+                            r8_ref = float(np.median(inl8_arr[:n_inl]))
+                            if r8_ref < 0.57:
+                                r8_ref = 0.57
+                            elif r8_ref > 0.70:
+                                r8_ref = 0.70
+                            detected = 2
+                            sw_mode = 2
+                            sw_pb_ratio = r8_ref
+                            sw8_feel_ratio = r8_ref
+                            sw_n_off = n_off8
+                            sw_er = mad8
+                            sw_e50 = e50_8
+                        elif 0.61 <= r_hat <= 0.70:
+                            detected = 3
+                            sw_mode = 3
 
                 if (
                     detected == 0
@@ -495,7 +498,7 @@ def _ensure_kernel() -> Any:
                         inl50_16 = float(inl50_cnt16) / float(n_off16)
                         if (
                             0.58 <= r_hat16 <= 0.70
-                            and mad16 <= 0.035
+                            and mad16 <= 0.045
                             and mad16 + 0.040 < e50_16
                             and inl16 >= 0.60
                             and inl16 > inl50_16 + 0.25
@@ -695,7 +698,7 @@ def _ensure_kernel() -> Any:
                                     st_sc_pts[t, si, j] = s16_pts[j]
                                 st_min_step[t, si] = 120
                                 st_base_pen[t, si] = (
-                                    0.015 if (sw_mode == 1 or sw_mode == 2) else 0.0
+                                    0.015 if (sw_mode == 1 or sw_mode == 2 or sw_mode == 3) else 0.0
                                 )
                             elif si == 1:
                                 sid = st_t8
@@ -704,7 +707,7 @@ def _ensure_kernel() -> Any:
                                     st_pb_pts[t, si, j] = t8_pts[j]
                                     st_sc_pts[t, si, j] = t8_pts[j]
                                 st_min_step[t, si] = 160
-                                st_base_pen[t, si] = 0.020
+                                st_base_pen[t, si] = 0.0 if sw_mode == 3 else 0.020
                             elif si == 2:
                                 sid = st_s32
                                 n_p = 9
@@ -1153,6 +1156,8 @@ def _ensure_kernel() -> Any:
                                 is_prim = sid == st_sw16
                             elif mg == grp_q4 and sw_mode == 2:
                                 is_prim = sid == st_sw8
+                            elif mg == grp_q4 and sw_mode == 3:
+                                is_prim = sid == st_t8
                             else:
                                 is_prim = sid == st_s16 or sid == st_e16 or sid == st_c16
                             base_empty = 0.0 if is_prim else c_pen
@@ -1480,7 +1485,7 @@ def _ensure_kernel() -> Any:
             out_diag = np.empty(8, dtype=np.float64)
             out_diag[0] = debias_ticks
             out_diag[1] = debias_ms
-            out_diag[2] = float(sw_mode)
+            out_diag[2] = 0.0 if sw_mode == 3 else float(sw_mode)
             out_diag[3] = sw_pb_ratio
             out_diag[4] = sw8_feel_ratio
             out_diag[5] = float(sw_n_off)
