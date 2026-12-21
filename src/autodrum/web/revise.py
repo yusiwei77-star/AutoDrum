@@ -1,6 +1,7 @@
 """Backend state, asset capture, re-engraving, and contribution ZIP export for score revision."""
 from __future__ import annotations
 
+import bisect
 import copy
 import hashlib
 import http.client
@@ -37,7 +38,6 @@ from scorecraft import (
     ScoreMetadata,
     ScoreNote,
     SwingSpec,
-    build_musicxml_bytes,
     compute_auto_system_breaks,
     write_score_bundle,
 )
@@ -45,6 +45,8 @@ from scorecraft.musicxml import _build_musicxml_bytes_with_lock_hint
 
 CONTRIB_ENDPOINT = 'https://contrib.siweiyu.com/v1/contrib'
 CONTRIB_UPLOAD_TIMEOUT_SECONDS = 90.0
+CONTRIB_SCHEMA_VERSION = 2
+CONTRIB_MAX_FLAC_BYTES = 46 * 1024 * 1024
 
 
 class ContribUploadError(RuntimeError):
@@ -268,14 +270,8 @@ def scrub_score_doc_paths(score_doc: dict[str, Any]) -> dict[str, Any]:
     return clean
 
 
-def encode_stereo_mp3(audio: np.ndarray, sample_rate: int, dst: Path) -> bool:
-    """Encode stereo (`[2, N]` or `[N, 2]`) float32 PCM into a 192 kbps MP3 file via ffmpeg."""
-    from audioprep.decode import find_ffmpeg
-
-    ffmpeg = find_ffmpeg()
-    if ffmpeg is None or sample_rate <= 0:
-        return False
-
+def _normalize_stereo_interleaved(audio: np.ndarray) -> np.ndarray | None:
+    """Convert `[N]`, `[2, N]`, `[N, 2]`, or mono array into `[N, 2]` float32 samples."""
     arr = np.asarray(audio, dtype=np.float32)
     if arr.ndim == 1:
         interleaved = np.stack((arr, arr), axis=1)
@@ -287,10 +283,30 @@ def encode_stereo_mp3(audio: np.ndarray, sample_rate: int, dst: Path) -> bool:
         elif arr.shape[1] >= 2:
             interleaved = arr[:, :2]
         else:
-            return False
+            return None
     else:
-        return False
+        return None
     if interleaved.shape[0] == 0:
+        return None
+    return np.ascontiguousarray(interleaved, dtype=np.float32)
+
+
+def encode_stereo_mp3(
+    audio: np.ndarray,
+    sample_rate: int,
+    dst: Path,
+    *,
+    bitrate: str = '192k',
+) -> bool:
+    """Encode stereo (`[2, N]` or `[N, 2]`) float32 PCM into an MP3 file via ffmpeg."""
+    from audioprep.decode import find_ffmpeg
+
+    ffmpeg = find_ffmpeg()
+    if ffmpeg is None or sample_rate <= 0:
+        return False
+
+    interleaved = _normalize_stereo_interleaved(audio)
+    if interleaved is None:
         return False
 
     pcm = np.ascontiguousarray(np.clip(interleaved, -1.0, 1.0), dtype=np.float32)
@@ -316,7 +332,7 @@ def encode_stereo_mp3(audio: np.ndarray, sample_rate: int, dst: Path) -> bool:
                 '-codec:a',
                 'libmp3lame',
                 '-b:a',
-                '192k',
+                str(bitrate),
                 '-y',
                 str(tmp_path),
             ],
@@ -334,6 +350,81 @@ def encode_stereo_mp3(audio: np.ndarray, sample_rate: int, dst: Path) -> bool:
         return False
 
 
+def encode_stereo_flac(audio: np.ndarray, sample_rate: int, dst: Path) -> tuple[bool, float]:
+    """Losslessly encode stereo PCM to peak-safe 16-bit FLAC, returning `(ok, scale)`."""
+    if sample_rate <= 0:
+        return False, 1.0
+    interleaved = _normalize_stereo_interleaved(audio)
+    if interleaved is None:
+        return False, 1.0
+
+    import soundfile as sf
+
+    peak = float(np.max(np.abs(interleaved)))
+    scale = (0.999 / peak) if peak > 0.999 else 1.0
+    scaled = (
+        np.ascontiguousarray(interleaved * np.float32(scale), dtype=np.float32)
+        if scale != 1.0
+        else interleaved
+    )
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{dst.stem}-', suffix='.flac', dir=str(dst.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        sf.write(tmp_path, scaled, int(sample_rate), subtype='PCM_16', format='FLAC')
+        if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            tmp_path.unlink(missing_ok=True)
+            return False, 1.0
+        os.replace(tmp_path, dst)
+        return True, round(scale, 6)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        return False, 1.0
+
+
+def save_beat_evidence_npz(beat_evidence: Any, dst: Path) -> bool:
+    """Persist raw Beat This! logits and decoded beat timestamps as compressed NPZ."""
+    if beat_evidence is None:
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{dst.stem}-', suffix='.npz', dir=str(dst.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        ckpt = getattr(beat_evidence, 'checkpoint', None) or ''
+        np.savez_compressed(
+            tmp_path,
+            beat_logits=np.asarray(beat_evidence.beat_logits, dtype=np.float32),
+            downbeat_logits=np.asarray(beat_evidence.downbeat_logits, dtype=np.float32),
+            raw_beats=np.asarray(beat_evidence.raw_beats, dtype=np.float32),
+            raw_downbeats=np.asarray(beat_evidence.raw_downbeats, dtype=np.float32),
+            frame_rate_hz=np.float64(beat_evidence.frame_rate_hz),
+            checkpoint=np.asarray(str(ckpt)),
+        )
+        os.replace(tmp_path, dst)
+        return True
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        return False
+
+
+def load_beat_evidence_npz(path: Path) -> Any:
+    """Reconstruct a `RawBeatEvidence` instance from a saved `beat_evidence.npz` archive."""
+    from audioprep.types import RawBeatEvidence
+
+    with np.load(path) as data:
+        raw_ckpt = str(data['checkpoint'].item()) if 'checkpoint' in data else ''
+        return RawBeatEvidence(
+            raw_beats=np.asarray(data['raw_beats'], dtype=np.float64),
+            raw_downbeats=np.asarray(data['raw_downbeats'], dtype=np.float64),
+            beat_logits=np.asarray(data['beat_logits'], dtype=np.float32),
+            downbeat_logits=np.asarray(data['downbeat_logits'], dtype=np.float32),
+            frame_rate_hz=float(data['frame_rate_hz']),
+            checkpoint=raw_ckpt or None,
+        )
+
+
 def capture_revision_assets(
     cache_dir: Path,
     *,
@@ -347,7 +438,7 @@ def capture_revision_assets(
     title: str | None,
     byline: str | None,
 ) -> None:
-    """Persist compact acoustic features, browser playback MP3s, and raw prediction metadata."""
+    """Persist acoustic features, lossless/playback stems, beat logits, and raw metadata."""
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     npz_tmp = cache_dir / '.drum_logmel.tmp.npz'
@@ -368,8 +459,12 @@ def capture_revision_assets(
     duration_seconds = float(raw_mel.shape[-1]) / float(FPS)
     has_mix = False
     has_drums = False
+    has_drums_flac = False
+    drums_peak_scale = 1.0
+    has_beat_evidence = False
+    sample_rate = 44100
     if prepared is not None:
-        sr = int(getattr(prepared, 'sample_rate', 44100) or 44100)
+        sample_rate = int(getattr(prepared, 'sample_rate', 44100) or 44100)
         if getattr(prepared, 'duration_seconds', 0.0):
             duration_seconds = float(prepared.duration_seconds)
         drums_audio = (
@@ -378,9 +473,17 @@ def capture_revision_assets(
             else getattr(prepared, 'drums_stereo', None)
         )
         if drums_audio is not None:
-            has_drums = encode_stereo_mp3(drums_audio, sr, cache_dir / 'drums.mp3')
+            has_drums = encode_stereo_mp3(drums_audio, sample_rate, cache_dir / 'drums.mp3')
+            has_drums_flac, drums_peak_scale = encode_stereo_flac(
+                drums_audio, sample_rate, cache_dir / 'drums.flac'
+            )
         if kind != 'drums' and getattr(prepared, 'mix_stereo', None) is not None:
-            has_mix = encode_stereo_mp3(prepared.mix_stereo, sr, cache_dir / 'mix.mp3')
+            has_mix = encode_stereo_mp3(
+                prepared.mix_stereo, sample_rate, cache_dir / 'mix.mp3'
+            )
+        beat_ev = getattr(prepared, 'beat_evidence', None)
+        if beat_ev is not None:
+            has_beat_evidence = save_beat_evidence_npz(beat_ev, cache_dir / 'beat_evidence.npz')
 
     if score_bars is not None:
         auto_breaks = compute_auto_system_breaks(
@@ -399,6 +502,8 @@ def capture_revision_assets(
     doc['revision_meta'] = {
         'audio_sha256': audio_sha256,
         'duration_seconds': round(duration_seconds, 6),
+        'sample_rate': sample_rate,
+        'channels': 2,
         'kind': kind,
         'bpm': round(bpm, 3),
         'numerator': int(meta.numerator) if meta is not None else first_num,
@@ -411,6 +516,9 @@ def capture_revision_assets(
         'auto_system_breaks': auto_breaks,
         'has_mix': has_mix,
         'has_drums': has_drums,
+        'has_drums_flac': has_drums_flac,
+        'drums_peak_scale': drums_peak_scale,
+        'has_beat_evidence': has_beat_evidence,
     }
     atomic_write_json(cache_dir / 'raw_prediction.json', doc)
 
@@ -2029,6 +2137,268 @@ def re_engrave_revision(
     return files, warning, diff
 
 
+_CONTRIB_BAND_BY_LABEL: dict[str, str] = {
+    'kick': 'low',
+    'snare': 'mid',
+    'side_stick': 'mid',
+    'rimshot': 'mid',
+    'tom_high': 'mid',
+    'tom_mid': 'mid',
+    'tom_floor': 'low',
+    'tom_high_or_mid': 'mid',
+    'cowbell': 'mid',
+    'hihat_closed': 'high',
+    'hihat_open': 'high',
+    'hihat_pedal': 'high',
+    'crash': 'high',
+    'ride': 'high',
+    'ride_bell': 'high',
+    'ride_or_bell': 'high',
+    'splash': 'high',
+    'china': 'high',
+    'tambourine': 'high',
+    'shaker': 'high',
+}
+
+_CONTRIB_MODEL_PREDICTION_KEYS: tuple[str, ...] = (
+    'model',
+    'checkpoint_sha256',
+    'mode',
+    'threshold',
+    'min_peak_distance_frames',
+    'mbr_threshold',
+    'decoding',
+    'groove_hmm',
+    'grid_resolution',
+    'label_vocabulary',
+    'events',
+)
+
+
+def _load_short_mel_for_onset_align(cache_dir: Path) -> tuple[np.ndarray, float] | None:
+    """Load short-window mono `[128, T]` log-mel from workspace cache or drum audio."""
+    mel_path = cache_dir / 'drum_logmel.npz'
+    if mel_path.is_file():
+        try:
+            with np.load(mel_path) as data:
+                mel = np.asarray(data['mel'], dtype=np.float32)
+                if mel.ndim == 3:
+                    mel = mel[0]
+                fps = float(data['fps']) if 'fps' in data else float(FPS)
+                if mel.ndim == 2 and mel.shape[0] > 0 and mel.shape[1] > 1:
+                    return mel, fps
+        except Exception:
+            pass
+
+    for audio_name in ('drums.flac', 'drums.mp3'):
+        audio_path = cache_dir / audio_name
+        if audio_path.is_file():
+            try:
+                from audioprep.decode import decode_audio_stereo_44k
+                from drumunet.features import extract_stereo_logmel
+
+                wav = decode_audio_stereo_44k(audio_path)
+                feat = extract_stereo_logmel(wav, sample_rate=44100)
+                return np.asarray(feat[0], dtype=np.float32), float(FPS)
+            except Exception:
+                continue
+    return None
+
+
+def _compute_band_flux_curves(mel: np.ndarray) -> dict[str, np.ndarray]:
+    pos_diff = np.maximum(0.0, np.diff(mel, axis=1, prepend=mel[:, :1]))
+    n_bins = int(pos_diff.shape[0])
+    return {
+        'low': np.mean(pos_diff[: min(28, n_bins)], axis=0),
+        'mid': np.mean(pos_diff[min(24, n_bins - 1) : min(76, n_bins)], axis=0),
+        'high': np.mean(pos_diff[min(72, n_bins - 1) :], axis=0),
+    }
+
+
+def _resolve_contrib_event_onsets(
+    bars: Sequence[dict[str, Any]],
+    original_bars: Sequence[dict[str, Any]],
+    raw_events: Sequence[Any],
+    cache_dir: Path,
+) -> tuple[dict[tuple[int, int], tuple[float | None, float | None, str, float]], dict[str, int]]:
+    """Resolve effective `source_time_seconds` and acoustic onset timestamps for v2 export."""
+    resolved: dict[tuple[int, int], tuple[float | None, float | None, str, float]] = {}
+    summary: dict[str, int] = {
+        'total': 0,
+        'model_exact': 0,
+        'model_recovered': 0,
+        'acoustic_flux': 0,
+        'grid_fallback': 0,
+    }
+    orig_lookup: dict[str, tuple[int, dict[str, Any]]] = {
+        ev['id']: (int(bar['bar_index']), ev) for bar in original_bars for ev in bar['events']
+    }
+
+    claimed_times: list[float] = []
+    pending: list[tuple[int, int, float | None, float, list[str]]] = []
+    for bar in bars:
+        b_idx = int(bar['bar_index'])
+        s0 = bar.get('start_seconds')
+        s1 = bar.get('end_seconds')
+        dur = int(bar.get('duration_ticks', 0))
+        den = max(1, int(bar.get('denominator', 4)))
+        beat_ticks = float(bar.get('beat_ticks') or max(1.0, TPQ * 4.0 / den))
+        bar_dur_sec = (float(s1) - float(s0)) if (s0 is not None and s1 is not None) else 0.0
+        beat_sec = (bar_dur_sec * (beat_ticks / dur)) if (bar_dur_sec > 0 and dur > 0) else 0.5
+        tight_moved_limit = min(0.055, 0.25 * beat_sec)
+
+        for col in bar['events']:
+            tk = int(col['bar_tick'])
+            key = (b_idx, tk)
+            summary['total'] += 1
+            aligned_t = col.get('aligned_time_seconds')
+            src_t = col.get('source_time_seconds') if col.get('origin') == 'model' else None
+            grid_t = col.get('grid_time_seconds')
+            if src_t is not None and grid_t is not None:
+                orig_entry = orig_lookup.get(col['id'])
+                if orig_entry is not None:
+                    orig_bar_idx, orig_ev = orig_entry
+                    moved = orig_bar_idx != b_idx or int(orig_ev['bar_tick']) != tk
+                    orig_grid_t = orig_ev.get('grid_time_seconds')
+                    if (
+                        moved
+                        and orig_grid_t is not None
+                        and abs(float(src_t) - float(grid_t))
+                        > abs(float(src_t) - float(orig_grid_t))
+                        and abs(float(src_t) - float(grid_t)) > tight_moved_limit
+                    ):
+                        src_t = None
+
+            src_out = round(float(src_t), 6) if src_t is not None else None
+            if aligned_t is not None:
+                t_val = round(float(aligned_t), 6)
+                tier = str(col.get('alignment_tier') or 'tier1_exact')
+                conf = float(col.get('alignment_confidence') or (0.7 if 'tier2' in tier else 1.0))
+                src_tag = (
+                    'model_recovered'
+                    if 'recovered' in tier
+                    else ('acoustic_flux' if 'flux' in tier else 'model_exact')
+                )
+                resolved[key] = (src_out, t_val, src_tag, conf)
+                summary[src_tag] += 1
+                claimed_times.append(t_val)
+            elif src_out is not None:
+                resolved[key] = (src_out, src_out, 'model_exact', 1.0)
+                summary['model_exact'] += 1
+                claimed_times.append(src_out)
+            else:
+                if grid_t is None:
+                    resolved[key] = (None, None, 'grid_fallback', 0.0)
+                    summary['grid_fallback'] += 1
+                else:
+                    pending.append(
+                        (b_idx, tk, src_out, float(grid_t), list(col.get('labels') or ()))
+                    )
+
+    if not pending:
+        return resolved, summary
+
+    claimed_sorted = sorted(claimed_times)
+
+    def _is_claimed(t_val: float) -> bool:
+        pos = bisect.bisect_left(claimed_sorted, t_val - 0.015)
+        return pos < len(claimed_sorted) and claimed_sorted[pos] <= t_val + 0.015
+
+    raw_pairs: list[tuple[float, set[str]]] = []
+    for ev in raw_events:
+        if not isinstance(ev, dict):
+            continue
+        ot = ev.get('onset_seconds')
+        if ot is None:
+            continue
+        can_set = set(project_canonical_9(ev.get('labels') or ()))
+        raw_pairs.append((float(ot), can_set))
+    raw_pairs.sort(key=lambda x: x[0])
+    raw_times = [p[0] for p in raw_pairs]
+
+    still_pending: list[tuple[int, int, float | None, float, list[str]]] = []
+    for b_idx, tk, src_out, grid_t, labels in pending:
+        key = (b_idx, tk)
+        can_target = set(project_canonical_9(labels))
+        lo = bisect.bisect_left(raw_times, grid_t - 0.040)
+        hi = bisect.bisect_right(raw_times, grid_t + 0.040)
+        best_match: tuple[int, float, float] | None = None
+        for r_idx in range(lo, hi):
+            raw_t, raw_can = raw_pairs[r_idx]
+            if _is_claimed(raw_t):
+                continue
+            dt = abs(raw_t - grid_t)
+            cand = (0 if (can_target and (can_target & raw_can)) else 1, dt, raw_t)
+            if best_match is None or cand < best_match:
+                best_match = cand
+        if best_match is not None:
+            rec_t = round(best_match[2], 6)
+            resolved[key] = (src_out, rec_t, 'model_recovered', 0.9)
+            summary['model_recovered'] += 1
+            bisect.insort(claimed_sorted, rec_t)
+        else:
+            still_pending.append((b_idx, tk, src_out, grid_t, labels))
+
+    if not still_pending:
+        return resolved, summary
+
+    flux_by_band: dict[str, np.ndarray] | None = None
+    fps = float(FPS)
+    mel_loaded = _load_short_mel_for_onset_align(cache_dir)
+    if mel_loaded is not None:
+        mel_short, fps = mel_loaded
+        flux_by_band = _compute_band_flux_curves(mel_short)
+
+    for b_idx, tk, src_out, grid_t, labels in still_pending:
+        key = (b_idx, tk)
+        if flux_by_band is None or fps <= 0.0:
+            resolved[key] = (src_out, round(grid_t, 6), 'grid_fallback', 0.0)
+            summary['grid_fallback'] += 1
+            continue
+
+        bands = sorted({_CONTRIB_BAND_BY_LABEL.get(lbl, 'mid') for lbl in labels}) or ['mid']
+        curve = (
+            flux_by_band[bands[0]]
+            if len(bands) == 1
+            else np.mean([flux_by_band[b] for b in bands], axis=0)
+        )
+        n_frames = int(curve.shape[0])
+        center = int(round(grid_t * fps))
+        win = max(1, int(round(0.045 * fps)))
+        bg_win = max(3, int(round(0.350 * fps)))
+        lo = max(0, center - win)
+        hi = min(n_frames, center + win + 1)
+        if lo >= hi:
+            resolved[key] = (src_out, round(grid_t, 6), 'grid_fallback', 0.0)
+            summary['grid_fallback'] += 1
+            continue
+        seg = curve[lo:hi]
+        bg_lo = max(0, center - bg_win)
+        bg_hi = min(n_frames, center + bg_win + 1)
+        med = float(np.median(curve[bg_lo:bg_hi])) + 1e-6
+        pk_rel = int(np.argmax(seg))
+        pk_idx = lo + pk_rel
+        pk_val = float(seg[pk_rel])
+        snr = pk_val / med
+        if snr >= 2.5 and pk_val >= 1.0:
+            delta = 0.0
+            if 0 < pk_idx < n_frames - 1:
+                left = float(curve[pk_idx - 1])
+                mid = float(curve[pk_idx])
+                right = float(curve[pk_idx + 1])
+                denom = left - 2.0 * mid + right
+                if denom < -1e-9:
+                    delta = max(-0.5, min(0.5, 0.5 * (left - right) / denom))
+            snapped_t = round(max(0.0, (float(pk_idx) + delta) / fps), 6)
+            resolved[key] = (src_out, snapped_t, 'acoustic_flux', round(min(1.0, snr / 8.0), 3))
+            summary['acoustic_flux'] += 1
+        else:
+            resolved[key] = (src_out, round(grid_t, 6), 'grid_fallback', 0.0)
+            summary['grid_fallback'] += 1
+
+    return resolved, summary
+
+
 def build_contrib_zip(
     cache_dir: Path,
     dst_path: Path,
@@ -2040,7 +2410,7 @@ def build_contrib_zip(
     contributor: str | None,
     all_bars_verified: bool = False,
 ) -> tuple[int, str, dict[str, Any], dict[str, str]]:
-    """Bundle features, MP3 drums, timeline, and labels into a ZIP at `dst_path`."""
+    """Bundle lossless audio/features, beat evidence, and aligned labels into a v2 ZIP."""
     raw_doc, draft, original_bars, bars, auto_breaks, system_breaks, swing = _load_active_revision(
         cache_dir
     )
@@ -2067,13 +2437,6 @@ def build_contrib_zip(
         numerator=int(rmeta.get('numerator', 4)),
         denominator=int(rmeta.get('denominator', 4)),
     )
-    score_xml = build_musicxml_bytes(
-        _to_score_bars(bars),
-        score_meta,
-        profile=EXTENDED_PERCUSSION_KIT,
-        swing=swing,
-        config=_engrave_config(system_breaks),
-    )
 
     consensus_path = cache_dir / 'consensus.json'
     consensus_doc: dict[str, Any] | None = None
@@ -2089,15 +2452,32 @@ def build_contrib_zip(
         if isinstance(loaded_align, dict):
             alignment_doc = loaded_align
 
-    labels_bars: list[dict[str, Any]] = bars
     trusted_mask: list[bool] | None = None
     if consensus_doc is not None:
         raw_mask = consensus_doc.get('trusted_bar_mask')
         if isinstance(raw_mask, list) and len(raw_mask) == len(bars):
             trusted_mask = [bool(x) for x in raw_mask]
-            labels_bars = [
-                {**bar, 'trusted': trusted_mask[idx]} for idx, bar in enumerate(bars)
-            ]
+
+    labels_bars: list[dict[str, Any]] = []
+    for idx, bar in enumerate(bars):
+        bar_entry: dict[str, Any] = {
+            'bar_index': bar['bar_index'],
+            'bar_number': bar['bar_number'],
+            'start_tick': bar['start_tick'],
+            'duration_ticks': bar['duration_ticks'],
+            'numerator': bar['numerator'],
+            'denominator': bar['denominator'],
+            'start_seconds': bar['start_seconds'],
+            'end_seconds': bar['end_seconds'],
+            'subdivision': bar['subdivision'],
+        }
+        if trusted_mask is not None:
+            bar_entry['trusted'] = trusted_mask[idx]
+        labels_bars.append(bar_entry)
+
+    resolved_onsets, onset_summary = _resolve_contrib_event_onsets(
+        bars, original_bars, raw_doc.get('events') or (), cache_dir
+    )
 
     revised_events: list[dict[str, Any]] = []
     for bar in bars:
@@ -2108,22 +2488,28 @@ def build_contrib_zip(
             else True
         )
         for col in bar['events']:
+            src_time_val, onset_t, onset_src, onset_conf = resolved_onsets.get(
+                (b_idx, int(col['bar_tick'])),
+                (None, col.get('grid_time_seconds'), 'grid_fallback', 0.0),
+            )
             ev_entry: dict[str, Any] = {
                 'id': col['id'],
                 'bar_index': b_idx,
                 'bar_tick': col['bar_tick'],
                 'grid_time_seconds': col.get('grid_time_seconds'),
-                'source_time_seconds': (
-                    col.get('source_time_seconds') if col.get('origin') == 'model' else None
-                ),
+                'source_time_seconds': src_time_val,
+                'onset_time_seconds': onset_t,
+                'onset_source': onset_src,
+                'onset_confidence': onset_conf,
                 'labels': col['labels'],
-                'canonical_labels': project_canonical_9(col['labels']),
-                'ghost_labels': list(col.get('ghost_labels') or ()),
-                'accent_labels': list(col.get('accent_labels') or ()),
                 'velocity': int(col.get('velocity', 90)),
                 'flam': bool(col.get('flam', False)),
                 'origin': col.get('origin', 'human'),
             }
+            if col.get('ghost_labels'):
+                ev_entry['ghost_labels'] = list(col['ghost_labels'])
+            if col.get('accent_labels'):
+                ev_entry['accent_labels'] = list(col['accent_labels'])
             if col.get('tremolo_labels'):
                 ev_entry['tremolo_labels'] = dict(col['tremolo_labels'])
             if col.get('articulation_labels'):
@@ -2147,12 +2533,8 @@ def build_contrib_zip(
             if alignment_doc is not None or 'alignment_tier' in col:
                 tier = col.get('alignment_tier')
                 eff_aligned_t = col.get('aligned_time_seconds')
-                if (
-                    eff_aligned_t is None
-                    and tier is None
-                    and col.get('source_time_seconds') is not None
-                ):
-                    eff_aligned_t = col.get('source_time_seconds')
+                if eff_aligned_t is None and tier is None and src_time_val is not None:
+                    eff_aligned_t = src_time_val
                     tier = 'tier1_exact'
                 sup_valid = bool(
                     is_trusted and tier != 'tier3_ignore' and eff_aligned_t is not None
@@ -2168,9 +2550,9 @@ def build_contrib_zip(
             revised_events.append(ev_entry)
 
     revised_labels_doc: dict[str, Any] = {
-        'schema_version': 1,
+        'schema_version': CONTRIB_SCHEMA_VERSION,
         'profile': EXTENDED_PERCUSSION_KIT.name,
-        'canonical_vocabulary': list(CANONICAL_9_ORDER),
+        'tpq': TPQ,
         'bars': labels_bars,
         'events': revised_events,
     }
@@ -2187,14 +2569,56 @@ def build_contrib_zip(
             alignment_doc.get('ignore_time_ranges') or ()
         )
 
+    model_prediction_doc = {
+        k: raw_doc[k] for k in _CONTRIB_MODEL_PREDICTION_KEYS if k in raw_doc
+    }
+
+    flac_path = cache_dir / 'drums.flac'
+    mp3_path = cache_dir / 'drums.mp3'
+    mel_path = cache_dir / 'drum_logmel.npz'
+    beat_ev_path = cache_dir / 'beat_evidence.npz'
+    has_beat_evidence = beat_ev_path.is_file()
+
+    drums_audio: str | None = None
+    audio_arcpath: Path | None = None
+    tmp_fallback_mp3: Path | None = None
+    mel_arcpath: Path | None = None
+
+    if flac_path.is_file() and flac_path.stat().st_size <= CONTRIB_MAX_FLAC_BYTES:
+        drums_audio = 'drums.flac'
+        audio_arcpath = flac_path
+    elif flac_path.is_file():
+        try:
+            from audioprep.decode import decode_audio_stereo_44k
+
+            sr_val = int(rmeta.get('sample_rate') or 44100)
+            wav = decode_audio_stereo_44k(flac_path, sample_rate=sr_val)
+            fd_mp3, mp3_tmp = tempfile.mkstemp(
+                prefix=f'.{dst_path.stem}-', suffix='.mp3', dir=str(dst_path.parent)
+            )
+            os.close(fd_mp3)
+            tmp_fallback_mp3 = Path(mp3_tmp)
+            if encode_stereo_mp3(wav, sr_val, tmp_fallback_mp3, bitrate='320k'):
+                drums_audio = 'drums.mp3'
+                audio_arcpath = tmp_fallback_mp3
+        except Exception:
+            if tmp_fallback_mp3 is not None:
+                tmp_fallback_mp3.unlink(missing_ok=True)
+                tmp_fallback_mp3 = None
+
+    if audio_arcpath is None and mp3_path.is_file():
+        drums_audio = 'drums.mp3'
+        audio_arcpath = mp3_path
+
+    if audio_arcpath is None and mel_path.is_file():
+        mel_arcpath = mel_path
+
     clean_contrib = ' '.join(str(contributor or '').split())[:120] or None
     version = str(rmeta.get('model_version') or _autodrum_version())
     meta_doc: dict[str, Any] = {
-        'schema_version': 1,
+        'schema_version': CONTRIB_SCHEMA_VERSION,
         'autodrum_version': version,
         'model': raw_doc.get('model') or 'DrumUNet',
-        'checkpoint_version': rmeta.get('checkpoint_version')
-        or raw_doc.get('checkpoint_version'),
         'checkpoint_sha256': rmeta.get('checkpoint_sha256')
         or raw_doc.get('checkpoint_sha256'),
         'name': name,
@@ -2204,12 +2628,25 @@ def build_contrib_zip(
         'kind': rmeta.get('kind', 'song'),
         'audio_sha256': rmeta.get('audio_sha256'),
         'duration_seconds': rmeta.get('duration_seconds'),
+        'sample_rate': rmeta.get('sample_rate', 44100),
+        'channels': rmeta.get('channels', 2),
+        'drums_audio': drums_audio,
+        'drums_peak_scale': (
+            rmeta.get('drums_peak_scale', 1.0) if drums_audio == 'drums.flac' else 1.0
+        ),
+        'has_beat_evidence': has_beat_evidence,
         'bpm': score_meta.bpm,
         'meter': [score_meta.numerator, score_meta.denominator],
         'bar_count': len(bars),
+        'swing': {
+            'mode': swing.mode,
+            'playback_ratio': swing.playback_ratio,
+            'swing8_feel_ratio': swing.swing8_feel_ratio,
+        },
         'auto_system_breaks': auto_breaks,
         'system_breaks': system_breaks,
         'diff': diff,
+        'onset_timing_summary': onset_summary,
         'contributor': clean_contrib,
         'all_bars_verified': bool(all_bars_verified),
         'privacy_notice': 'Only for improving AutoDrum; never redistributed.',
@@ -2235,12 +2672,24 @@ def build_contrib_zip(
     os.close(fd)
     tmp_zip = Path(tmp_name)
     try:
-        with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        with zipfile.ZipFile(
+            tmp_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6
+        ) as zf:
             zf.writestr('meta.json', json.dumps(meta_doc, indent=2, ensure_ascii=False) + '\n')
             zf.writestr(
                 'revised_labels.json',
                 json.dumps(revised_labels_doc, indent=2, ensure_ascii=False) + '\n',
             )
+            zf.writestr(
+                'model_prediction.json',
+                json.dumps(model_prediction_doc, indent=2, ensure_ascii=False) + '\n',
+            )
+            if has_beat_evidence:
+                zf.write(
+                    beat_ev_path,
+                    arcname='beat_evidence.npz',
+                    compress_type=zipfile.ZIP_STORED,
+                )
             if consensus_doc is not None:
                 zf.writestr(
                     'consensus.json',
@@ -2248,24 +2697,17 @@ def build_contrib_zip(
                 )
             if alignment_doc is not None and alignment_path.is_file():
                 zf.write(alignment_path, arcname='onset_alignment.json')
-            zf.writestr('revised_score.musicxml', score_xml)
-            contrib_raw = dict(raw_doc)
-            if isinstance(contrib_raw.get('score'), dict):
-                contrib_raw['score'] = scrub_score_doc_paths(contrib_raw['score'])
-            zf.writestr(
-                'raw_prediction.json',
-                json.dumps(contrib_raw, indent=2, ensure_ascii=False) + '\n',
-            )
-            mel_path = cache_dir / 'drum_logmel.npz'
-            if mel_path.is_file():
-                zf.write(mel_path, arcname='drum_logmel.npz')
-            drums_path = cache_dir / 'drums.mp3'
-            if drums_path.is_file():
-                zf.write(drums_path, arcname='drums.mp3', compress_type=zipfile.ZIP_STORED)
+            if audio_arcpath is not None and drums_audio is not None:
+                zf.write(audio_arcpath, arcname=drums_audio, compress_type=zipfile.ZIP_STORED)
+            elif mel_arcpath is not None:
+                zf.write(mel_arcpath, arcname='drum_logmel.npz', compress_type=zipfile.ZIP_STORED)
         os.replace(tmp_zip, dst_path)
     except Exception:
         tmp_zip.unlink(missing_ok=True)
         raise
+    finally:
+        if tmp_fallback_mp3 is not None:
+            tmp_fallback_mp3.unlink(missing_ok=True)
 
     size_bytes = dst_path.stat().st_size
     sha256_hex = file_sha256(dst_path)

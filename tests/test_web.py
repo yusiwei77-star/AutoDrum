@@ -794,14 +794,19 @@ def test_pipeline_captures_revision_assets_and_mp3(
     )
     assert (cache_dir / 'raw_prediction.json').is_file()
     assert (cache_dir / 'drum_logmel.npz').is_file()
+    assert (cache_dir / 'drums.flac').is_file() and (cache_dir / 'drums.flac').stat().st_size > 100
     assert (cache_dir / 'drums.mp3').is_file() and (cache_dir / 'drums.mp3').stat().st_size > 100
     assert (cache_dir / 'mix.mp3').is_file() and (cache_dir / 'mix.mp3').stat().st_size > 100
+    assert (cache_dir / 'beat_evidence.npz').is_file()
 
     npz = np.load(cache_dir / 'drum_logmel.npz')
     assert npz['mel'].dtype == np.float16 and npz['mel'].shape[0] == 128
     raw = json.loads((cache_dir / 'raw_prediction.json').read_text(encoding='utf-8'))
     assert raw['revision_meta']['title'] == 'Cache Demo'
     assert raw['revision_meta']['audio_sha256'] and len(raw['revision_meta']['audio_sha256']) == 64
+    assert raw['revision_meta']['has_drums_flac'] is True
+    assert raw['revision_meta']['has_beat_evidence'] is True
+    assert raw['revision_meta']['drums_peak_scale'] == 1.0
 
 
 def test_revise_workflow_range_concurrent_engrave_and_contrib_zip(
@@ -1086,33 +1091,53 @@ def test_revise_workflow_range_concurrent_engrave_and_contrib_zip(
 
         with zipfile.ZipFile(io.BytesIO(uploaded_bytes), 'r') as zf:
             names = set(zf.namelist())
-            assert {
+            assert names == {
                 'meta.json',
-                'drum_logmel.npz',
-                'drums.mp3',
-                'raw_prediction.json',
                 'revised_labels.json',
-                'revised_score.musicxml',
-            } <= names
-            assert 'README.txt' not in names
+                'model_prediction.json',
+                'beat_evidence.npz',
+                'drums.flac',
+            }
+            assert 'drum_logmel.npz' not in names
+            assert 'drums.mp3' not in names
+            assert 'raw_prediction.json' not in names
+            assert 'revised_score.musicxml' not in names
             meta = json.loads(zf.read('meta.json'))
             assert (
-                meta['contributor'] == 'yusiwei77-star'
+                meta['schema_version'] == 2
+                and meta['contributor'] == 'yusiwei77-star'
                 and meta['all_bars_verified'] is False
+                and meta['drums_audio'] == 'drums.flac'
+                and meta['has_beat_evidence'] is True
+                and meta['swing']['mode'] in ('NONE', 'SW8', 'SW16')
+                and meta['onset_timing_summary']['total'] == len(
+                    json.loads(zf.read('revised_labels.json'))['events']
+                )
                 and meta['system_breaks'] == custom_breaks
                 and meta['title'] == 'Alpha Edited'
                 and meta['byline'] == 'Edited Artist'
                 and meta['diff']['meta_changed'] is True
                 and meta['privacy_notice'] == 'Only for improving AutoDrum; never redistributed.'
             )
-            assert 'Alpha Edited' in zf.read('revised_score.musicxml').decode('utf-8')
             labels_doc = json.loads(zf.read('revised_labels.json'))
+            assert labels_doc['schema_version'] == 2
+            assert 'canonical_vocabulary' not in labels_doc
+            assert all('events' not in bar for bar in labels_doc['bars'])
             human_evs = [e for e in labels_doc['events'] if e['origin'] == 'human']
             assert len(human_evs) == 1
             assert human_evs[0]['labels'] == ['tom_high', 'kick']
-            assert human_evs[0]['canonical_labels'] == ['kick', 'tom_high_or_mid']
+            assert 'canonical_labels' not in human_evs[0]
             assert human_evs[0]['source_time_seconds'] is None
             assert human_evs[0]['grid_time_seconds'] is not None
+            assert human_evs[0]['onset_time_seconds'] is not None
+            assert human_evs[0]['onset_source'] in (
+                'model_recovered',
+                'acoustic_flux',
+                'grid_fallback',
+            )
+            pred_doc = json.loads(zf.read('model_prediction.json'))
+            assert 'events' in pred_doc
+            assert 'quantized' not in pred_doc and 'score' not in pred_doc
 
         # Clearing byline alone preserves title/bars draft overrides
         clr_status, clr = post_json(
@@ -2509,8 +2534,12 @@ def test_hosted_path_scrubbing_in_json_errors_and_contrib_zip(
     build_contrib_zip(c_dir, zip_out, name='song', title='Scrub Check', byline=None,
                       source_url=None, contributor=None)
     with zipfile.ZipFile(zip_out, 'r') as zf:
-        archived_raw = json.loads(zf.read('raw_prediction.json'))
-    assert archived_raw['score'] == {'musicxml': 'song.musicxml', 'midi': 'song.mid'}
+        raw_zip_dump = b'\n'.join(zf.read(n) for n in zf.namelist()).decode(
+            'utf-8', errors='replace'
+        )
+        archived_pred = json.loads(zf.read('model_prediction.json'))
+    assert 'score' not in archived_pred and 'quantized' not in archived_pred
+    assert 'Alice' not in raw_zip_dump and r'C:\Users' not in raw_zip_dump
 
     # Scrubbed re_engrave_revision strips disk paths in outputted JSON + warnings
     out_eng = tmp_path / 'eng-out'
@@ -4658,4 +4687,231 @@ vm.runInContext(`${reviseSrc}\n;globalThis.__runExport = () => runUnifiedExport(
         [node, '-e', driver_js, str(errors_js_path), str(revise_js_path), json.dumps(rev_doc)],
         check=True,
     )
+
+
+def test_contrib_zip_v2_supports_reextract_rebar_and_exact_onsets(tmp_path: Path) -> None:
+    import zipfile
+
+    from audioprep.decode import decode_audio_stereo_44k
+    from audioprep.types import RawBeatEvidence
+    from autodrum.web.revise import (
+        capture_revision_assets,
+        initial_bars_from_prediction,
+        load_beat_evidence_npz,
+        save_revision_draft,
+    )
+    from bardecoder import decode_bar_grid
+    from drumunet.features import extract_stereo_logmel
+
+    sr = 44100
+    dur = 4.0
+    n_samples = int(sr * dur)
+    rng = np.random.default_rng(123)
+    wav = rng.normal(0.0, 0.002, size=(2, n_samples)).astype(np.float32)
+
+    def add_impulse(t_sec: float, amp: float = 0.7, band: str = 'mid') -> None:
+        idx = int(round(t_sec * sr))
+        t = np.arange(0, 1800, dtype=np.float32) / sr
+        freq = 90.0 if band == 'low' else (240.0 if band == 'mid' else 4800.0)
+        pulse = amp * np.exp(-t * 55.0) * np.sin(2.0 * np.pi * freq * t)
+        wav[0, idx : idx + len(pulse)] += pulse
+        wav[1, idx : idx + len(pulse)] += 0.8 * pulse
+
+    # Crisp synthetic impulses (including >1.0 peak to verify peak-safe scaling):
+    # - t=0.00s: unmoved model exact hit (over-unity peak to exercise drums_peak_scale < 1)
+    # - t=0.512s: quantized wrongly to 0.50s (tick 480) or moved closer by human
+    # - t=1.00s: old model event shifted away (>60ms) to 1.25s (tick 1200)
+    # - t=1.254s: impulse at tick 1200 for the far-shifted event (acoustic_flux)
+    # - t=1.508s: missed by score_bars, present in raw_events (model_recovered)
+    # - t=2.011s: missed completely by model, present in waveform (acoustic_flux)
+    add_impulse(0.015, amp=1.25, band='low')
+    add_impulse(0.512, amp=0.75, band='mid')
+    add_impulse(1.000, amp=0.65, band='low')
+    add_impulse(1.254, amp=0.80, band='mid')
+    add_impulse(1.508, amp=0.70, band='high')
+    add_impulse(2.011, amp=0.85, band='low')
+
+    feat_orig = extract_stereo_logmel(wav, sample_rate=sr)
+    beat_logits = np.full(int(dur * 50), -4.0, dtype=np.float32)
+    downbeat_logits = np.full(int(dur * 50), -4.0, dtype=np.float32)
+    for b_t in (0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5):
+        beat_logits[int(round(b_t * 50))] = 4.0
+    for d_t in (0.0, 2.0):
+        downbeat_logits[int(round(d_t * 50))] = 4.0
+    evidence = RawBeatEvidence(
+        raw_beats=np.array([0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5]),
+        raw_downbeats=np.array([0.0, 2.0]),
+        beat_logits=beat_logits,
+        downbeat_logits=downbeat_logits,
+        frame_rate_hz=50.0,
+    )
+    prepared = SimpleNamespace(
+        mix_stereo=wav,
+        drums_stereo=wav,
+        beat_evidence=evidence,
+        sample_rate=sr,
+        duration_seconds=dur,
+    )
+
+    raw_bars = [
+        {
+            'bar_index': 0,
+            'start_tick': 0,
+            'duration_ticks': 1920,
+            'numerator': 4,
+            'denominator': 4,
+            'start_seconds': 0.0,
+            'end_seconds': 2.0,
+            'events': [
+                {'bar_tick': 0, 'label': 'kick', 'source_time_seconds': 0.015},
+                {'bar_tick': 360, 'label': 'snare', 'source_time_seconds': 0.512},
+                {'bar_tick': 960, 'label': 'kick', 'source_time_seconds': 1.000},
+            ],
+        },
+        {
+            'bar_index': 1,
+            'start_tick': 1920,
+            'duration_ticks': 1920,
+            'numerator': 4,
+            'denominator': 4,
+            'start_seconds': 2.0,
+            'end_seconds': 4.0,
+            'events': [],
+        },
+    ]
+    raw_doc = {
+        'model': 'DrumUNet',
+        'checkpoint_sha256': 'c' * 64,
+        'bpm': 120.0,
+        'meter': [4, 4],
+        'bars': [
+            {
+                'start_seconds': 0.0,
+                'end_seconds': 2.0,
+                'numerator': 4,
+                'denominator': 4,
+            },
+            {
+                'start_seconds': 2.0,
+                'end_seconds': 4.0,
+                'numerator': 4,
+                'denominator': 4,
+            },
+        ],
+        'events': [
+            {'bar_index': 0, 'onset_seconds': 0.015, 'labels': ['kick']},
+            {'bar_index': 0, 'onset_seconds': 0.512, 'labels': ['snare']},
+            {'bar_index': 0, 'onset_seconds': 1.000, 'labels': ['kick']},
+            {'bar_index': 0, 'onset_seconds': 1.508, 'labels': ['hihat_closed']},
+        ],
+        'quantized': {'score_bars': raw_bars, 'diagnostics': {}},
+        'score': {'musicxml': '/secret/local/out.musicxml'},
+    }
+
+    cache_dir = tmp_path / 'cache'
+    dummy_src = tmp_path / 'song.wav'
+    dummy_src.write_bytes(b'wav')
+    capture_revision_assets(
+        cache_dir,
+        source=dummy_src,
+        kind='song',
+        raw_mel=feat_orig[0],
+        prepared=prepared,
+        result=raw_doc,
+        score_bars=None,
+        meta=None,
+        title='Completeness Check',
+        byline=None,
+    )
+
+    bars = initial_bars_from_prediction(
+        json.loads((cache_dir / 'raw_prediction.json').read_text(encoding='utf-8'))
+    )
+    # Adjust bar 0 events:
+    # - keep m-0-0 (unmoved model_exact)
+    # - nudge m-0-360 -> 480 (closer to src 0.512 -> keeps source_time_seconds)
+    # - shift m-0-960 -> 1200 (far away >60ms -> clears stale src 1.000, snaps via flux ~1.254)
+    # - add human hit at 1440 (1.50s -> recovers 1.508 from raw_events)
+    ev_keep = next(e for e in bars[0]['events'] if e['bar_tick'] == 0)
+    ev_nudge = next(e for e in bars[0]['events'] if e['bar_tick'] == 360)
+    ev_far = next(e for e in bars[0]['events'] if e['bar_tick'] == 960)
+    ev_nudge['bar_tick'] = 480
+    ev_far['bar_tick'] = 1200
+    ev_rec = {'id': 'h-0-1440-1', 'bar_tick': 1440, 'labels': ['hihat_closed'], 'flam': False}
+    ev_flux = {'id': 'h-1-0-1', 'bar_tick': 0, 'labels': ['kick'], 'flam': False}
+    bars[0]['events'] = [ev_keep, ev_nudge, ev_far, ev_rec]
+    bars[1]['events'] = [ev_flux]
+
+    save_revision_draft(cache_dir, {'bars': bars})
+
+    zip_out = tmp_path / 'v2_contrib.zip'
+    build_contrib_zip(
+        cache_dir,
+        zip_out,
+        name='song',
+        title='Completeness Check',
+        byline=None,
+        source_url=None,
+        contributor='tester',
+        all_bars_verified=True,
+    )
+
+    with zipfile.ZipFile(zip_out, 'r') as zf:
+        names = set(zf.namelist())
+        assert names == {
+            'meta.json',
+            'revised_labels.json',
+            'model_prediction.json',
+            'beat_evidence.npz',
+            'drums.flac',
+        }
+        meta = json.loads(zf.read('meta.json'))
+        labels = json.loads(zf.read('revised_labels.json'))
+        pred = json.loads(zf.read('model_prediction.json'))
+
+        assert meta['schema_version'] == 2
+        assert meta['drums_audio'] == 'drums.flac'
+        assert 0.5 < meta['drums_peak_scale'] < 1.0
+        assert meta['has_beat_evidence'] is True
+        assert 'quantized' not in pred and 'score' not in pred and 'bars' not in pred
+
+        extract_dir = tmp_path / 'unzipped'
+        extract_dir.mkdir()
+        zf.extract('drums.flac', extract_dir)
+        zf.extract('beat_evidence.npz', extract_dir)
+
+    # 1. Re-extract full 3-channel features losslessly from drums.flac alone
+    wav_re = decode_audio_stereo_44k(extract_dir / 'drums.flac')
+    feat_re = extract_stereo_logmel(wav_re, sample_rate=sr)
+    assert feat_re.shape == feat_orig.shape
+    active = feat_orig[0] > -60.0
+    assert float(np.mean(np.abs(feat_orig[0][active] - feat_re[0][active]))) < 0.05
+    assert float(np.mean(np.abs(feat_orig[2][active] - feat_re[2][active]))) < 0.05
+
+    # 2. Re-segment bars via BarDecoder using ONLY beat_evidence.npz + re-extracted mel
+    ev_re = load_beat_evidence_npz(extract_dir / 'beat_evidence.npz')
+    _g1, bars_orig, _ = decode_bar_grid(evidence, dur, drum_logmel=feat_orig[0], align_flux=True)
+    _g2, bars_re, _ = decode_bar_grid(ev_re, dur, drum_logmel=feat_re[0], align_flux=True)
+    assert len(bars_re) == len(bars_orig)
+    for b1, b2 in zip(bars_orig, bars_re, strict=True):
+        assert abs(b1['start_seconds'] - b2['start_seconds']) < 0.005
+
+    # 3. Verify onset resolution accuracy and stale-drift suppression
+    by_id = {e['id']: e for e in labels['events']}
+    assert by_id[ev_keep['id']]['onset_source'] == 'model_exact'
+    assert by_id[ev_keep['id']]['onset_time_seconds'] == pytest.approx(0.015, abs=1e-4)
+
+    assert by_id[ev_nudge['id']]['onset_source'] == 'model_exact'
+    assert by_id[ev_nudge['id']]['onset_time_seconds'] == pytest.approx(0.512, abs=1e-4)
+
+    assert by_id[ev_far['id']]['source_time_seconds'] is None
+    assert by_id[ev_far['id']]['onset_source'] == 'acoustic_flux'
+    assert by_id[ev_far['id']]['onset_time_seconds'] == pytest.approx(1.254, abs=0.010)
+
+    assert by_id['h-0-1440-1']['onset_source'] == 'model_recovered'
+    assert by_id['h-0-1440-1']['onset_time_seconds'] == pytest.approx(1.508, abs=1e-4)
+
+    assert by_id['h-1-0-1']['onset_source'] == 'acoustic_flux'
+    assert by_id['h-1-0-1']['onset_time_seconds'] == pytest.approx(2.011, abs=0.010)
+
 
