@@ -1645,12 +1645,13 @@ BAR_EXPORT int downbeats_to_bar_bounds_c(
     double med = n_v > 0 ? median_inplace(valid, n_v) : 2.0;
     free(valid);
 
-    double first_dur = clamp_d(
-        diffs[0] <= max_bar_seconds ? diffs[0] : med,
-        0.5,
-        max_bar_seconds * 0.8
-    );
-    double head_cap = fmin(max_bar_seconds, fmax(2.0, first_dur * max_mult));
+    double first_raw = (
+        diffs[0] >= 0.4 && diffs[0] <= max_bar_seconds && diffs[0] <= med * max_mult
+    )
+        ? diffs[0]
+        : med;
+    double first_dur = clamp_d(first_raw, 0.5, max_bar_seconds);
+    double head_eps = fmin(0.12, 0.08 * first_dur);
     int est_head = (int)ceil(dbs[0] / first_dur) + 8;
     int head_alloc = est_head > 256 ? est_head : 256;
     double *head_rev = (double *)malloc((size_t)head_alloc * sizeof(double));
@@ -1662,7 +1663,7 @@ BAR_EXPORT int downbeats_to_bar_bounds_c(
 
     int nh = 0;
     head_rev[nh++] = dbs[0];
-    while (head_rev[nh - 1] > head_cap) {
+    while (head_rev[nh - 1] > head_eps) {
         if (nh + 2 >= head_alloc) {
             int new_alloc = head_alloc * 2;
             double *nr = (double *)realloc(head_rev, (size_t)new_alloc * sizeof(double));
@@ -1675,13 +1676,8 @@ BAR_EXPORT int downbeats_to_bar_bounds_c(
             head_rev = nr;
             head_alloc = new_alloc;
         }
-        double nxt = head_rev[nh - 1] - first_dur;
-        head_rev[nh++] = nxt > 0.0 ? nxt : 0.0;
-    }
-    if (head_rev[nh - 1] >= 0.1) {
-        head_rev[nh++] = 0.0;
-    } else if (head_rev[nh - 1] > 0.0 && n_dbs >= 2 && dbs[1] <= max_bar_seconds) {
-        head_rev[nh - 1] = 0.0;
+        head_rev[nh] = head_rev[nh - 1] - first_dur;
+        ++nh;
     }
 
     if (nh > max_out) {
@@ -1742,13 +1738,16 @@ BAR_EXPORT int downbeats_to_bar_bounds_c(
         }
     }
 
-    double last_dur = clamp_d(
-        diffs[n_int - 1] <= max_bar_seconds ? diffs[n_int - 1] : med,
-        0.5,
-        max_bar_seconds * 0.8
-    );
-    double tail_cap = fmin(max_bar_seconds, fmax(2.0, last_dur * max_mult));
-    while (total_sec - out_bounds[n_out - 1] > tail_cap) {
+    double last_raw = (
+        diffs[n_int - 1] >= 0.4
+        && diffs[n_int - 1] <= max_bar_seconds
+        && diffs[n_int - 1] <= med * max_mult
+    )
+        ? diffs[n_int - 1]
+        : med;
+    double last_dur = clamp_d(last_raw, 0.5, max_bar_seconds);
+    double tail_eps = fmin(0.12, 0.08 * last_dur);
+    while (total_sec - out_bounds[n_out - 1] > tail_eps) {
         if (n_out >= max_out) {
             free(diffs);
             free(dbs);
@@ -1756,17 +1755,6 @@ BAR_EXPORT int downbeats_to_bar_bounds_c(
         }
         out_bounds[n_out] = out_bounds[n_out - 1] + last_dur;
         ++n_out;
-    }
-    double rem = total_sec - out_bounds[n_out - 1];
-    if (rem >= 0.1) {
-        if (n_out >= max_out) {
-            free(diffs);
-            free(dbs);
-            return -2;
-        }
-        out_bounds[n_out++] = total_sec;
-    } else if (rem > 0.0 && n_out >= 2 && total_sec - out_bounds[n_out - 2] <= max_bar_seconds) {
-        out_bounds[n_out - 1] = total_sec;
     }
 
     free(diffs);

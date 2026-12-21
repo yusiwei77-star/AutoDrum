@@ -1281,17 +1281,16 @@ def _downbeats_to_bar_bounds_py(
     valid = diffs[(diffs >= 0.4) & (diffs <= max_bar_seconds)]
     med = float(np.median(valid)) if len(valid) else 2.0
 
-    first_dur = float(
-        np.clip(diffs[0] if diffs[0] <= max_bar_seconds else med, 0.5, max_bar_seconds * 0.8)
+    first_raw = (
+        diffs[0]
+        if (0.4 <= diffs[0] <= max_bar_seconds and diffs[0] <= med * max_mult)
+        else med
     )
-    head_cap = min(max_bar_seconds, max(2.0, first_dur * max_mult))
+    first_dur = float(np.clip(first_raw, 0.5, max_bar_seconds))
+    head_eps = min(0.12, 0.08 * first_dur)
     out: list[float] = [float(dbs[0])]
-    while out[0] > head_cap:
-        out.insert(0, max(0.0, out[0] - first_dur))
-    if out[0] >= 0.1:
-        out.insert(0, 0.0)
-    elif out[0] > 0.0 and len(dbs) >= 2 and dbs[1] <= max_bar_seconds:
-        out[0] = 0.0
+    while out[0] > head_eps:
+        out.insert(0, out[0] - first_dur)
 
     n_int = len(diffs)
     for k in range(n_int):
@@ -1317,17 +1316,15 @@ def _downbeats_to_bar_bounds_py(
         if b - out[-1] >= 0.1:
             out.append(b)
 
-    last_dur = float(
-        np.clip(diffs[-1] if diffs[-1] <= max_bar_seconds else med, 0.5, max_bar_seconds * 0.8)
+    last_raw = (
+        diffs[-1]
+        if (0.4 <= diffs[-1] <= max_bar_seconds and diffs[-1] <= med * max_mult)
+        else med
     )
-    tail_cap = min(max_bar_seconds, max(2.0, last_dur * max_mult))
-    while total_sec - out[-1] > tail_cap:
+    last_dur = float(np.clip(last_raw, 0.5, max_bar_seconds))
+    tail_eps = min(0.12, 0.08 * last_dur)
+    while total_sec - out[-1] > tail_eps:
         out.append(out[-1] + last_dur)
-    rem = total_sec - out[-1]
-    if rem >= 0.1:
-        out.append(total_sec)
-    elif rem > 0.0 and len(out) >= 2 and total_sec - out[-2] <= max_bar_seconds:
-        out[-1] = total_sec
     return np.asarray(out, dtype=np.float64)
 
 

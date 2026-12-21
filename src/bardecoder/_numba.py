@@ -846,33 +846,32 @@ def _ensure_kernels() -> dict[str, Any] | None:
                     n_v += 1
             med = float(np.median(valid[:n_v])) if n_v > 0 else 2.0
 
-            first_dur = diffs[0] if diffs[0] <= max_bar_seconds else med
+            first_raw = (
+                diffs[0]
+                if (0.4 <= diffs[0] <= max_bar_seconds and diffs[0] <= med * max_mult)
+                else med
+            )
+            first_dur = first_raw
             if first_dur < 0.5:
                 first_dur = 0.5
-            elif first_dur > max_bar_seconds * 0.8:
-                first_dur = max_bar_seconds * 0.8
-            head_cap = min(max_bar_seconds, max(2.0, first_dur * max_mult))
+            elif first_dur > max_bar_seconds:
+                first_dur = max_bar_seconds
+            head_eps = min(0.12, 0.08 * first_dur)
 
             head_cap_alloc = max(256, int(math.ceil(dbs[0] / first_dur)) + 8)
             head_rev = np.empty(head_cap_alloc, dtype=np.float64)
             nh = 0
             head_rev[nh] = dbs[0]
             nh += 1
-            while head_rev[nh - 1] > head_cap:
+            while head_rev[nh - 1] > head_eps:
                 if nh + 2 >= head_cap_alloc:
                     new_alloc = head_cap_alloc * 2
                     nr = np.empty(new_alloc, dtype=np.float64)
                     nr[:head_cap_alloc] = head_rev
                     head_rev = nr
                     head_cap_alloc = new_alloc
-                nxt = head_rev[nh - 1] - first_dur
-                head_rev[nh] = nxt if nxt > 0.0 else 0.0
+                head_rev[nh] = head_rev[nh - 1] - first_dur
                 nh += 1
-            if head_rev[nh - 1] >= 0.1:
-                head_rev[nh] = 0.0
-                nh += 1
-            elif head_rev[nh - 1] > 0.0 and n_dbs >= 2 and dbs[1] <= max_bar_seconds:
-                head_rev[nh - 1] = 0.0
 
             out_cap = max(64, nh + n_dbs * 4 + int(math.ceil(total_sec / 0.5)) + 16)
             out = np.empty(out_cap, dtype=np.float64)
@@ -924,13 +923,19 @@ def _ensure_kernels() -> dict[str, Any] | None:
                     out[n_out] = b
                     n_out += 1
 
-            last_dur = diffs[n_int - 1] if diffs[n_int - 1] <= max_bar_seconds else med
+            last_diff = diffs[n_int - 1]
+            last_raw = (
+                last_diff
+                if (0.4 <= last_diff <= max_bar_seconds and last_diff <= med * max_mult)
+                else med
+            )
+            last_dur = last_raw
             if last_dur < 0.5:
                 last_dur = 0.5
-            elif last_dur > max_bar_seconds * 0.8:
-                last_dur = max_bar_seconds * 0.8
-            tail_cap = min(max_bar_seconds, max(2.0, last_dur * max_mult))
-            while total_sec - out[n_out - 1] > tail_cap:
+            elif last_dur > max_bar_seconds:
+                last_dur = max_bar_seconds
+            tail_eps = min(0.12, 0.08 * last_dur)
+            while total_sec - out[n_out - 1] > tail_eps:
                 if n_out >= out_cap:
                     new_cap = out_cap * 2
                     no = np.empty(new_cap, dtype=np.float64)
@@ -940,18 +945,6 @@ def _ensure_kernels() -> dict[str, Any] | None:
                 out[n_out] = out[n_out - 1] + last_dur
                 n_out += 1
 
-            rem = total_sec - out[n_out - 1]
-            if rem >= 0.1:
-                if n_out >= out_cap:
-                    new_cap = out_cap * 2
-                    no = np.empty(new_cap, dtype=np.float64)
-                    no[:n_out] = out[:n_out]
-                    out = no
-                    out_cap = new_cap
-                out[n_out] = total_sec
-                n_out += 1
-            elif rem > 0.0 and n_out >= 2 and total_sec - out[n_out - 2] <= max_bar_seconds:
-                out[n_out - 1] = total_sec
             return out[:n_out]
 
         _KERNELS = {

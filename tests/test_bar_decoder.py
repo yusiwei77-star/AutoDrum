@@ -1165,3 +1165,99 @@ def test_octave_disambiguation_negative_controls_and_logit_excursion_guard() -> 
 
     ev_19, dbs_19, dur_19 = _build_count_ev([4] * 4 + [6] + [4] * 17 + [2] + [4] * 4, 4.0)
     assert np.allclose(decode_downbeats_dp(ev_19, dur_19), dbs_19, atol=1e-6)
+
+
+def test_constant_tempo_head_and_tail_bar_bounds_across_backends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backends = ['python', 'numba']
+    if any(shutil.which(cc) for cc in ('clang', 'cc', 'gcc')):
+        backends.append('native')
+
+    cases: list[tuple[np.ndarray, float, list[tuple[float, float]]]] = [
+        # 1) Short lead-in 0.090s & short tail 0.090s: neither clamps to 0.0 or duration_seconds
+        (
+            np.array([0.090, 2.090, 4.090, 6.090], dtype=np.float64),
+            6.180,
+            [(0.090, 2.090), (2.090, 4.090), (4.090, 6.090)],
+        ),
+        # 2) Partial pickup 2.586s (virtual start < 0) & long tail 0.500s (virtual end > dur)
+        (
+            np.array([2.586, 4.586, 6.586], dtype=np.float64),
+            7.086,
+            [
+                (-1.414, 0.586),
+                (0.586, 2.586),
+                (2.586, 4.586),
+                (4.586, 6.586),
+                (6.586, 8.586),
+            ],
+        ),
+        # 3) Partial pickup 2.086s -> 0.086s <= head_eps (no extra negative bar, no 0.0 clamp)
+        (
+            np.array([2.086, 4.086, 6.086], dtype=np.float64),
+            6.500,
+            [(0.086, 2.086), (2.086, 4.086), (4.086, 6.086), (6.086, 8.086)],
+        ),
+        # 4) Oversized intro 4.501s -> multiple constant-tempo bars back from first downbeat
+        (
+            np.array([4.501, 6.501, 8.501], dtype=np.float64),
+            8.600,
+            [
+                (-1.499, 0.501),
+                (0.501, 2.501),
+                (2.501, 4.501),
+                (4.501, 6.501),
+                (6.501, 8.501),
+            ],
+        ),
+        # 5) Micro first/last downbeat gap (<0.4s) falls back to median (2.0s), not 0.5s clip
+        (
+            np.array([1.0, 1.25, 3.25, 5.25, 7.25, 9.25, 11.25, 11.50], dtype=np.float64),
+            12.0,
+            [
+                (-1.0, 1.0),
+                (1.0, 1.25),
+                (1.25, 3.25),
+                (3.25, 5.25),
+                (5.25, 7.25),
+                (7.25, 9.25),
+                (9.25, 11.25),
+                (11.25, 11.50),
+                (11.50, 13.50),
+            ],
+        ),
+        # 6) Multi-bar oversized first (>max_bar) & last (>med*max_mult) gap falls back to median
+        (
+            np.array([1.0, 7.0, 9.0, 11.0, 13.0, 15.0, 17.0, 20.8], dtype=np.float64),
+            21.3,
+            [
+                (-1.0, 1.0),
+                (1.0, 3.0),
+                (3.0, 5.0),
+                (5.0, 7.0),
+                (7.0, 9.0),
+                (9.0, 11.0),
+                (11.0, 13.0),
+                (13.0, 15.0),
+                (15.0, 17.0),
+                (17.0, 18.9),
+                (18.9, 20.8),
+                (20.8, 22.8),
+            ],
+        ),
+    ]
+
+    for dbs, dur, expected in cases:
+        per_backend: list[np.ndarray] = []
+        for backend in backends:
+            monkeypatch.setenv('BARDECODER_BACKEND', backend)
+            bars = downbeats_to_bars(dbs, dur)
+            arr = np.asarray(
+                [(b['start_seconds'], b['end_seconds']) for b in bars],
+                dtype=np.float64,
+            )
+            per_backend.append(arr)
+            np.testing.assert_allclose(arr, np.asarray(expected, dtype=np.float64), atol=1e-9)
+        for other in per_backend[1:]:
+            np.testing.assert_allclose(per_backend[0], other, atol=1e-12)

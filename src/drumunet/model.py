@@ -745,9 +745,14 @@ class DrumUNet(nn.Module):
             e_sec = float(bar.get('end_seconds', bar.get('audio_end_seconds')))
             core_s = max(0, min(total - 1, round(s_sec * FPS)))
             core_e = max(core_s + 1, min(total, round(e_sec * FPS)))
-            ctx_s = max(0, core_s - self.cfg.context_pad_frames)
+            lead_in_edge = idx == 0 and 0 < core_s <= round(0.15 * FPS)
+            ctx_s = 0 if lead_in_edge else max(0, core_s - self.cfg.context_pad_frames)
             ctx_e = min(total, core_e + self.cfg.context_pad_frames)
-            owner_s = max(ctx_s, core_s - self.cfg.downbeat_shift_frames)
+            owner_s = (
+                0
+                if lead_in_edge
+                else max(ctx_s, core_s - self.cfg.downbeat_shift_frames)
+            )
             owner_e = min(ctx_e, max(owner_s + 1, core_e - self.cfg.downbeat_shift_frames))
             mem_lo = min(total_tok - 1, max(0, (ctx_s + 1) // 2))
             mem_hi = min(total_tok, max(mem_lo + 1, (ctx_e + 1) // 2))

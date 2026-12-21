@@ -4,16 +4,19 @@ from __future__ import annotations
 import json
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
 from drumunet.config import FPS
 from drumunet.infer import DrumUNetTranscriber
+
+if TYPE_CHECKING:
+    from rhythmquant.types import QuantizedBar, QuantizeResult
 
 STAGES: tuple[str, ...] = ('AudioPrep', 'BarDecoder', 'DrumUNet', 'RhythmQuant', 'ScoreCraft')
 WARMUP_STEPS: tuple[str, ...] = ('BS-RoFormer-SW', 'Beat This!', 'DrumUNet', 'Kernels')
@@ -24,6 +27,80 @@ Report = Callable[[str, str, dict[str, Any]], None]
 
 def _ignore(*_args: Any) -> None:
     return None
+
+
+def trim_empty_virtual_edge_bars(
+    raw_bars: Sequence[dict[str, Any]],
+    q_res: QuantizeResult,
+    *,
+    duration_seconds: float | None = None,
+) -> tuple[list[dict[str, Any]], QuantizeResult]:
+    """Drop empty virtual leading/trailing edge bars while keeping real pickups and intros."""
+    score_bars = q_res.score_bars
+    playback_bars = q_res.playback_bars
+    n_bars = len(score_bars)
+    if n_bars <= 1 or len(raw_bars) != n_bars or len(playback_bars) != n_bars:
+        return [dict(bar) for bar in raw_bars], q_res
+
+    lo = 0
+    while lo + 1 < n_bars:
+        s_sec = float(score_bars[lo].start_seconds)
+        if s_sec < -1e-6 and not score_bars[lo].events and not playback_bars[lo].events:
+            lo += 1
+        else:
+            break
+
+    hi = n_bars
+    if duration_seconds is not None:
+        dur_limit = float(duration_seconds) + 0.05
+        while hi - 1 > lo:
+            e_sec = float(score_bars[hi - 1].end_seconds)
+            if (
+                e_sec > dur_limit
+                and not score_bars[hi - 1].events
+                and not playback_bars[hi - 1].events
+            ):
+                hi -= 1
+            else:
+                break
+
+    if lo == 0 and hi == n_bars:
+        return [dict(bar) for bar in raw_bars], q_res
+
+    def _rebase_bars(bars: tuple[QuantizedBar, ...]) -> tuple[QuantizedBar, ...]:
+        sliced = bars[lo:hi]
+        tick_shift = int(sliced[0].start_tick)
+        out: list[QuantizedBar] = []
+        for new_idx, bar in enumerate(sliced):
+            shifted_events = tuple(
+                replace(ev, tick=int(ev.tick) - tick_shift) for ev in bar.events
+            )
+            out.append(
+                replace(
+                    bar,
+                    bar_index=new_idx,
+                    start_tick=int(bar.start_tick) - tick_shift,
+                    events=shifted_events,
+                )
+            )
+        return tuple(out)
+
+    new_score_bars = _rebase_bars(score_bars)
+    new_playback_bars = _rebase_bars(playback_bars)
+    new_state_counts = dict(
+        Counter(state for bar in new_score_bars for state in bar.beat_states)
+    )
+    new_raw_bars = [
+        {**dict(bar), 'bar_index': new_idx}
+        for new_idx, bar in enumerate(raw_bars[lo:hi])
+    ]
+    new_q_res = replace(
+        q_res,
+        playback_bars=new_playback_bars,
+        score_bars=new_score_bars,
+        diagnostics=replace(q_res.diagnostics, state_counts=new_state_counts),
+    )
+    return new_raw_bars, new_q_res
 
 
 # Files a run can keep: musicxml, mxl, mid, json, plus MuseScore renders pdf, png (one per page),
@@ -303,7 +380,20 @@ class Pipeline:
                         flam_exclusive_labels=STANDARD_PERCUSSION_KIT.hand_labels,
                     ),
                 )
+                duration_seconds = (
+                    float(prepared.duration_seconds)
+                    if prepared is not None
+                    else float(raw_mel.shape[-1]) / float(FPS)
+                )
+                trimmed_bars, q_res = trim_empty_virtual_edge_bars(
+                    result['bars'],
+                    q_res,
+                    duration_seconds=duration_seconds,
+                )
+                result['bars'] = trimmed_bars
                 result['quantized'] = q_res.to_dict()
+                if grid_info is not None:
+                    grid_info['bar_count'] = len(trimmed_bars)
                 swing = q_res.diagnostics.swing
                 info.update(
                     notes=sum(len(b.events) for b in q_res.score_bars),

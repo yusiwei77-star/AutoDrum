@@ -1576,3 +1576,84 @@ def test_metric_field_ev_gate_bar_affinity_detach_and_roundtrip(tmp_path: Path) 
     out = tr.transcribe_mel(mel, bars=bars, threshold=0.0)
     assert out['decoding'] == 'mbr_f1'
     assert out['groove_hmm'] == DEFAULT_GROOVE_HMM_CONFIG.to_dict()
+
+
+def test_compute_bar_spans_first_bar_edge_ownership() -> None:
+    from drumunet.config import FPS
+
+    cfg = _tiny_cfg(downbeat_shift_frames=3, context_pad_frames=12)
+    model = DrumUNet(cfg, _make_s59_candidates()).eval()
+    h1 = torch.zeros((1, cfg.d_model, 900), dtype=torch.float32)
+    h2 = torch.zeros((1, cfg.d_model, 450), dtype=torch.float32)
+
+    # 1) Short positive lead-in (0.09s <= 0.15s) keeps frame-0 ownership (ctx_s=0, owner_lo=0)
+    #    even when core_s (round(0.09 * FPS)=16) > context_pad_frames (12).
+    spans_lead = model._compute_bar_spans(
+        h1, h2, [{'bar_index': 0, 'start_seconds': 0.09, 'end_seconds': 2.09}]
+    )
+    assert len(spans_lead) == 1
+    idx0, s0, dur0, ctx_s0, _ctx_e0, owner_lo0, owner_hi0, _ml, _mh = spans_lead[0]
+    assert idx0 == 0
+    assert s0 == pytest.approx(0.09)
+    assert dur0 == pytest.approx(2.0)
+    assert ctx_s0 == 0
+    assert owner_lo0 == 0
+    assert owner_hi0 > 0
+
+    # 2) Virtual negative bar start (-0.7s -> +1.8s) clamps core_s to 0 while keeping dur_val=2.5s
+    spans_virt = model._compute_bar_spans(
+        h1,
+        h2,
+        [
+            {'bar_index': 0, 'start_seconds': -0.7, 'end_seconds': 1.8},
+            {'bar_index': 1, 'start_seconds': 1.8, 'end_seconds': 4.3},
+        ],
+    )
+    assert spans_virt[0][0] == 0
+    assert spans_virt[0][1] == pytest.approx(-0.7)
+    assert spans_virt[0][2] == pytest.approx(2.5)
+    assert spans_virt[0][3] == 0
+    assert spans_virt[0][5] == 0
+
+    # 3) Beyond 0.15s (e.g. 0.25s), normal downbeat shift applies (owner_s = core_s - 3)
+    spans_late = model._compute_bar_spans(
+        h1, h2, [{'bar_index': 0, 'start_seconds': 0.25, 'end_seconds': 2.25}]
+    )
+    core_late = round(0.25 * FPS)
+    expected_ctx_s = max(0, core_late - cfg.context_pad_frames)
+    expected_owner_lo = max(expected_ctx_s, core_late - cfg.downbeat_shift_frames) - expected_ctx_s
+    assert spans_late[0][3] == expected_ctx_s
+    assert spans_late[0][5] == expected_owner_lo
+
+    # End-to-end song inference tolerates virtual negative first bar in both modes
+    feat = torch.randn((1, 3, cfg.n_mels, 900), dtype=torch.float32)
+    with torch.inference_mode():
+        e1, enc_h2, p2_tf, b1 = encode_song_chunked(
+            model, feat, torch.device('cpu'), chunk=300, halo=32
+        )
+        virt_bars = [
+            {'bar_index': 0, 'start_seconds': -0.7, 'end_seconds': 1.8},
+            {'bar_index': 1, 'start_seconds': 1.8, 'end_seconds': 4.3},
+        ]
+        s_ts, _ = model.infer_song_bars(
+            e1,
+            enc_h2,
+            p2_tf,
+            b1,
+            virt_bars,
+            torch.device('cpu'),
+            threshold=0.0,
+            batch_mode='serial',
+        )
+        b_ts, _ = model.infer_song_bars(
+            e1,
+            enc_h2,
+            p2_tf,
+            b1,
+            virt_bars,
+            torch.device('cpu'),
+            threshold=0.0,
+            batch_mode='batched',
+        )
+        assert len(s_ts) == len(b_ts) == 2
+        assert s_ts[0] == pytest.approx(b_ts[0], abs=1e-5)

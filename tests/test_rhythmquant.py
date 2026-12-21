@@ -1796,3 +1796,76 @@ def test_s32_rubato_anti_overfit_guardrails_across_backends(
     assert [
         ev.bar_tick for ev in res_t8.score_bars[18].events if ev.bar_tick <= 240
     ] == [0, 60, 120, 180, 240]
+
+
+def test_trim_empty_virtual_edge_bars_edge_cases() -> None:
+    from autodrum.pipeline import trim_empty_virtual_edge_bars
+
+    def _raw_from_spans(spans: list[BarSpan]) -> list[dict[str, object]]:
+        return [
+            {
+                'bar_index': i,
+                'start_seconds': sp.start_seconds,
+                'end_seconds': sp.end_seconds,
+                'numerator': sp.numerator,
+                'denominator': sp.denominator,
+            }
+            for i, sp in enumerate(spans)
+        ]
+
+    # 1) Empty virtual leading (<0) and trailing (>duration+0.05) bars trimmed cleanly;
+    #    non-negative empty intro bar [0.25, 2.25] & ending bar [6.25, 8.25] <= 8.5 are kept.
+    spans = [
+        BarSpan(-1.75, 0.25, 4, 4, 0),
+        BarSpan(0.25, 2.25, 4, 4, 1),
+        BarSpan(2.25, 4.25, 4, 4, 2),
+        BarSpan(4.25, 6.25, 4, 4, 3),
+        BarSpan(6.25, 8.25, 4, 4, 4),
+        BarSpan(8.25, 10.25, 4, 4, 5),
+    ]
+    events = [
+        Event(2.25, 'kick', 0.95),
+        Event(2.75, 'snare', 0.95),
+        Event(4.25, 'kick', 0.95),
+    ]
+    raw_bars = _raw_from_spans(spans)
+    q_res = quantize_song(events, spans)
+    t_bars, t_res = trim_empty_virtual_edge_bars(raw_bars, q_res, duration_seconds=8.5)
+
+    assert len(t_bars) == 4
+    assert [b['bar_index'] for b in t_bars] == [0, 1, 2, 3]
+    assert [b['start_seconds'] for b in t_bars] == pytest.approx([0.25, 2.25, 4.25, 6.25])
+    assert len(t_res.score_bars) == 4
+    assert len(t_res.playback_bars) == 4
+    assert [b.bar_index for b in t_res.score_bars] == [0, 1, 2, 3]
+    assert [b.start_tick for b in t_res.score_bars] == [0, 1920, 3840, 5760]
+    assert [b.start_tick for b in t_res.playback_bars] == [0, 1920, 3840, 5760]
+    assert t_res.score_bars[0].events == ()  # non-negative empty intro preserved
+    assert [ev.tick for ev in t_res.score_bars[1].events] == [1920, 2400]
+    assert [ev.tick for ev in t_res.score_bars[2].events] == [3840]
+    assert t_res.diagnostics.state_counts == {'S16': 16}
+
+    # 2) Virtual leading bar (<0) WITH pickup event & trailing (>dur+0.05) WITH ring-out are kept.
+    pickup_events = [
+        Event(0.05, 'snare', 0.95),  # lands in bar 0 [-1.75, 0.25]
+        Event(2.25, 'kick', 0.95),
+        Event(8.52, 'crash', 0.95),  # lands in bar 5 [8.25, 10.25]
+    ]
+    q_pick = quantize_song(pickup_events, spans)
+    p_bars, p_res = trim_empty_virtual_edge_bars(raw_bars, q_pick, duration_seconds=8.5)
+    assert len(p_bars) == 6
+    assert p_bars[0]['start_seconds'] == pytest.approx(-1.75)
+    assert p_res.score_bars[0].start_tick == 0
+    assert len(p_res.score_bars[0].events) == 1
+    assert len(p_res.score_bars[5].events) == 1
+
+    # 3) Never trims down to 0 bars even when every bar is empty virtual
+    all_virt = [BarSpan(-2.0, 0.0, 4, 4, 0), BarSpan(0.0, 2.0, 4, 4, 1)]
+    q_empty = quantize_song([], all_virt)
+    e_bars, e_res = trim_empty_virtual_edge_bars(
+        _raw_from_spans(all_virt), q_empty, duration_seconds=1.0
+    )
+    assert len(e_bars) == 1
+    assert e_bars[0]['bar_index'] == 0
+    assert e_res.score_bars[0].bar_index == 0
+    assert e_res.score_bars[0].start_tick == 0
