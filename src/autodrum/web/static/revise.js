@@ -25,6 +25,42 @@ const TEXT = {
     undo: '撤销',
     redo: '重做',
     resetBreaks: '恢复自动换行',
+    guideBtn: '操作说明',
+    guideTip: '查看修订操作说明与快捷键 (?)',
+    guideTitle: '操作说明',
+    guideSections: [
+      {
+        title: '听音与跟谱',
+        items: [
+          { keys: ['Space'], desc: '播放或暂停；顶部可切换「原曲 / 纯鼓轨」及 0.5× / 0.75× / 1× 倍速' },
+          { keys: ['双击谱面'], desc: '从该拍直接起播；播放时「跟随」自动高亮并滚动，点「全览」查看整曲排版' },
+        ],
+      },
+      {
+        title: '修改音符与快捷键',
+        items: [
+          { keys: ['单击'], desc: '选中拍位；顶部可切换 16分 / 三连 / 32分 细分网格' },
+          { keys: ['框选', 'Shift + 单击', 'Shift + ← / →'], desc: '多选或连选音符，批量增删鼓件、加装饰音或清空' },
+          { keys: ['← / →', ', / .'], desc: '按当前细分网格左右步进' },
+          { keys: [`${MOD_KEY} + ← / →`], desc: '在已有音符间快速跳转' },
+          { keys: [`${ALT_KEY} + ← / →`], desc: '将选中的单个或多个音符按网格整体平移修正拍位' },
+          { keys: ['1–9', '0'], desc: '快速切换顶部对应鼓件（1 吊镲 ～ 9 落地嗵，0 底鼓）' },
+          { keys: ['F'], desc: '开关装饰音（Flam）' },
+          { keys: ['Delete'], desc: '清空当前拍位或选中音符' },
+          { keys: [`${MOD_KEY} + Z`, `${MOD_KEY} + Shift + Z`], desc: '撤销 / 重做（修改后自动重排）' },
+          { keys: ['?'], desc: '打开 / 关闭操作说明' },
+          { keys: ['Esc'], desc: '取消多选或关闭弹窗' },
+        ],
+      },
+      {
+        title: '排版、标题与导出',
+        items: [
+          { keys: ['标题与署名'], desc: '点击首页顶部的虚线框可直接修改' },
+          { keys: ['每行小节数'], desc: '点击每行右侧虚线数字框修改；Enter 仅改本行并保留后续断行，Shift + Enter 将后续行按每行 4 小节重排，或点「恢复自动换行」还原' },
+          { keys: ['导出与贡献'], desc: '点右上角「导出」生成 PDF/PNG、MuseScore/MusicXML、MIDI 或 JSON；勾选上传贡献包仅提交纯鼓轨与修订数据用于改进模型，绝不公开原曲或个人数据（填写署名并经核验采纳后将列入致谢名单）' },
+        ],
+      },
+    ],
     exportBtn: '导出',
     diffModified: (n) => `改 ${n}`,
     diffAdded: (n) => `增 ${n}`,
@@ -104,6 +140,42 @@ const TEXT = {
     undo: 'Undo',
     redo: 'Redo',
     resetBreaks: 'Auto breaks',
+    guideBtn: 'Guide',
+    guideTip: 'Score revision & shortcut guide (?)',
+    guideTitle: 'Editing Guide',
+    guideSections: [
+      {
+        title: 'Playback & Navigation',
+        items: [
+          { keys: ['Space'], desc: 'Play or pause; switch between Full mix / Drums and 0.5× / 0.75× / 1× speed above' },
+          { keys: ['Double-click'], desc: 'Start playing from any beat on the score; Follow scrolls during playback and Overview inspects the full page layout' },
+        ],
+      },
+      {
+        title: 'Note Editing & Shortcuts',
+        items: [
+          { keys: ['Click'], desc: 'Select a beat; switch 16th / Triplet / 32nd grid precision above' },
+          { keys: ['Drag box', 'Shift + Click', 'Shift + ← / →'], desc: 'Multi-select or range-select hits to batch-edit drums, flam, or clear' },
+          { keys: ['← / →', ', / .'], desc: 'Step left or right by the active subdivision grid' },
+          { keys: [`${MOD_KEY} + ← / →`], desc: 'Jump between existing hits' },
+          { keys: [`${ALT_KEY} + ← / →`], desc: 'Nudge selected hit(s) along the grid to fix timing alignment' },
+          { keys: ['1–9', '0'], desc: 'Toggle corresponding drum in the top strip (1 Crash – 9 Floor Tom, 0 Kick)' },
+          { keys: ['F'], desc: 'Toggle Flam grace note' },
+          { keys: ['Delete'], desc: 'Clear current beat or selected hits' },
+          { keys: [`${MOD_KEY} + Z`, `${MOD_KEY} + Shift + Z`], desc: 'Undo / Redo (auto re-engraves on edit)' },
+          { keys: ['?'], desc: 'Open or close this editing guide' },
+          { keys: ['Esc'], desc: 'Clear multi-selection or close dialog' },
+        ],
+      },
+      {
+        title: 'Layout, Header & Export',
+        items: [
+          { keys: ['Title & byline'], desc: 'Click the dashed boxes at the top of page 1 to edit' },
+          { keys: ['Bars per line'], desc: 'Edit the dashed number box on the right of any line: Enter updates that line only, Shift + Enter reflows following lines to 4 bars/line, or click Auto breaks to reset' },
+          { keys: ['Export & contribute'], desc: 'Click Export to generate PDF/PNG, MuseScore/MusicXML, MIDI, or JSON; optional contribution uploads send only isolated drum audio and revised notation data to improve AutoDrum (never redistributed; optional credit if verified and adopted)' },
+        ],
+      },
+    ],
     exportBtn: 'Export',
     diffModified: (n) => `${n} edited`,
     diffAdded: (n) => `+${n}`,
@@ -2530,10 +2602,13 @@ function renderControls() {
   $('undo-btn').textContent = t('undo');
   $('redo-btn').textContent = t('redo');
   $('reset-breaks-btn').textContent = t('resetBreaks');
+  $('guide-btn').textContent = t('guideBtn');
+  $('guide-btn').title = t('guideTip');
   $('export-btn').textContent = t('exportBtn');
   $('lang-btn').textContent = lang === 'zh' ? 'EN' : '中文';
   renderThemeBtn();
   if (!$('export-modal').hidden) renderExportModalLabels();
+  if (!$('guide-modal').hidden) renderGuideModal();
   const titleInp = document.querySelector('.sheet-title-input');
   if (titleInp && document.activeElement !== titleInp) {
     titleInp.value = rev.title || '';
@@ -2590,7 +2665,58 @@ function renderExportModalLabels() {
   $('modal-summary').textContent = parts.length ? parts.join(' · ') : t('noChanges');
 }
 
+function renderGuideModal() {
+  $('guide-title').textContent = t('guideTitle');
+  const body = $('guide-body');
+  const sectionNodes = [];
+  for (const section of t('guideSections')) {
+    const secEl = document.createElement('section');
+    secEl.className = 'guide-section';
+    const heading = document.createElement('div');
+    heading.className = 'guide-section-title';
+    heading.textContent = section.title;
+    secEl.append(heading);
+
+    const list = document.createElement('dl');
+    list.className = 'guide-list';
+    for (const item of section.items) {
+      const dt = document.createElement('dt');
+      dt.className = 'guide-key';
+      item.keys.forEach((keyLabel, idx) => {
+        if (idx > 0) {
+          const sep = document.createElement('span');
+          sep.className = 'guide-sep';
+          sep.textContent = '/';
+          dt.append(sep);
+        }
+        const kbd = document.createElement('kbd');
+        kbd.className = 'guide-kbd';
+        kbd.textContent = keyLabel;
+        dt.append(kbd);
+      });
+      const dd = document.createElement('dd');
+      dd.className = 'guide-desc';
+      dd.textContent = item.desc;
+      list.append(dt, dd);
+    }
+    secEl.append(list);
+    sectionNodes.push(secEl);
+  }
+  body.replaceChildren(...sectionNodes);
+}
+
+function openGuideModal() {
+  if ($('export-modal')) $('export-modal').hidden = true;
+  renderGuideModal();
+  $('guide-modal').hidden = false;
+}
+
+function closeGuideModal() {
+  $('guide-modal').hidden = true;
+}
+
 function openExportModal() {
+  if ($('guide-modal')) $('guide-modal').hidden = true;
   const active = new Set(rev?.purposes?.length ? rev.purposes : ['read']);
   for (const cb of document.querySelectorAll('input[name="export-purpose"]')) {
     cb.checked = active.has(cb.value);
@@ -2890,6 +3016,11 @@ function bindEvents() {
     rev.system_breaks = null;
     refreshDiffAndSave({ immediate: true });
   });
+  $('guide-btn').addEventListener('click', openGuideModal);
+  $('guide-close').addEventListener('click', closeGuideModal);
+  $('guide-modal').addEventListener('click', (e) => {
+    if (e.target === $('guide-modal')) closeGuideModal();
+  });
   $('export-btn').addEventListener('click', openExportModal);
   $('lang-btn').addEventListener('click', () => {
     lang = lang === 'zh' ? 'en' : 'zh';
@@ -3002,6 +3133,10 @@ function bindEvents() {
     const tag = e.target?.tagName;
     const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
     if (e.key === 'Escape') {
+      if (!$('guide-modal').hidden) {
+        closeGuideModal();
+        return;
+      }
       if (!$('export-modal').hidden) {
         $('export-modal').hidden = true;
         return;
@@ -3014,6 +3149,13 @@ function bindEvents() {
       return;
     }
     if (typing || !$('export-modal').hidden) return;
+    if ((e.key === '?' || e.key === '？') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      if ($('guide-modal').hidden) openGuideModal();
+      else closeGuideModal();
+      return;
+    }
+    if (!$('guide-modal').hidden) return;
     const navDir = (
       e.key === 'ArrowRight' || e.code === 'Period' || e.key === '.' || e.key === '。'
         ? 1

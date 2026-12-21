@@ -20,6 +20,7 @@
     <span id="diff-badge" class="note"></span>
   </div>
   <div class="rev-head-actions">
+    <button id="guide-btn" type="button" class="plain"></button>
     <button id="export-btn" type="button" class="primary"></button>
     <button id="lang-btn" type="button" class="plain"></button>
     <button id="theme-btn" type="button" class="plain"></button>
@@ -186,6 +187,16 @@
         </div>
       </div>
     </div>
+  </div>
+</div>
+
+<div id="guide-modal" class="modal-backdrop" hidden>
+  <div class="modal-card guide-card" role="dialog" aria-modal="true" aria-labelledby="guide-title">
+    <div class="modal-head">
+      <strong id="guide-title"></strong>
+      <button id="guide-close" type="button" class="plain">×</button>
+    </div>
+    <div id="guide-body" class="guide-body"></div>
   </div>
 </div>
 

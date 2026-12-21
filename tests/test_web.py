@@ -3930,7 +3930,9 @@ const byId = new Map();
 function getEl(id) {
   if (!byId.has(id)) {
     const el = makeEl(id.startsWith('audio-') ? 'audio' : 'div', id);
-    if (id === 'export-modal' || id === 'batch-bar' || id === 'notice') el.hidden = true;
+    if (id === 'export-modal' || id === 'guide-modal' || id === 'batch-bar' || id === 'notice') {
+      el.hidden = true;
+    }
     byId.set(id, el);
   }
   return byId.get(id);
@@ -4510,6 +4512,7 @@ def test_web_error_formatting_and_modal_partial_success(
     revise_js_path = static_dir / 'revise.js'
     revise_html = (static_dir / 'revise.html').read_text(encoding='utf-8')
     assert revise_html.index('/errors.js') < revise_html.index('/revise.js')
+    assert 'id="guide-btn"' in revise_html and 'id="guide-modal"' in revise_html
 
     subprocess.run(
         [node, '--check', str(errors_js_path), str(app_js_path), str(revise_js_path)],
@@ -4728,6 +4731,8 @@ readCb.checked = true;
 getEl('export-contrib-cb').checked = true;
 getEl('contrib-all-verified-cb').checked = true;
 getEl('contrib-user').value = 'tester';
+getEl('export-modal').hidden = true;
+getEl('guide-modal').hidden = true;
 
 const fakeDoc = {
   documentElement: {
@@ -4804,7 +4809,13 @@ ctx.window = ctx;
 ctx.globalThis = ctx;
 
 vm.runInContext(errorsSrc, ctx);
-vm.runInContext(`${reviseSrc}\n;globalThis.__runExport = () => runUnifiedExport();`, ctx);
+vm.runInContext(
+  `${reviseSrc}\n;globalThis.__runExport = () => runUnifiedExport();`
+  + 'globalThis.__openGuide = () => openGuideModal();'
+  + 'globalThis.__closeGuide = () => closeGuideModal();'
+  + 'globalThis.__setLang = (v) => { lang = v; renderControls(); };',
+  ctx,
+);
 
 (async () => {
   await new Promise((r) => setImmediate(r));
@@ -4873,6 +4884,20 @@ vm.runInContext(`${reviseSrc}\n;globalThis.__runExport = () => runUnifiedExport(
   assert.strictEqual(getEl('modal-status').classList.contains('error'), false);
   assert.strictEqual(getEl('modal-contrib-result').hidden, false);
   assert.strictEqual(getEl('modal-contrib-size').textContent, '(14.5 MB)');
+
+  // 4. Test bilingual Editing Guide button + modal rendering and open/close transitions
+  assert.strictEqual(getEl('guide-btn').textContent, '操作说明');
+  assert.strictEqual(getEl('guide-modal').hidden, true);
+  ctx.__openGuide();
+  assert.strictEqual(getEl('guide-modal').hidden, false);
+  assert.strictEqual(getEl('guide-title').textContent, '操作说明');
+  assert.strictEqual(getEl('guide-body').children.length, 3);
+  ctx.__setLang('en');
+  assert.strictEqual(getEl('guide-btn').textContent, 'Guide');
+  assert.strictEqual(getEl('guide-title').textContent, 'Editing Guide');
+  assert.strictEqual(getEl('guide-body').children.length, 3);
+  ctx.__closeGuide();
+  assert.strictEqual(getEl('guide-modal').hidden, true);
 })().catch((err) => {
   console.error(err);
   process.exit(1);
