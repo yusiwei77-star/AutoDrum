@@ -701,6 +701,7 @@ body.is-marquee .row-bars-input { pointer-events: none; user-select: none; }
   min-width: 0;
   line-height: 1.45;
   overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
 }
 #modal-status.error { color: var(--error); }
 .modal-result {

@@ -1178,6 +1178,54 @@ def test_revise_workflow_range_concurrent_engrave_and_contrib_zip(
         assert err_status == 429 and 'Too many uploads' in err_res['error']
         assert not list(out.glob('*contrib*.zip'))
 
+        # Streaming SSE mode (Accept: text/event-stream) emits packing, uploading, finalizing, done
+        import urllib.request
+
+        def _post_contrib_sse(payload_obj: dict[str, Any]) -> tuple[int, str, list[dict[str, Any]]]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/revise/{j1['id']}/contrib",
+                data=json.dumps(payload_obj).encode('utf-8'),
+                method='POST',
+                headers={
+                    'X-Token': app.token,
+                    'Content-Type': 'application/json',
+                    'Accept': 'text/event-stream',
+                },
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw_sse = resp.read().decode('utf-8')
+                ctype = str(resp.headers.get('Content-Type') or '')
+                st_code = int(resp.status)
+            evs: list[dict[str, Any]] = []
+            for block in raw_sse.strip().split('\n\n'):
+                for line in block.splitlines():
+                    if line.startswith('data:'):
+                        evs.append(json.loads(line[5:].strip()))
+            return st_code, ctype, evs
+
+        fail_status[0] = None
+        sse_code, sse_ctype, sse_evs = _post_contrib_sse({'contributor': 'yusiwei77-star'})
+        assert sse_code == 200 and 'text/event-stream' in sse_ctype.lower()
+        sse_phases = [e.get('phase') for e in sse_evs if e.get('type') == 'progress']
+        assert sse_phases[0] == 'packing'
+        assert 'uploading' in sse_phases and sse_phases[-1] == 'finalizing'
+        assert sse_evs[-1]['type'] == 'done'
+        assert sse_evs[-1]['result']['id'] == '11111111-2222-3333-4444-555555555555'
+        fin_ev = next(
+            e
+            for e in reversed(sse_evs)
+            if e.get('type') == 'progress' and e.get('phase') == 'finalizing'
+        )
+        assert fin_ev['total_bytes'] > 0 and fin_ev['sent_bytes'] == fin_ev['total_bytes']
+
+        fail_status[0] = 429
+        err_sse_code, _err_ctype, err_sse_evs = _post_contrib_sse({'contributor': 'yusiwei77-star'})
+        assert err_sse_code == 200
+        assert err_sse_evs[-1]['type'] == 'error'
+        assert err_sse_evs[-1]['status'] == 429
+        assert 'Too many uploads' in err_sse_evs[-1]['error']
+        fail_status[0] = None
+
         # Offline mode rejects contribution uploads with HTTP 400
         app.offline = True
         try:
@@ -4405,6 +4453,47 @@ def test_upload_contrib_zip_retries_transient_ssl_eof_and_formats_errors(
         assert timeout_exc.value.status == 502
         assert 'connection timed out' in str(timeout_exc.value)
 
+    # 6. Streaming progress callback reports chunked upload bytes, retry reset, and finalizing
+    prog_zip = tmp_path / 'progress.zip'
+    prog_payload = b'PK\x03\x04' + (b'x' * 300_000)
+    prog_zip.write_bytes(prog_payload)
+    prog_events: list[tuple[int, int, str, int]] = []
+    prog_attempt = 0
+
+    def chunked_urlopen(req: Any, **_kwargs: Any) -> _FakeResp:
+        nonlocal prog_attempt
+        prog_attempt += 1
+        if prog_attempt == 1:
+            req.data.read(65_536)
+            req.data.read(65_536)
+            raise ssl.SSLEOFError(1, 'eof occurred (_ssl.c:1010)')
+        while req.data.read(65_536):
+            pass
+        return _FakeResp(
+            json.dumps({'ok': True, 'id': 'sub-prog', 'bytes': len(prog_payload)}).encode('utf-8')
+        )
+
+    monkeypatch.setattr(urllib.request, 'urlopen', chunked_urlopen)
+    prog_res = upload_contrib_zip(
+        prog_zip,
+        size_bytes=len(prog_payload),
+        sha256_hex='c' * 64,
+        upload_meta=meta,
+        endpoint='https://example.invalid/v1/contrib',
+        max_retries=1,
+        retry_backoff=0.0,
+        on_progress=lambda sent, tot, ph, att: prog_events.append((sent, tot, ph, att)),
+    )
+    assert prog_res['id'] == 'sub-prog'
+    att1 = [ev for ev in prog_events if ev[3] == 1]
+    att2 = [ev for ev in prog_events if ev[3] == 2]
+    assert att1[0] == (0, len(prog_payload), 'uploading', 1)
+    assert any(ev[0] > 0 for ev in att1)
+    assert att2[0] == (0, len(prog_payload), 'uploading', 2)
+    assert att2[-1] == (len(prog_payload), len(prog_payload), 'finalizing', 2)
+    att2_up = [ev[0] for ev in att2 if ev[2] == 'uploading']
+    assert att2_up == sorted(att2_up) and att2_up[-1] == len(prog_payload)
+
 
 def test_web_error_formatting_and_modal_partial_success(
     serve: Callable[..., tuple[App, int]],
@@ -4685,6 +4774,7 @@ const ctx = vm.createContext({
   requestAnimationFrame: () => 1,
   cancelAnimationFrame() {},
   matchMedia: null,
+  TextDecoder,
 });
 ctx.window = ctx;
 ctx.globalThis = ctx;
@@ -4702,6 +4792,63 @@ vm.runInContext(`${reviseSrc}\n;globalThis.__runExport = () => runUnifiedExport(
   assert.strictEqual(getEl('modal-status').classList.contains('error'), true);
   assert.ok(getEl('modal-status').textContent.includes('TLS'), getEl('modal-status').textContent);
   assert.ok(!getEl('modal-status').textContent.includes('_ssl.c'));
+
+  // 3. Test SSE streamed contribution progress renders live MB/MB updates cleanly
+  const statusHistory = [];
+  const statusEl = getEl('modal-status');
+  let rawStatusText = statusEl.textContent;
+  Object.defineProperty(statusEl, 'textContent', {
+    get: () => rawStatusText,
+    set: (v) => {
+      rawStatusText = String(v);
+      statusHistory.push(rawStatusText);
+    },
+    configurable: true,
+  });
+  readCb.checked = false;
+  getEl('modal-result').hidden = true;
+  getEl('modal-contrib-result').hidden = true;
+  const enc = (s) => Buffer.from(s, 'utf8');
+  const sseChunks = [
+    enc('data: {"type":"progress","phase":"packing","sent_bytes":0,"total_bytes":0}\n\n'),
+    enc(
+      'data: {"type":"progress","phase":"uploading",'
+      + '"sent_bytes":4000000,"total_bytes":14500000}\n\n',
+    ),
+    enc(
+      'data: {"type":"progress","phase":"finalizing",'
+      + '"sent_bytes":14500000,"total_bytes":14500000}\n\n',
+    ),
+    enc('data: {"type":"done","result":{"id":"abcd1234-5678","size_bytes":14500000}}\n\n'),
+  ];
+  ctx.fetch = async (path) => {
+    if (String(path).endsWith('/contrib')) {
+      let i = 0;
+      const ctype = 'text/event-stream; charset=utf-8';
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === 'content-type' ? ctype : null) },
+        body: {
+          getReader: () => ({
+            read: async () => {
+              if (i < sseChunks.length) return { done: false, value: sseChunks[i++] };
+              return { done: true };
+            },
+          }),
+        },
+      };
+    }
+    return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(revDoc)) };
+  };
+  await ctx.__runExport();
+  assert.ok(statusHistory.includes('正在打包贡献包…'), statusHistory);
+  assert.ok(statusHistory.includes('正在上传贡献包 4.0 MB / 14.5 MB…'), statusHistory);
+  assert.ok(statusHistory.includes('正在上传贡献包 14.5 MB / 14.5 MB（等待确认…）'), statusHistory);
+  assert.strictEqual(getEl('modal-status').textContent, '导出完成');
+  assert.strictEqual(getEl('modal-status').classList.contains('error'), false);
+  assert.strictEqual(getEl('modal-contrib-result').hidden, false);
+  assert.strictEqual(getEl('modal-contrib-size').textContent, '(14.5 MB)');
 })().catch((err) => {
   console.error(err);
   process.exit(1);

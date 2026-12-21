@@ -65,7 +65,14 @@ const TEXT = {
     modalUserHint: '可选，昵称或 GitHub 账号，核验采纳后将列入致谢名单',
     modalExport: '开始导出',
     modalExportingScore: '正在生成乐谱…',
+    modalPackingContrib: '正在打包贡献包…',
     modalExportingContrib: '正在上传贡献包…',
+    modalExportingContribProgress: (sent, total, finalizing) => {
+      const pair = formatUploadProgress(sent, total);
+      return finalizing
+        ? `正在上传贡献包 ${pair}（等待确认…）`
+        : `正在上传贡献包 ${pair}…`;
+    },
     modalNothingSelected: '请至少选择一种乐谱用途，或勾选上传贡献包',
     modalDone: '导出完成',
     modalScoreLabel: '乐谱',
@@ -137,7 +144,14 @@ const TEXT = {
     modalUserHint: 'Optional name or GitHub handle; credited if adopted',
     modalExport: 'Export',
     modalExportingScore: 'Generating score…',
+    modalPackingContrib: 'Packing contribution…',
     modalExportingContrib: 'Uploading contribution…',
+    modalExportingContribProgress: (sent, total, finalizing) => {
+      const pair = formatUploadProgress(sent, total);
+      return finalizing
+        ? `Uploading contribution ${pair} (confirming…)`
+        : `Uploading contribution ${pair}…`;
+    },
     modalNothingSelected: 'Choose at least one score output or enable contribution upload',
     modalDone: 'Exported',
     modalScoreLabel: 'Score',
@@ -216,6 +230,17 @@ function megabytes(bytes) {
   return bytes < 1e6 ? `${Math.max(1, Math.round(bytes / 1e3))} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
 }
 
+function formatUploadProgress(sentBytes, totalBytes) {
+  const total = Math.max(0, Number(totalBytes) || 0);
+  const sent = Math.min(total || Number.MAX_SAFE_INTEGER, Math.max(0, Number(sentBytes) || 0));
+  if (total >= 1e6) {
+    return `${(sent / 1e6).toFixed(1)} MB / ${(total / 1e6).toFixed(1)} MB`;
+  }
+  const totalKb = Math.max(1, Math.round(total / 1e3));
+  const sentKb = Math.min(totalKb, Math.max(0, Math.round(sent / 1e3)));
+  return `${sentKb} KB / ${totalKb} KB`;
+}
+
 function clock(sec) {
   const s = Math.max(0, Math.floor(sec || 0));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
@@ -252,6 +277,99 @@ async function api(method, path, body, headers = {}, opts = {}) {
     }));
   }
   return data;
+}
+
+async function apiStream(method, path, body, headers = {}, opts = {}) {
+  const auth = { 'X-Token': TOKEN };
+  if (SESSION) auth['X-Session'] = SESSION;
+  const context = opts.context || '';
+  const onEvent = typeof opts.onEvent === 'function' ? opts.onEvent : null;
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: { Accept: 'text/event-stream, application/json', ...auth, ...headers },
+      body,
+    });
+  } catch (err) {
+    throw new Error(formatUserError(err, { context }));
+  }
+
+  const contentType = String(res.headers?.get?.('content-type') || '').toLowerCase();
+  if (!res.ok || !contentType.includes('text/event-stream') || !res.body || typeof res.body.getReader !== 'function') {
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 403) {
+      throw new Error(formatUserError(data.error || t('reload'), { status: res.status, context }));
+    }
+    if (!res.ok) {
+      throw new Error(formatUserError(data.error || res.statusText || `HTTP ${res.status}`, {
+        status: res.status,
+        context,
+      }));
+    }
+    return data;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
+  let buffer = '';
+  let finalResult = null;
+  let hasDone = false;
+
+  const processFrame = (frameText) => {
+    const dataLines = [];
+    for (const rawLine of frameText.split(/\r?\n/)) {
+      if (rawLine.startsWith('data:')) {
+        dataLines.push(rawLine.slice(5).trimStart());
+      }
+    }
+    if (!dataLines.length) return;
+    let payload;
+    try {
+      payload = JSON.parse(dataLines.join('\n'));
+    } catch {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') return;
+    if (payload.type === 'error') {
+      throw new Error(formatUserError(payload.error || 'contribution upload failed', {
+        status: payload.status || 502,
+        context,
+      }));
+    }
+    if (payload.type === 'done') {
+      hasDone = true;
+      finalResult = payload.result || {};
+      return;
+    }
+    if (onEvent) onEvent(payload);
+  };
+
+  while (true) {
+    let chunk;
+    try {
+      chunk = await reader.read();
+    } catch (err) {
+      throw new Error(formatUserError(err, { context }));
+    }
+    if (chunk.done) break;
+    buffer += decoder ? decoder.decode(chunk.value, { stream: true }) : String(chunk.value || '');
+    const frames = buffer.split(/\r?\n\r?\n/);
+    buffer = frames.pop() || '';
+    for (const frame of frames) {
+      if (frame.trim()) processFrame(frame);
+    }
+  }
+  if (decoder) buffer += decoder.decode();
+  if (buffer.trim()) {
+    for (const frame of buffer.split(/\r?\n\r?\n/)) {
+      if (frame.trim()) processFrame(frame);
+    }
+  }
+  if (!hasDone) {
+    throw new Error(formatUserError('', { status: 502, context }));
+  }
+  return finalResult;
 }
 
 async function copyText(text) {
@@ -2573,12 +2691,32 @@ async function runUnifiedExport() {
       const allBarsVerified = $('contrib-all-verified-cb').checked;
       const contributor = $('contrib-user').value.trim();
       store.set('contrib_user', contributor);
-      const zres = await api(
+      const zres = await apiStream(
         'POST',
         `/api/revise/${encodeURIComponent(JOB_ID)}/contrib`,
         JSON.stringify({ ...payload, contributor, all_bars_verified: allBarsVerified }),
         { 'Content-Type': 'application/json' },
-        { context: 'contrib' },
+        {
+          context: 'contrib',
+          onEvent: (ev) => {
+            if (!ev || ev.type !== 'progress') return;
+            if (ev.phase === 'packing') {
+              statusEl.textContent = t('modalPackingContrib');
+            } else if (
+              (ev.phase === 'uploading' || ev.phase === 'finalizing')
+              && Number(ev.total_bytes) > 0
+            ) {
+              statusEl.textContent = t(
+                'modalExportingContribProgress',
+                ev.sent_bytes,
+                ev.total_bytes,
+                ev.phase === 'finalizing',
+              );
+            } else {
+              statusEl.textContent = t('modalExportingContrib');
+            }
+          },
+        },
       );
       $('modal-contrib-msg').textContent = t('modalContribDone', zres.id);
       $('modal-contrib-size').textContent = `(${megabytes(zres.size_bytes)})`;

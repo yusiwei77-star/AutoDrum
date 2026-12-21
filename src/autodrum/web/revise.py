@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -2555,6 +2555,69 @@ def _format_contrib_transport_error(exc: BaseException) -> str:
     return f'Contribution upload failed: {cleaned or type(reason).__name__}'
 
 
+class _ProgressFileReader:
+    """File-like wrapper that reports bytes sent via `read()` without exposing `fileno()`."""
+
+    def __init__(
+        self,
+        fp: Any,
+        total_bytes: int,
+        on_bytes: Callable[[int], None],
+        *,
+        on_eof: Callable[[], None] | None = None,
+        min_interval: float = 0.12,
+        min_step_bytes: int = 131_072,
+    ) -> None:
+        self._fp = fp
+        self._total = max(0, int(total_bytes))
+        self._on_bytes = on_bytes
+        self._on_eof = on_eof
+        self._min_interval = max(0.0, float(min_interval))
+        self._min_step_bytes = max(1, int(min_step_bytes))
+        self._sent = 0
+        self._pending = 0
+        self._last_reported = -1
+        self._last_emit = 0.0
+
+    def _emit(self, *, force: bool = False) -> None:
+        if self._sent == self._last_reported and not force:
+            return
+        now = time.monotonic()
+        if (
+            not force
+            and self._last_reported >= 0
+            and (now - self._last_emit) < self._min_interval
+            and (self._sent - self._last_reported) < self._min_step_bytes
+        ):
+            return
+        if self._sent != self._last_reported:
+            self._last_reported = self._sent
+            self._last_emit = now
+            self._on_bytes(self._sent)
+
+    def read(self, size: int = -1) -> bytes:
+        if self._pending > 0:
+            self._sent += self._pending
+            if self._total > 0 and self._sent > self._total:
+                self._sent = self._total
+            self._pending = 0
+            self._emit(force=False)
+        chunk = self._fp.read(size)
+        if not chunk:
+            self._emit(force=True)
+            if self._on_eof is not None:
+                self._on_eof()
+            return b''
+        if size is None or size < 0:
+            self._sent += len(chunk)
+            if self._total > 0 and self._sent > self._total:
+                self._sent = self._total
+            self._emit(force=True)
+            return chunk
+        self._pending = len(chunk)
+        return chunk
+
+
 def upload_contrib_zip(
     zip_path: Path,
     *,
@@ -2565,6 +2628,7 @@ def upload_contrib_zip(
     timeout: float = CONTRIB_UPLOAD_TIMEOUT_SECONDS,
     max_retries: int = 2,
     retry_backoff: float = 0.6,
+    on_progress: Callable[[int, int, str, int], None] | None = None,
 ) -> dict[str, Any]:
     """Stream a built contribution ZIP via HTTPS POST with retry on transient TLS drops."""
     url = (endpoint or active_contrib_endpoint()).strip()
@@ -2593,8 +2657,23 @@ def upload_contrib_zip(
     total_attempts = max(0, int(max_retries)) + 1
     for attempt in range(total_attempts):
         try:
+            attempt_num = attempt + 1
+            if on_progress is not None:
+                on_progress(0, size_bytes, 'uploading', attempt_num)
             with zip_path.open('rb') as fp:
-                req = urllib.request.Request(url, data=fp, headers=headers, method='POST')
+                body: Any = fp
+                if on_progress is not None:
+                    body = _ProgressFileReader(
+                        fp,
+                        size_bytes,
+                        on_bytes=lambda n, a=attempt_num: on_progress(
+                            n, size_bytes, 'uploading', a
+                        ),
+                        on_eof=lambda a=attempt_num: on_progress(
+                            size_bytes, size_bytes, 'finalizing', a
+                        ),
+                    )
+                req = urllib.request.Request(url, data=body, headers=headers, method='POST')
                 with urllib.request.urlopen(
                     req,
                     timeout=timeout,

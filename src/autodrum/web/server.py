@@ -2942,13 +2942,48 @@ class Handler(BaseHTTPRequestHandler):
         if target is None:
             return
         job, cache_dir, lock = target
+        want_stream = 'text/event-stream' in (self.headers.get('Accept') or '').lower()
         try:
             data = self._read_json()
+        except (FetchError, ValueError) as exc:
+            self._json(HTTPStatus.BAD_REQUEST, {'error': str(exc)})
+            return
+
+        stream_broken = False
+
+        def _send_sse(payload: dict[str, Any]) -> None:
+            nonlocal stream_broken
+            if not want_stream or stream_broken:
+                return
+            frame = f'data: {json.dumps(payload, ensure_ascii=False)}\n\n'.encode()
+            try:
+                self.wfile.write(frame)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                stream_broken = True
+
+        def _send_error(status: int, err_msg: str) -> None:
+            if want_stream:
+                _send_sse({'type': 'error', 'status': int(status), 'error': err_msg})
+            else:
+                self._json(status, {'error': err_msg})
+
+        if want_stream:
+            self.send_response(HTTPStatus.OK)
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Accel-Buffering', 'no')
+            self.end_headers()
+
+        try:
             contributor = data.get('contributor')
             all_bars_verified = bool(data.get('all_bars_verified', False))
             clean_contrib = ' '.join(str(contributor or '').split())[:120] or None
             with tempfile.TemporaryDirectory(prefix='autodrum-contrib-') as tmp_dir:
                 tmp_zip = Path(tmp_dir) / f'{job.name}_autodrum_contrib.zip'
+                _send_sse(
+                    {'type': 'progress', 'phase': 'packing', 'sent_bytes': 0, 'total_bytes': 0}
+                )
                 with lock:
                     updated_at: float | None = None
                     if 'bars' in data or 'title' in data or 'byline' in data:
@@ -2968,14 +3003,36 @@ class Handler(BaseHTTPRequestHandler):
                         contributor=contributor,
                         all_bars_verified=all_bars_verified,
                     )
+                _send_sse(
+                    {
+                        'type': 'progress',
+                        'phase': 'uploading',
+                        'sent_bytes': 0,
+                        'total_bytes': size_bytes,
+                        'attempt': 1,
+                    }
+                )
+
+                def _on_progress(sent: int, total: int, phase: str, attempt: int) -> None:
+                    _send_sse(
+                        {
+                            'type': 'progress',
+                            'phase': phase,
+                            'sent_bytes': int(sent),
+                            'total_bytes': int(total),
+                            'attempt': int(attempt),
+                        }
+                    )
+
                 submission = upload_contrib_zip(
                     tmp_zip,
                     size_bytes=size_bytes,
                     sha256_hex=sha256_hex,
                     upload_meta=upload_meta,
+                    on_progress=_on_progress if want_stream else None,
                 )
         except (FetchError, ValueError) as exc:
-            self._json(HTTPStatus.BAD_REQUEST, {'error': str(exc)})
+            _send_error(int(HTTPStatus.BAD_REQUEST), str(exc))
             return
         except ContribUploadError as exc:
             err_msg = self.app.public_error(exc, fallback='contribution upload failed')
@@ -2987,7 +3044,7 @@ class Handler(BaseHTTPRequestHandler):
                 status=exc.status,
                 error=err_msg,
             )
-            self._json(exc.status, {'error': err_msg})
+            _send_error(int(exc.status), err_msg)
             return
         except Exception as exc:
             err_msg = self.app.public_error(exc, fallback='contribution upload failed')
@@ -2999,7 +3056,7 @@ class Handler(BaseHTTPRequestHandler):
                 status=500,
                 error=err_msg,
             )
-            self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {'error': err_msg})
+            _send_error(int(HTTPStatus.INTERNAL_SERVER_ERROR), err_msg)
             return
 
         entry = {
@@ -3027,17 +3084,18 @@ class Handler(BaseHTTPRequestHandler):
             bytes=size_bytes,
             verified=all_bars_verified,
         )
-        self._json(
-            HTTPStatus.OK,
-            {
-                'id': submission['id'],
-                'received_at': submission['received_at'],
-                'size_bytes': size_bytes,
-                'diff': diff,
-                'all_bars_verified': all_bars_verified,
-                'revision': rev,
-            },
-        )
+        result_payload = {
+            'id': submission['id'],
+            'received_at': submission['received_at'],
+            'size_bytes': size_bytes,
+            'diff': diff,
+            'all_bars_verified': all_bars_verified,
+            'revision': rev,
+        }
+        if want_stream:
+            _send_sse({'type': 'done', 'result': result_payload})
+        else:
+            self._json(HTTPStatus.OK, result_payload)
 
     def do_DELETE(self) -> None:
         if not self._host_ok() or not self._token_ok():
