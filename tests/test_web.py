@@ -4658,6 +4658,30 @@ assert.ok(
 const http502Zh = formatError('Bad Gateway', { lang: 'zh', status: 502, context: 'contrib' });
 assert.strictEqual(formatError(http502Zh, { lang: 'zh', context: 'contrib' }), http502Zh);
 
+// Windows 10053 ConnectionAbortedError (both friendly backend text and raw Errno string)
+const winAbortCleanZh = formatError(
+  'Contribution upload failed: connection was reset or aborted by the network or proxy '
+    + '(please try again)',
+  { lang: 'zh', status: 502, context: 'contrib' },
+);
+assert.ok(
+  winAbortCleanZh.includes('贡献包上传失败') && winAbortCleanZh.includes('中断'),
+  winAbortCleanZh,
+);
+const winAbortRawZh = formatError(
+  'Contribution upload failed: [Errno 10053] 你的主机中的软件中止了一个已建立的连接。',
+  { lang: 'zh', status: 502, context: 'contrib' },
+);
+assert.ok(
+  winAbortRawZh.includes('贡献包上传失败') && !winAbortRawZh.includes('10053'),
+  winAbortRawZh,
+);
+const winAbortEn = formatError(
+  '[Errno 10053] Software caused connection abort',
+  { lang: 'en', status: 502, context: 'contrib' },
+);
+assert.ok(winAbortEn.includes('reset or aborted') && !winAbortEn.includes('10053'), winAbortEn);
+
 // 2. Test runUnifiedExport keeps local score result visible when contrib upload fails
 function makeClassList() {
   const set = new Set();
@@ -5295,6 +5319,354 @@ def test_local_revise_persistence_and_cleanup(
         server2.shutdown()
         server2.server_close()
         app2.close()
+
+
+def test_upload_contrib_zip_retries_windows_abort_and_direct_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import urllib.request
+
+    import autodrum.web.revise as revise_mod
+    from autodrum.web.revise import ContribUploadError, upload_contrib_zip
+
+    zip_path = tmp_path / 'sample.zip'
+    zip_path.write_bytes(b'PK\x03\x04' + b'x' * 64)
+    meta = {'version': '0.1.0', 'title': 'Song', 'audio_sha256': 'a' * 64}
+
+    class _FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def read(self) -> bytes:
+            return self._payload
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    # 1. Windows ConnectionAbortedError (Errno 10053) retries and clears noisy message
+    monkeypatch.setattr(urllib.request, 'getproxies', lambda: {})
+    abort_calls = 0
+
+    def abort_then_ok(_req: Any, **_kw: Any) -> _FakeResp:
+        nonlocal abort_calls
+        abort_calls += 1
+        if abort_calls == 1:
+            raise ConnectionAbortedError(10053, '你的主机中的软件中止了一个已建立的连接。')
+        payload = json.dumps({'ok': True, 'id': 'win-10053-ok', 'bytes': 68}).encode('utf-8')
+        return _FakeResp(payload)
+
+    monkeypatch.setattr(revise_mod, '_open_contrib_request', abort_then_ok)
+    res_retry = upload_contrib_zip(
+        zip_path,
+        size_bytes=zip_path.stat().st_size,
+        sha256_hex='b' * 64,
+        upload_meta=meta,
+        endpoint='https://example.invalid/v1/contrib',
+        max_retries=1,
+        retry_backoff=0.0,
+    )
+    assert res_retry['id'] == 'win-10053-ok' and abort_calls == 2
+
+    def always_abort(_req: Any, **_kw: Any) -> Any:
+        err = OSError(10053, '你的主机中的软件中止了一个已建立的连接。')
+        raise urllib.request.URLError(err)
+
+    monkeypatch.setattr(revise_mod, '_open_contrib_request', always_abort)
+    with pytest.raises(ContribUploadError) as abort_exc:
+        upload_contrib_zip(
+            zip_path,
+            size_bytes=zip_path.stat().st_size,
+            sha256_hex='b' * 64,
+            upload_meta=meta,
+            endpoint='https://example.invalid/v1/contrib',
+            max_retries=1,
+            retry_backoff=0.0,
+        )
+    assert abort_exc.value.status == 502
+    assert 'connection was reset or aborted' in str(abort_exc.value)
+    assert '10053' not in str(abort_exc.value) and '你的主机' not in str(abort_exc.value)
+
+    # 2. When proxy is configured and proxy attempts fail, one direct-no-proxy attempt runs
+    monkeypatch.setattr(urllib.request, 'getproxies', lambda: {'https': 'http://127.0.0.1:7897'})
+    bypass_flags: list[bool] = []
+
+    def proxy_fails_direct_ok(_req: Any, *, bypass_proxy: bool = False, **_kw: Any) -> _FakeResp:
+        bypass_flags.append(bypass_proxy)
+        if not bypass_proxy:
+            raise ConnectionAbortedError(10053, 'proxy aborted connection')
+        return _FakeResp(json.dumps({'ok': True, 'id': 'direct-ok', 'bytes': 68}).encode('utf-8'))
+
+    monkeypatch.setattr(revise_mod, '_open_contrib_request', proxy_fails_direct_ok)
+    res_direct = upload_contrib_zip(
+        zip_path,
+        size_bytes=zip_path.stat().st_size,
+        sha256_hex='b' * 64,
+        upload_meta=meta,
+        endpoint='https://example.invalid/v1/contrib',
+        max_retries=1,
+        retry_backoff=0.0,
+    )
+    assert res_direct['id'] == 'direct-ok'
+    assert bypass_flags == [False, False, True]
+
+    # 3. Dead proxy (ConnectionRefusedError) triggers direct fallback cleanly
+    refused_flags: list[bool] = []
+
+    def refused_proxy(_req: Any, *, bypass_proxy: bool = False, **_kw: Any) -> _FakeResp:
+        refused_flags.append(bypass_proxy)
+        if not bypass_proxy:
+            raise ConnectionRefusedError(10061, 'proxy not running')
+        return _FakeResp(json.dumps({'ok': True, 'id': 'refused-ok', 'bytes': 68}).encode('utf-8'))
+
+    monkeypatch.setattr(revise_mod, '_open_contrib_request', refused_proxy)
+    res_refused = upload_contrib_zip(
+        zip_path,
+        size_bytes=zip_path.stat().st_size,
+        sha256_hex='b' * 64,
+        upload_meta=meta,
+        endpoint='https://example.invalid/v1/contrib',
+        max_retries=2,
+        retry_backoff=0.0,
+    )
+    assert res_refused['id'] == 'refused-ok'
+    assert refused_flags == [False, True]
+
+    # 4. TimeoutError does NOT retry or trigger direct fallback
+    timeout_flags: list[bool] = []
+
+    def proxy_timeout(_req: Any, *, bypass_proxy: bool = False, **_kw: Any) -> Any:
+        timeout_flags.append(bypass_proxy)
+        raise TimeoutError('timed out')
+
+    monkeypatch.setattr(revise_mod, '_open_contrib_request', proxy_timeout)
+    with pytest.raises(ContribUploadError) as t_exc:
+        upload_contrib_zip(
+            zip_path,
+            size_bytes=zip_path.stat().st_size,
+            sha256_hex='b' * 64,
+            upload_meta=meta,
+            endpoint='https://example.invalid/v1/contrib',
+            max_retries=2,
+            retry_backoff=0.0,
+        )
+    assert t_exc.value.status == 502 and timeout_flags == [False]
+
+
+def test_contrib_spool_and_hosted_async_upload(
+    serve: Callable[..., tuple[App, int]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import zipfile
+
+    from autodrum.web.revise import ContribSpool, ContribUploadError, file_sha256
+
+    # 1. Unit test ContribSpool enqueue, backoff retry, permanent fail, and restart recovery
+    spool_root = tmp_path / 'unit-spool'
+    attempts: list[str] = []
+    mode = {'state': 'transient'}
+
+    def mock_uploader(
+        zip_path: Path,
+        *,
+        size_bytes: int,
+        sha256_hex: str,
+        upload_meta: dict[str, str],
+        max_retries: int = 1,
+    ) -> dict[str, Any]:
+        assert zip_path.is_file() and zip_path.stat().st_size == size_bytes
+        assert file_sha256(zip_path) == sha256_hex
+        assert max_retries == 1
+        attempts.append(upload_meta.get('title') or '')
+        if mode['state'] == 'transient':
+            raise ContribUploadError('proxy aborted', status=502)
+        if mode['state'] == 'permanent':
+            raise ContribUploadError('Payload exceeds limit', status=413)
+        return {'id': 'remote-abc123', 'received_at': '2026-12-21T09:10:00Z', 'bytes': size_bytes}
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    spool = ContribSpool(
+        spool_root,
+        uploader=mock_uploader,
+        on_event=lambda name, **kw: events.append((name, kw)),
+        initial_backoff_seconds=10.0,
+        max_backoff_seconds=60.0,
+    )
+    src1 = tmp_path / 'one.zip'
+    src1.write_bytes(b'PK\x03\x04' + b'1' * 120)
+    queued1 = spool.enqueue(
+        src1,
+        size_bytes=src1.stat().st_size,
+        sha256_hex=file_sha256(src1),
+        upload_meta={'title': 'First Track', 'contributor': 'ysw', 'all_bars_verified': 'true'},
+    )
+    assert queued1['queued'] is True and spool.pending_count() == 1
+
+    # Transient failure keeps zip in pending/ and returns backoff wait
+    wait1 = spool.drain_once(now=100.0)
+    assert wait1 == pytest.approx(10.0)
+    assert spool.pending_count() == 1
+    assert attempts == ['First Track']
+    # Before backoff deadline, drain_once skips upload cleanly
+    wait2 = spool.drain_once(now=105.0)
+    assert wait2 == pytest.approx(5.0)
+    assert attempts == ['First Track']
+
+    # After backoff expires, success writes receipt to uploaded/ and removes pending files
+    mode['state'] = 'ok'
+    wait3 = spool.drain_once(now=111.0)
+    assert wait3 is None and spool.pending_count() == 0
+    uploaded_receipts = list(spool.uploaded_dir.glob('*.json'))
+    assert len(uploaded_receipts) == 1
+    rec = json.loads(uploaded_receipts[0].read_text(encoding='utf-8'))
+    assert rec['remote_id'] == 'remote-abc123' and rec['attempts'] == 2
+    assert rec['spool_id'] == queued1['id'] and rec['all_bars_verified'] is True
+
+    # Permanent 413 moves zip + sidecar into failed/
+    src2 = tmp_path / 'two.zip'
+    src2.write_bytes(b'PK\x03\x04' + b'2' * 120)
+    spool.enqueue(
+        src2,
+        size_bytes=src2.stat().st_size,
+        sha256_hex=file_sha256(src2),
+        upload_meta={'title': 'Too Big'},
+    )
+    mode['state'] = 'permanent'
+    assert spool.drain_once(now=200.0) is None
+    assert spool.pending_count() == 0
+    assert len(list(spool.failed_dir.glob('*.zip'))) == 1
+    assert len(list(spool.failed_dir.glob('*.json'))) == 1
+
+    # Simulate process restart with a leftover pending item on disk; start() drains it
+    mode['state'] = 'ok'
+    src3 = tmp_path / 'three.zip'
+    src3.write_bytes(b'PK\x03\x04' + b'3' * 120)
+    spool.enqueue(
+        src3,
+        size_bytes=src3.stat().st_size,
+        sha256_hex=file_sha256(src3),
+        upload_meta={'title': 'Recovered On Restart'},
+    )
+    spool_restarted = ContribSpool(spool_root, uploader=mock_uploader, initial_backoff_seconds=0.1)
+    spool_restarted.start()
+    try:
+        deadline = time.time() + 5.0
+        while time.time() < deadline and spool_restarted.pending_count() > 0:
+            time.sleep(0.05)
+        assert spool_restarted.pending_count() == 0
+        assert len(list(spool_restarted.uploaded_dir.glob('*.json'))) == 2
+    finally:
+        spool_restarted.close()
+
+    # 2. Hosted integration test: POST /api/revise/<id>/contrib returns immediately via spool
+    hosted_spool = tmp_path / 'hosted-spool'
+    app, port = serve(
+        lambda: _tiny_pipeline(tmp_path, monkeypatch),
+        hosted=True,
+        contrib_dir=hosted_spool,
+        max_upload_bytes=1024 * 1024,
+        max_duration_seconds=None,
+    )
+    assert app._contrib_spool is not None
+    gate = threading.Event()
+    delivered: list[dict[str, Any]] = []
+    call_idx = {'n': 0}
+
+    def slow_flaky_uploader(
+        zip_path: Path,
+        *,
+        size_bytes: int,
+        sha256_hex: str,
+        upload_meta: dict[str, str],
+        max_retries: int = 1,
+    ) -> dict[str, Any]:
+        gate.wait(5.0)
+        call_idx['n'] += 1
+        with zipfile.ZipFile(zip_path, 'r') as zf:
+            names = zf.namelist()
+        assert 'drums.flac' in names and 'beat_evidence.npz' in names
+        if call_idx['n'] == 1:
+            raise ContribUploadError('transient drop', status=502)
+        delivered.append(
+            {'title': upload_meta.get('title'), 'sha256': sha256_hex, 'max': max_retries}
+        )
+        return {
+            'id': f'r2-remote-{call_idx["n"]}',
+            'received_at': '2026-12-21T09:12:00Z',
+            'bytes': size_bytes,
+        }
+
+    app._contrib_spool._initial_backoff = 0.05
+    app._contrib_spool._uploader = slow_flaky_uploader
+
+    wait_for(port, lambda s: s['warmup']['state'] == 'ready')
+    sid, tok, _, _ = _open_hosted_session(port)
+    st_up, created = _hosted_upload(port, sid, tok, 'hosted_demo.wav', data=b'demo-wav')
+    assert st_up == 201
+    job_id = created['id']
+
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        _st_s, sess_state = call(port, 'GET', '/api/state', headers={'X-Session': sid})
+        if sess_state['jobs'] and sess_state['jobs'][0]['status'] == 'done':
+            break
+        time.sleep(0.05)
+    assert sess_state['jobs'][0]['status'] == 'done'
+
+    # Even while remote uploader gate is blocked, /contrib responds immediately (< 3s) via spool!
+    t0 = time.perf_counter()
+    st_json, res_json = call(
+        port,
+        'POST',
+        f'/api/revise/{quote(job_id)}/contrib',
+        json.dumps({'contributor': 'guest', 'all_bars_verified': True}).encode('utf-8'),
+        headers={'X-Session': sid, 'X-Token': tok, 'Content-Type': 'application/json'},
+    )
+    elapsed_json = time.perf_counter() - t0
+    assert st_json == 200 and elapsed_json < 3.0
+    assert res_json['queued'] is True and res_json['id']
+    assert app._contrib_spool.pending_count() == 1
+
+    # Also test SSE mode with spooled hosted contrib
+    sse_conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+    sse_conn.request(
+        'POST',
+        f'/api/revise/{quote(job_id)}/contrib',
+        body=json.dumps({'contributor': 'guest-sse', 'all_bars_verified': False}).encode('utf-8'),
+        headers={
+            'X-Session': sid,
+            'X-Token': tok,
+            'Content-Type': 'application/json',
+            'Accept': 'text/event-stream',
+        },
+    )
+    sse_resp = sse_conn.getresponse()
+    raw_sse = sse_resp.read().decode('utf-8')
+    sse_conn.close()
+    assert sse_resp.status == 200
+    sse_events = [
+        json.loads(line[6:])
+        for line in raw_sse.splitlines()
+        if line.startswith('data: ')
+    ]
+    assert sse_events[-1]['type'] == 'done'
+    assert sse_events[-1]['result']['queued'] is True
+    assert app._contrib_spool.pending_count() == 2
+
+    # Unblock gate -> worker retries first transient failure and drains both to uploaded/
+    gate.set()
+    deadline = time.time() + 5.0
+    while time.time() < deadline and (
+        app._contrib_spool.pending_count() > 0 or len(delivered) < 2
+    ):
+        time.sleep(0.05)
+    assert app._contrib_spool.pending_count() == 0
+    assert len(delivered) == 2
+    assert len(list(app._contrib_spool.uploaded_dir.glob('*.json'))) == 2
+
 
 
 

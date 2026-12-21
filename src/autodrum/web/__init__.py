@@ -89,6 +89,14 @@ def build_parser() -> argparse.ArgumentParser:
             '(or AUTODRUM_DONATE_DIR env).'
         ),
     )
+    parser.add_argument(
+        '--contrib-dir',
+        type=Path,
+        help=(
+            'Optional folder to spool --hosted contribution ZIPs locally and sync '
+            'asynchronously (or AUTODRUM_CONTRIB_DIR env).'
+        ),
+    )
     parser.add_argument('--weights', type=Path, help='DrumUNet weights file (.pt).')
     parser.add_argument('--model-cache', type=Path, help='Folder for downloaded models.')
     parser.add_argument('--offline', action='store_true', help='Never download anything.')
@@ -144,6 +152,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         else os.environ.get('AUTODRUM_DONATE_DIR', '').strip()
     )
     donate_dir = Path(raw_donate_dir).expanduser() if raw_donate_dir else None
+    raw_contrib_dir = (
+        str(args.contrib_dir)
+        if args.contrib_dir is not None
+        else os.environ.get('AUTODRUM_CONTRIB_DIR', '').strip()
+    )
+    contrib_dir = Path(raw_contrib_dir).expanduser() if raw_contrib_dir else None
     max_upload_bytes = (
         int(args.max_upload_mb * 1024 * 1024) if args.hosted and args.max_upload_mb > 0 else None
     )
@@ -173,6 +187,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         log_file=log_file,
         donate_dir=donate_dir,
         revise_dir=None if args.hosted else default_revise_cache(),
+        contrib_dir=contrib_dir,
     )
     server = make_server(app, host, args.port)
     shown_host = '127.0.0.1' if host in ('0.0.0.0', '::') else host
@@ -197,6 +212,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if args.hosted and log_file is not None:
         print(f'AutoDrum (hosted): logging events to {log_file}', flush=True)
+    if args.hosted and contrib_dir is not None and not args.offline:
+        print(f'AutoDrum (hosted): spooling contributions to {contrib_dir}', flush=True)
     app.start()
     if not args.no_browser and not args.hosted:
         webbrowser.open(url)

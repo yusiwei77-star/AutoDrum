@@ -14,10 +14,12 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable, Iterable, Sequence
@@ -46,6 +48,8 @@ CONTRIB_ENDPOINT = 'https://contrib.siweiyu.com/v1/contrib'
 CONTRIB_UPLOAD_TIMEOUT_SECONDS = 90.0
 CONTRIB_SCHEMA_VERSION = 1
 CONTRIB_MAX_FLAC_BYTES = 46 * 1024 * 1024
+CONTRIB_STREAM_BLOCKSIZE = 64 * 1024
+_DEFAULT_URLOPEN = urllib.request.urlopen
 
 
 class ContribUploadError(RuntimeError):
@@ -2464,14 +2468,42 @@ def build_contrib_zip(
 
 _CONTRIB_SSL_LINE_RE = re.compile(r'\s*\(_ssl\.c:\d+\)')
 _CONTRIB_RETRYABLE_HTTP_CODES = frozenset({502, 503, 504})
+_CONTRIB_RETRYABLE_ERRNOS = frozenset({10053, 10054})
 _CONTRIB_RETRYABLE_MARKERS = (
     'unexpected_eof',
     'eof occurred',
     'connection reset',
+    'connection aborted',
+    'software in your host machine',
+    '10053',
+    '10054',
+    '你的主机中的软件中止',
+    '远程主机强迫关闭',
     'broken pipe',
     'remote end closed',
     'temporarily unavailable',
 )
+
+
+def _extract_errno(exc: BaseException) -> int | None:
+    """Walk wrapped URL/socket exceptions and return any OS/WinSock errno."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    for _ in range(6):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        for attr in ('winerror', 'errno'):
+            val = getattr(cur, attr, None)
+            if isinstance(val, int) and val != 0:
+                return val
+        nxt = getattr(cur, 'reason', None)
+        if isinstance(nxt, BaseException):
+            cur = nxt
+            continue
+        cause = cur.__cause__ or cur.__context__
+        cur = cause if isinstance(cause, BaseException) else None
+    return None
 
 
 def _is_retryable_contrib_error(exc: BaseException) -> bool:
@@ -2487,11 +2519,15 @@ def _is_retryable_contrib_error(exc: BaseException) -> bool:
             ssl.SSLEOFError,
             ssl.SSLZeroReturnError,
             ConnectionResetError,
+            ConnectionAbortedError,
             BrokenPipeError,
             http.client.RemoteDisconnected,
             http.client.IncompleteRead,
         ),
     ):
+        return True
+    err_no = _extract_errno(exc)
+    if err_no in _CONTRIB_RETRYABLE_ERRNOS:
         return True
     lower = str(reason).lower()
     if ('certificate' in lower and 'verify' in lower) or 'timed out' in lower or 'timeout' in lower:
@@ -2499,10 +2535,29 @@ def _is_retryable_contrib_error(exc: BaseException) -> bool:
     return any(marker in lower for marker in _CONTRIB_RETRYABLE_MARKERS)
 
 
+def _is_proxy_fallback_error(exc: BaseException) -> bool:
+    """Return True when bypassing a configured HTTP(S) proxy could plausibly succeed."""
+    if isinstance(exc, urllib.error.HTTPError):
+        msg = f'{exc.reason or ""} {exc}'.lower()
+        return exc.code in _CONTRIB_RETRYABLE_HTTP_CODES and ('proxy' in msg or 'tunnel' in msg)
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, (ssl.SSLCertVerificationError, TimeoutError)):
+        return False
+    if isinstance(reason, ConnectionRefusedError):
+        return True
+    if _is_retryable_contrib_error(exc):
+        return True
+    lower = str(reason).lower()
+    if ('certificate' in lower and 'verify' in lower) or 'timed out' in lower or 'timeout' in lower:
+        return False
+    return 'tunnel connection failed' in lower or 'proxy' in lower
+
+
 def _format_contrib_transport_error(exc: BaseException) -> str:
     """Convert raw socket/TLS errors into clear, cause-explaining messages."""
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     lower = str(reason).lower()
+    err_no = _extract_errno(exc)
     if (
         isinstance(reason, ssl.SSLCertVerificationError)
         or 'certificate_verify_failed' in lower
@@ -2526,12 +2581,17 @@ def _format_contrib_transport_error(exc: BaseException) -> str:
             '(check network or proxy and try again)'
         )
     if (
-        isinstance(reason, (ConnectionResetError, BrokenPipeError))
+        isinstance(reason, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError))
+        or err_no in _CONTRIB_RETRYABLE_ERRNOS
         or 'connection reset' in lower
+        or 'connection aborted' in lower
+        or 'software in your host machine' in lower
+        or '你的主机中的软件中止' in lower
+        or '远程主机强迫关闭' in lower
         or 'broken pipe' in lower
     ):
         return (
-            'Contribution upload failed: connection was reset by the network or proxy '
+            'Contribution upload failed: connection was reset or aborted by the network or proxy '
             '(please try again)'
         )
     if isinstance(reason, TimeoutError) or 'timed out' in lower or 'timeout' in lower:
@@ -2553,6 +2613,46 @@ def _format_contrib_transport_error(exc: BaseException) -> str:
         return 'Contribution upload failed: connection refused by server or proxy'
     cleaned = ' '.join(_CONTRIB_SSL_LINE_RE.sub('', str(reason)).split())
     return f'Contribution upload failed: {cleaned or type(reason).__name__}'
+
+
+class _ContribHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault('blocksize', CONTRIB_STREAM_BLOCKSIZE)
+        super().__init__(*args, **kwargs)
+
+
+class _ContribHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault('blocksize', CONTRIB_STREAM_BLOCKSIZE)
+        super().__init__(*args, **kwargs)
+
+
+class _ContribHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_ContribHTTPConnection, req)
+
+
+class _ContribHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_ContribHTTPSConnection, req, context=self._context)
+
+
+def _open_contrib_request(
+    req: urllib.request.Request,
+    *,
+    timeout: float,
+    context: ssl.SSLContext,
+    bypass_proxy: bool = False,
+) -> Any:
+    """Open contribution request with 64 KiB streaming blocks and optional proxy bypass."""
+    if urllib.request.urlopen is not _DEFAULT_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout, context=context)
+    handlers: list[urllib.request.BaseHandler] = []
+    if bypass_proxy:
+        handlers.append(urllib.request.ProxyHandler({}))
+    handlers.extend((_ContribHTTPHandler(), _ContribHTTPSHandler(context=context)))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(req, timeout=timeout)
 
 
 class _ProgressFileReader:
@@ -2618,6 +2718,19 @@ class _ProgressFileReader:
         return chunk
 
 
+def _contrib_http_error(exc: urllib.error.HTTPError) -> ContribUploadError:
+    msg = f'Contribution upload failed (HTTP {exc.code})'
+    try:
+        err_payload = exc.read().decode('utf-8', errors='replace')
+        parsed = json.loads(err_payload)
+        if isinstance(parsed, dict) and parsed.get('error'):
+            msg = str(parsed['error'])
+    except (OSError, UnicodeDecodeError, ValueError):
+        pass
+    status = exc.code if 400 <= exc.code < 600 else 502
+    return ContribUploadError(msg, status=status)
+
+
 def upload_contrib_zip(
     zip_path: Path,
     *,
@@ -2628,9 +2741,10 @@ def upload_contrib_zip(
     timeout: float = CONTRIB_UPLOAD_TIMEOUT_SECONDS,
     max_retries: int = 2,
     retry_backoff: float = 0.6,
+    allow_direct_fallback: bool = True,
     on_progress: Callable[[int, int, str, int], None] | None = None,
 ) -> dict[str, Any]:
-    """Stream a built contribution ZIP via HTTPS POST with retry on transient TLS drops."""
+    """Stream a built contribution ZIP via HTTPS POST with retries and direct fallback."""
     url = (endpoint or active_contrib_endpoint()).strip()
     version = upload_meta.get('version') or _autodrum_version()
     headers = {
@@ -2655,53 +2769,85 @@ def upload_contrib_zip(
     ssl_context = ssl.create_default_context()
     raw_resp: bytes = b''
     total_attempts = max(0, int(max_retries)) + 1
+
+    def _send_once(attempt_num: int, *, bypass_proxy: bool) -> bytes:
+        if on_progress is not None:
+            on_progress(0, size_bytes, 'uploading', attempt_num)
+        with zip_path.open('rb') as fp:
+            body: Any = fp
+            if on_progress is not None:
+                body = _ProgressFileReader(
+                    fp,
+                    size_bytes,
+                    on_bytes=lambda n, a=attempt_num: on_progress(
+                        n, size_bytes, 'uploading', a
+                    ),
+                    on_eof=lambda a=attempt_num: on_progress(
+                        size_bytes, size_bytes, 'finalizing', a
+                    ),
+                )
+            req = urllib.request.Request(url, data=body, headers=headers, method='POST')
+            with _open_contrib_request(
+                req,
+                timeout=timeout,
+                context=ssl_context,
+                bypass_proxy=bypass_proxy,
+            ) as resp:
+                return resp.read()
+
+    has_proxy = bool(urllib.request.getproxies())
+    can_fallback = bool(
+        allow_direct_fallback
+        and has_proxy
+        and urllib.request.urlopen is _DEFAULT_URLOPEN
+    )
+    last_exc: BaseException | None = None
+    succeeded = False
     for attempt in range(total_attempts):
         try:
-            attempt_num = attempt + 1
-            if on_progress is not None:
-                on_progress(0, size_bytes, 'uploading', attempt_num)
-            with zip_path.open('rb') as fp:
-                body: Any = fp
-                if on_progress is not None:
-                    body = _ProgressFileReader(
-                        fp,
-                        size_bytes,
-                        on_bytes=lambda n, a=attempt_num: on_progress(
-                            n, size_bytes, 'uploading', a
-                        ),
-                        on_eof=lambda a=attempt_num: on_progress(
-                            size_bytes, size_bytes, 'finalizing', a
-                        ),
-                    )
-                req = urllib.request.Request(url, data=body, headers=headers, method='POST')
-                with urllib.request.urlopen(
-                    req,
-                    timeout=timeout,
-                    context=ssl_context,
-                ) as resp:
-                    raw_resp = resp.read()
+            raw_resp = _send_once(attempt + 1, bypass_proxy=False)
+            succeeded = True
             break
-        except urllib.error.HTTPError as exc:
+        except (
+            urllib.error.HTTPError,
+            urllib.error.URLError,
+            TimeoutError,
+            http.client.HTTPException,
+            OSError,
+        ) as exc:
+            last_exc = exc
             if _is_retryable_contrib_error(exc) and attempt + 1 < total_attempts:
                 if retry_backoff > 0:
                     time.sleep(retry_backoff * (attempt + 1))
                 continue
-            msg = f'Contribution upload failed (HTTP {exc.code})'
-            try:
-                err_payload = exc.read().decode('utf-8', errors='replace')
-                parsed = json.loads(err_payload)
-                if isinstance(parsed, dict) and parsed.get('error'):
-                    msg = str(parsed['error'])
-            except (OSError, UnicodeDecodeError, ValueError):
-                pass
-            status = exc.code if 400 <= exc.code < 600 else 502
-            raise ContribUploadError(msg, status=status) from exc
-        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
-            if _is_retryable_contrib_error(exc) and attempt + 1 < total_attempts:
-                if retry_backoff > 0:
-                    time.sleep(retry_backoff * (attempt + 1))
-                continue
-            raise ContribUploadError(_format_contrib_transport_error(exc), status=502) from exc
+            break
+
+    if (
+        not succeeded
+        and last_exc is not None
+        and can_fallback
+        and _is_proxy_fallback_error(last_exc)
+    ):
+        if retry_backoff > 0:
+            time.sleep(min(0.6, retry_backoff))
+        try:
+            raw_resp = _send_once(total_attempts + 1, bypass_proxy=True)
+            succeeded = True
+        except (
+            urllib.error.HTTPError,
+            urllib.error.URLError,
+            TimeoutError,
+            http.client.HTTPException,
+            OSError,
+        ) as exc:
+            last_exc = exc
+
+    if not succeeded and last_exc is not None:
+        if isinstance(last_exc, urllib.error.HTTPError):
+            raise _contrib_http_error(last_exc) from last_exc
+        raise ContribUploadError(
+            _format_contrib_transport_error(last_exc), status=502
+        ) from last_exc
 
     try:
         body = json.loads(raw_resp.decode('utf-8'))
@@ -2715,3 +2861,324 @@ def upload_contrib_zip(
         'received_at': str(body.get('received_at') or ''),
         'bytes': int(body.get('bytes') or size_bytes),
     }
+
+
+class ContribSpool:
+    """Durable local spool that persists hosted contributions immediately and syncs to R2."""
+
+    def __init__(
+        self,
+        root_dir: Path | str,
+        *,
+        uploader: Callable[..., dict[str, Any]] | None = None,
+        on_event: Callable[..., None] | None = None,
+        initial_backoff_seconds: float = 10.0,
+        max_backoff_seconds: float = 600.0,
+        upload_max_retries: int = 1,
+    ) -> None:
+        self.root_dir = Path(root_dir).expanduser().resolve()
+        self.pending_dir = self.root_dir / 'pending'
+        self.uploaded_dir = self.root_dir / 'uploaded'
+        self.failed_dir = self.root_dir / 'failed'
+        for d in (self.pending_dir, self.uploaded_dir, self.failed_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        self._uploader = uploader
+        self._on_event = on_event
+        self._initial_backoff = max(0.0, float(initial_backoff_seconds))
+        self._max_backoff = max(self._initial_backoff, float(max_backoff_seconds))
+        self._upload_max_retries = max(0, int(upload_max_retries))
+        self._drain_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._state_lock = threading.Lock()
+
+    def _emit(self, event: str, **fields: Any) -> None:
+        if self._on_event is not None:
+            try:
+                self._on_event(event, **fields)
+            except Exception:
+                pass
+
+    def _cleanup_stale_tmps(self) -> None:
+        for d in (self.pending_dir, self.uploaded_dir, self.failed_dir):
+            if not d.is_dir():
+                continue
+            for item in d.iterdir():
+                if item.name.startswith('.'):
+                    item.unlink(missing_ok=True)
+
+    def start(self) -> None:
+        with self._state_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._cleanup_stale_tmps()
+            self._wake.set()
+            thread = threading.Thread(
+                target=self._run,
+                name='autodrum-contrib-spool',
+                daemon=True,
+            )
+            self._thread = thread
+            thread.start()
+
+    def close(self, timeout: float = 5.0) -> None:
+        with self._state_lock:
+            thread = self._thread
+            self._stop.set()
+            self._wake.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        with self._state_lock:
+            if self._thread is thread and (thread is None or not thread.is_alive()):
+                self._thread = None
+
+    def pending_count(self) -> int:
+        if not self.pending_dir.is_dir():
+            return 0
+        return sum(1 for p in self.pending_dir.glob('*.json') if not p.name.startswith('.'))
+
+    def enqueue(
+        self,
+        src_zip: Path,
+        *,
+        size_bytes: int,
+        sha256_hex: str,
+        upload_meta: dict[str, str],
+    ) -> dict[str, Any]:
+        """Atomically persist `src_zip` + metadata into `pending/` and wake the sync worker."""
+        self.pending_dir.mkdir(parents=True, exist_ok=True)
+        spool_id = str(uuid.uuid4())
+        created_at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+        stem = f"{stamp}_{spool_id.replace('-', '')[:12]}"
+        zip_name = f'{stem}.zip'
+        final_zip = self.pending_dir / zip_name
+        tmp_zip = self.pending_dir / f'.{stem}-{threading.get_ident()}.zip.tmp'
+        try:
+            # Copy explicitly (instead of os.replace) so TEMP on C: -> spool on E: works.
+            shutil.copyfile(src_zip, tmp_zip)
+            os.replace(tmp_zip, final_zip)
+        except Exception:
+            tmp_zip.unlink(missing_ok=True)
+            raise
+
+        sidecar = {
+            'spool_id': spool_id,
+            'created_at': created_at,
+            'zip_name': zip_name,
+            'size_bytes': int(size_bytes),
+            'sha256_hex': str(sha256_hex),
+            'upload_meta': dict(upload_meta),
+            'attempts': 0,
+            'next_attempt_at': 0.0,
+            'last_error': None,
+        }
+        try:
+            atomic_write_json(self.pending_dir / f'{stem}.json', sidecar)
+        except Exception:
+            final_zip.unlink(missing_ok=True)
+            raise
+
+        self._wake.set()
+        return {
+            'id': spool_id,
+            'received_at': created_at,
+            'bytes': int(size_bytes),
+            'queued': True,
+        }
+
+    def _move_to_failed(
+        self,
+        meta_path: Path,
+        zip_path: Path | None,
+        sidecar: dict[str, Any],
+        *,
+        error: str,
+        status: int | None = None,
+    ) -> None:
+        self.failed_dir.mkdir(parents=True, exist_ok=True)
+        failed_doc = {
+            **sidecar,
+            'last_error': error,
+            'failed_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        }
+        if status is not None:
+            failed_doc['status'] = int(status)
+        atomic_write_json(self.failed_dir / meta_path.name, failed_doc)
+        if zip_path is not None and zip_path.is_file():
+            dst_zip = self.failed_dir / zip_path.name
+            try:
+                os.replace(zip_path, dst_zip)
+            except OSError:
+                shutil.copyfile(zip_path, dst_zip)
+                zip_path.unlink(missing_ok=True)
+        meta_path.unlink(missing_ok=True)
+
+    def drain_once(self, *, now: float | None = None) -> float | None:
+        """Process ready items in `pending/` once; return seconds until next scheduled retry."""
+        with self._drain_lock:
+            if not self.pending_dir.is_dir():
+                return None
+            min_wait: float | None = None
+            meta_files = sorted(
+                p for p in self.pending_dir.glob('*.json') if not p.name.startswith('.')
+            )
+            uploader = self._uploader or upload_contrib_zip
+            for meta_path in meta_files:
+                if self._stop.is_set():
+                    break
+                if not meta_path.is_file():
+                    continue
+                cur_now = time.time() if now is None else float(now)
+                try:
+                    sidecar = _read_json(meta_path)
+                    if not isinstance(sidecar, dict):
+                        raise ValueError('corrupt spool sidecar JSON')
+                except Exception as exc:
+                    self._move_to_failed(
+                        meta_path,
+                        None,
+                        {'spool_id': meta_path.stem},
+                        error=str(exc),
+                    )
+                    self._emit('contrib_spool.failed', id=meta_path.stem[:8], reason='corrupt_meta')
+                    continue
+
+                spool_id = str(sidecar.get('spool_id') or meta_path.stem)
+                next_at = float(sidecar.get('next_attempt_at') or 0.0)
+                if next_at > cur_now:
+                    rem = next_at - cur_now
+                    min_wait = rem if min_wait is None else min(min_wait, rem)
+                    continue
+
+                zip_name = str(sidecar.get('zip_name') or f'{meta_path.stem}.zip')
+                zip_path = self.pending_dir / zip_name
+                if not zip_path.is_file():
+                    self._move_to_failed(
+                        meta_path,
+                        None,
+                        sidecar,
+                        error='missing pending zip payload',
+                    )
+                    self._emit('contrib_spool.missing_zip', id=spool_id[:8])
+                    continue
+
+                size_bytes = int(sidecar.get('size_bytes') or zip_path.stat().st_size)
+                sha256_hex = str(sidecar.get('sha256_hex') or '')
+                if not sha256_hex:
+                    sha256_hex = file_sha256(zip_path)
+                upload_meta = dict(sidecar.get('upload_meta') or {})
+                attempts = int(sidecar.get('attempts') or 0) + 1
+
+                try:
+                    receipt = uploader(
+                        zip_path,
+                        size_bytes=size_bytes,
+                        sha256_hex=sha256_hex,
+                        upload_meta=upload_meta,
+                        max_retries=self._upload_max_retries,
+                    )
+                except ContribUploadError as exc:
+                    err_text = str(exc)
+                    if 400 <= exc.status < 500 and exc.status != 429:
+                        self._move_to_failed(
+                            meta_path,
+                            zip_path,
+                            {**sidecar, 'attempts': attempts},
+                            error=err_text,
+                            status=exc.status,
+                        )
+                        self._emit(
+                            'contrib_spool.failed',
+                            id=spool_id[:8],
+                            status=exc.status,
+                            attempts=attempts,
+                            error=err_text,
+                        )
+                        continue
+                    retry_now = time.time() if now is None else float(now)
+                    delay = min(
+                        self._max_backoff,
+                        self._initial_backoff * (2 ** min(attempts - 1, 6)),
+                    )
+                    updated = {
+                        **sidecar,
+                        'attempts': attempts,
+                        'next_attempt_at': retry_now + delay,
+                        'last_error': err_text,
+                    }
+                    atomic_write_json(meta_path, updated)
+                    min_wait = delay if min_wait is None else min(min_wait, delay)
+                    self._emit(
+                        'contrib_spool.retry',
+                        id=spool_id[:8],
+                        status=exc.status,
+                        attempts=attempts,
+                        retry_in=f'{delay:.0f}s',
+                        error=err_text,
+                    )
+                    continue
+                except Exception as exc:
+                    err_text = str(exc).strip() or type(exc).__name__
+                    retry_now = time.time() if now is None else float(now)
+                    delay = min(
+                        self._max_backoff,
+                        self._initial_backoff * (2 ** min(attempts - 1, 6)),
+                    )
+                    updated = {
+                        **sidecar,
+                        'attempts': attempts,
+                        'next_attempt_at': retry_now + delay,
+                        'last_error': err_text,
+                    }
+                    atomic_write_json(meta_path, updated)
+                    min_wait = delay if min_wait is None else min(min_wait, delay)
+                    self._emit(
+                        'contrib_spool.retry',
+                        id=spool_id[:8],
+                        attempts=attempts,
+                        retry_in=f'{delay:.0f}s',
+                        error=err_text,
+                    )
+                    continue
+
+                self.uploaded_dir.mkdir(parents=True, exist_ok=True)
+                receipt_doc = {
+                    'spool_id': spool_id,
+                    'remote_id': str(receipt.get('id') or ''),
+                    'received_at': str(receipt.get('received_at') or ''),
+                    'uploaded_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    'size_bytes': int(receipt.get('bytes') or size_bytes),
+                    'sha256_hex': sha256_hex,
+                    'title': upload_meta.get('title') or '',
+                    'contributor': upload_meta.get('contributor') or '',
+                    'all_bars_verified': upload_meta.get('all_bars_verified') == 'true',
+                    'attempts': attempts,
+                }
+                atomic_write_json(self.uploaded_dir / meta_path.name, receipt_doc)
+                zip_path.unlink(missing_ok=True)
+                meta_path.unlink(missing_ok=True)
+                self._emit(
+                    'contrib_spool.uploaded',
+                    id=spool_id[:8],
+                    remote_id=str(receipt_doc['remote_id'])[:8],
+                    bytes=receipt_doc['size_bytes'],
+                    attempts=attempts,
+                )
+            return min_wait
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self._wake.clear()
+            next_wait: float | None = None
+            try:
+                next_wait = self.drain_once()
+            except Exception as exc:
+                self._emit('contrib_spool.worker_error', error=str(exc))
+                next_wait = max(self._initial_backoff, 10.0)
+            if self._stop.is_set():
+                break
+            timeout = min(next_wait, 30.0) if next_wait is not None else 60.0
+            self._wake.wait(timeout=max(0.05, timeout))

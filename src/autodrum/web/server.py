@@ -33,6 +33,7 @@ from ..pipeline import MUSESCORE_FORMATS, STAGES, WARMUP_STEPS, Pipeline, RunOpt
 from . import fetch
 from .fetch import AUDIO_EXTENSIONS, FetchError
 from .revise import (
+    ContribSpool,
     ContribUploadError,
     _load_active_revision,
     _read_json,
@@ -552,6 +553,7 @@ class App:
         event_log: Callable[[str], None] | None = None,
         donate_dir: Path | str | None = None,
         revise_dir: Path | str | None = None,
+        contrib_dir: Path | str | None = None,
     ) -> None:
         from scorecraft import find_musescore
 
@@ -631,6 +633,14 @@ class App:
         self._donate_assets: dict[str, tuple[bytes, str]] = (
             _load_donate_assets(self._donate_dir) if hosted else {}
         )
+        if hosted and contrib_dir is not None and not offline:
+            self._contrib_dir: Path | None = Path(contrib_dir).expanduser().resolve()
+            self._contrib_spool: ContribSpool | None = ContribSpool(
+                self._contrib_dir, on_event=self.log_event
+            )
+        else:
+            self._contrib_dir = None
+            self._contrib_spool = None
         if self._persistent_revise_dir:
             self._restore_persisted_jobs()
 
@@ -713,6 +723,8 @@ class App:
             roots.append(self._hosted_out_root)
         if self._donate_dir is not None:
             roots.append(self._donate_dir)
+        if self._contrib_dir is not None:
+            roots.append(self._contrib_dir)
         return redact_local_paths(text, extra_roots=roots)
 
     def public_error(self, exc: BaseException, *, fallback: str = 'internal error') -> str:
@@ -1554,6 +1566,8 @@ class App:
     # Worker ------------------------------------------------------------------------------------
 
     def start(self) -> None:
+        if self._contrib_spool is not None:
+            self._contrib_spool.start()
         threading.Thread(target=self._work, name='autodrum-worker', daemon=True).start()
         threading.Thread(
             target=self._download_work, name='autodrum-downloader', daemon=True
@@ -1561,6 +1575,8 @@ class App:
 
     def close(self) -> None:
         self._closed = True
+        if self._contrib_spool is not None:
+            self._contrib_spool.close()
         if self.hosted:
             self.log_event('server.stop')
         shutil.rmtree(self.upload_dir, ignore_errors=True)
@@ -3003,34 +3019,51 @@ class Handler(BaseHTTPRequestHandler):
                         contributor=contributor,
                         all_bars_verified=all_bars_verified,
                     )
-                _send_sse(
-                    {
-                        'type': 'progress',
-                        'phase': 'uploading',
-                        'sent_bytes': 0,
-                        'total_bytes': size_bytes,
-                        'attempt': 1,
-                    }
-                )
-
-                def _on_progress(sent: int, total: int, phase: str, attempt: int) -> None:
+                if self.app._contrib_spool is not None:
+                    submission = self.app._contrib_spool.enqueue(
+                        tmp_zip,
+                        size_bytes=size_bytes,
+                        sha256_hex=sha256_hex,
+                        upload_meta=upload_meta,
+                    )
                     _send_sse(
                         {
                             'type': 'progress',
-                            'phase': phase,
-                            'sent_bytes': int(sent),
-                            'total_bytes': int(total),
-                            'attempt': int(attempt),
+                            'phase': 'finalizing',
+                            'sent_bytes': size_bytes,
+                            'total_bytes': size_bytes,
+                            'attempt': 1,
+                        }
+                    )
+                else:
+                    _send_sse(
+                        {
+                            'type': 'progress',
+                            'phase': 'uploading',
+                            'sent_bytes': 0,
+                            'total_bytes': size_bytes,
+                            'attempt': 1,
                         }
                     )
 
-                submission = upload_contrib_zip(
-                    tmp_zip,
-                    size_bytes=size_bytes,
-                    sha256_hex=sha256_hex,
-                    upload_meta=upload_meta,
-                    on_progress=_on_progress if want_stream else None,
-                )
+                    def _on_progress(sent: int, total: int, phase: str, attempt: int) -> None:
+                        _send_sse(
+                            {
+                                'type': 'progress',
+                                'phase': phase,
+                                'sent_bytes': int(sent),
+                                'total_bytes': int(total),
+                                'attempt': int(attempt),
+                            }
+                        )
+
+                    submission = upload_contrib_zip(
+                        tmp_zip,
+                        size_bytes=size_bytes,
+                        sha256_hex=sha256_hex,
+                        upload_meta=upload_meta,
+                        on_progress=_on_progress if want_stream else None,
+                    )
         except (FetchError, ValueError) as exc:
             _send_error(int(HTTPStatus.BAD_REQUEST), str(exc))
             return
@@ -3083,8 +3116,9 @@ class Handler(BaseHTTPRequestHandler):
             id=_short_id(submission['id']),
             bytes=size_bytes,
             verified=all_bars_verified,
+            spooled=True if submission.get('queued') else None,
         )
-        result_payload = {
+        result_payload: dict[str, Any] = {
             'id': submission['id'],
             'received_at': submission['received_at'],
             'size_bytes': size_bytes,
@@ -3092,6 +3126,8 @@ class Handler(BaseHTTPRequestHandler):
             'all_bars_verified': all_bars_verified,
             'revision': rev,
         }
+        if submission.get('queued'):
+            result_payload['queued'] = True
         if want_stream:
             _send_sse({'type': 'done', 'result': result_payload})
         else:

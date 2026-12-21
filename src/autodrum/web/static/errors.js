@@ -2,7 +2,7 @@
 
 (function initAutoDrumErrors(root) {
   const CJK_RE = /[\u4e00-\u9fff]/;
-  const RAW_TECH_RE = /(\[SSL:|_ssl\.c|Traceback|TypeError:|NetworkError|Failed to fetch|Load failed|\b[A-Za-z]+Error:)/i;
+  const RAW_TECH_RE = /(\[SSL:|_ssl\.c|\[(?:Win)?Error\s+\d+\]|\[Errno\s+\d+\]|Traceback|TypeError:|NetworkError|Failed to fetch|Load failed|\b[A-Za-z]+Error:)/i;
   const SSL_LINE_RE = /\s*\(_ssl\.c:\d+\)/g;
 
   const CONTEXT_LABELS = {
@@ -235,14 +235,23 @@
 
     if (
       lower.includes('connection was reset')
+      || lower.includes('connection was aborted')
       || lower.includes('connectionreseterror')
+      || lower.includes('connectionabortederror')
+      || lower.includes('errno 10053')
+      || lower.includes('errno 10054')
+      || lower.includes('winerror 10053')
+      || lower.includes('winerror 10054')
+      || lower.includes('software in your host machine')
+      || lower.includes('你的主机中的软件中止')
+      || lower.includes('远程主机强迫关闭')
       || lower.includes('broken pipe')
       || lower.includes('brokenpipeerror')
     ) {
       return isContrib
         ? (lang === 'zh'
-          ? '贡献包上传失败：网络连接被远端或代理重置（请检查网络/代理稳定性后重试）'
-          : 'Contribution upload failed: connection was reset by remote server or proxy (please retry)')
+          ? '贡献包上传失败：网络连接在传输途中被本地/代理或远端中断（请检查网络/代理稳定性后重试）'
+          : 'Contribution upload failed: connection was reset or aborted by the network or proxy (please retry)')
         : (lang === 'zh'
           ? '网络连接被重置或中断，请检查网络或代理后重试'
           : 'Network connection was reset or interrupted; check your network/proxy and try again');
