@@ -167,6 +167,19 @@ input[type=radio], input[type=checkbox] { accent-color: var(--text); margin: 0; 
 .note.error, .error-text { color: var(--error); line-height: 1.45; overflow-wrap: anywhere; }
 
 .job { padding: 16px 0 18px; border-bottom: 1px solid var(--rule); }
+.jobs-bar {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 0 8px;
+  color: var(--muted);
+  font-size: 13px;
+  border-bottom: 1px solid var(--rule);
+  font-variant-numeric: tabular-nums;
+}
+.jobs-bar button.plain { color: var(--muted); }
+.jobs-bar button.plain:hover { color: var(--error); }
 .job-head { display: flex; align-items: baseline; gap: 14px; }
 .job-name { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .job-state, .job-time { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
@@ -195,8 +208,10 @@ input[type=radio], input[type=checkbox] { accent-color: var(--text); margin: 0; 
 .stage-info .fact { white-space: nowrap; }
 .stage[data-state=error] .stage-info { color: var(--error); }
 
-.job-foot { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 10px; color: var(--muted); font-size: 13px; }
+.job-foot { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-top: 10px; color: var(--muted); font-size: 13px; }
 .job-foot .path { font-family: var(--mono); overflow-wrap: anywhere; }
+.job-foot .job-remove { margin-left: auto; color: var(--muted); }
+.job-foot .job-remove:hover { color: var(--error); }
 a.plain-link {
   color: inherit;
   text-decoration: underline;

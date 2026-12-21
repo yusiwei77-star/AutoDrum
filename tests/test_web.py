@@ -4910,3 +4910,214 @@ def test_contrib_zip_supports_reextract_rebar_and_raw_onsets(tmp_path: Path) -> 
     assert by_id['h-1-0-1']['grid_time_seconds'] == pytest.approx(2.0, abs=1e-4)
 
 
+def test_local_revise_persistence_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scorecraft.engraver as engraver
+    import scorecraft.render as render_mod
+    from autodrum.pipeline import WARMUP_STEPS
+    from scorecraft.types import RenderReport
+
+    def fake_render(musicxml: Path, output_dir: Path, **kwargs: Any) -> RenderReport:
+        out_dir = Path(output_dir)
+        stem = Path(musicxml).stem
+        formats = tuple(kwargs.get('formats') or ())
+        outputs: dict[str, str] = {}
+        pages: dict[str, tuple[str, ...]] = {}
+        if 'mscz' in formats:
+            mscz = out_dir / f'{stem}.mscz'
+            mscz.write_bytes(b'fake-mscz')
+            outputs['mscz'] = str(mscz)
+        if 'svg' in formats:
+            svg1 = out_dir / f'{stem}-1.svg'
+            svg1.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" '
+                'viewBox="0 0 9921.26 14031.5"><g id="score"/></svg>',
+                encoding='utf-8',
+            )
+            mpos = out_dir / f'{stem}.mpos'
+            mpos.write_text(
+                '<score><elements>'
+                '<element id="0" x="13000" y="25000" sx="30000" sy="3600" page="0"/>'
+                '</elements><events>'
+                '<event elid="0" position="0"/>'
+                '</events></score>',
+                encoding='utf-8',
+            )
+            spos = out_dir / f'{stem}.spos'
+            spos.write_text(
+                '<score><elements>'
+                '<element id="0" x="18000" y="25000" sx="0" sy="3600" page="0"/>'
+                '</elements><events>'
+                '<event elid="0" position="0"/>'
+                '</events></score>',
+                encoding='utf-8',
+            )
+            outputs['mpos'] = str(mpos)
+            outputs['spos'] = str(spos)
+            pages['svg'] = (str(svg1),)
+        return RenderReport(available=True, outputs=outputs, pages=pages)
+
+    monkeypatch.setattr(engraver, 'render_with_musescore', fake_render)
+    monkeypatch.setattr(render_mod, 'render_with_musescore', fake_render)
+
+    revise_dir = tmp_path / 'persistent-revisions'
+    out_dir = tmp_path / 'scores'
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Start App #1 with persistent revise_dir, run one song, edit and re-engrave
+    app1 = App(
+        lambda: _tiny_pipeline(tmp_path, monkeypatch),
+        out_dir,
+        offline=True,
+        revise_dir=revise_dir,
+    )
+    server1 = make_server(app1, '127.0.0.1', 0)
+    threading.Thread(target=server1.serve_forever, daemon=True).start()
+    app1.start()
+    try:
+        port1 = server1.server_port
+        wait_for(port1, lambda s: s['warmup']['state'] == 'ready')
+        st, first = upload(
+            port1,
+            app1.token,
+            'persist_one.wav',
+            out_dir,
+            purposes='edit',
+            title='Persist Song',
+            byline='Tester',
+            data=b'wav-1',
+        )
+        assert st == 201
+        job1_id = first['id']
+        state1 = wait_for(
+            port1,
+            lambda s: len(s['jobs']) == 1 and s['jobs'][0]['status'] == 'done',
+        )
+        assert state1['jobs'][0]['cache_bytes'] > 0
+
+        # Modify first bar event at an unoccupied tick and re-engrave
+        st_get, rev_state = call(port1, 'GET', f'/api/revise/{job1_id}')
+        assert st_get == 200
+        bars = rev_state['bars']
+        used_ticks = {e['bar_tick'] for e in bars[0]['events']}
+        free_tick = next(tk for tk in range(0, 1920, 120) if tk not in used_ticks)
+        bars[0]['events'] = [
+            *bars[0]['events'],
+            {'id': 'h-persist-1', 'bar_tick': free_tick, 'labels': ['snare'], 'flam': False},
+        ]
+        st_draft, draft_res = post_json(
+            port1,
+            app1.token,
+            f'/api/revise/{job1_id}/draft',
+            {'bars': bars, 'title': 'Persist Song Edited'},
+        )
+        assert st_draft == 200 and draft_res['diff']['added'] == 1
+        st_eng, eng_res = post_json(
+            port1,
+            app1.token,
+            f'/api/revise/{job1_id}/engrave',
+            {'purposes': ['edit']},
+        )
+        assert st_eng == 200 and eng_res['revision']['exported_score'] is True
+        assert (revise_dir / job1_id / 'job_meta.json').is_file()
+        assert (revise_dir / job1_id / 'drums.flac').is_file()
+        assert (revise_dir / job1_id / 'beat_evidence.npz').is_file()
+    finally:
+        server1.shutdown()
+        server1.server_close()
+        app1.close()
+
+    # Persistent directory and exported score must survive app1.close()
+    assert (revise_dir / job1_id / 'raw_prediction.json').is_file()
+    exported_musicxml = out_dir / 'Persist Song.musicxml'
+    assert exported_musicxml.is_file()
+
+    # Add a corrupt directory to ensure startup skips unreadable caches cleanly
+    corrupt_dir = revise_dir / 'corrupt_entry'
+    corrupt_dir.mkdir(parents=True, exist_ok=True)
+    (corrupt_dir / 'raw_prediction.json').write_text('{not-valid-json', encoding='utf-8')
+
+    # 2. Start App #2 against the SAME revise_dir and verify auto-restore before warmup completes
+    app2 = App(
+        lambda: _tiny_pipeline(tmp_path, monkeypatch),
+        out_dir,
+        offline=True,
+        revise_dir=revise_dir,
+    )
+    assert app2.warmup['state'] == 'loading'
+    assert app2.warmup['total'] == len(WARMUP_STEPS)
+    server2 = make_server(app2, '127.0.0.1', 0)
+    threading.Thread(target=server2.serve_forever, daemon=True).start()
+    try:
+        port2 = server2.server_port
+        st_s2, state_before_start = call(port2, 'GET', '/api/state')
+        assert st_s2 == 200
+        assert state_before_start['warmup']['state'] == 'loading'
+        assert len(state_before_start['jobs']) == 1
+        restored = state_before_start['jobs'][0]
+        assert restored['id'] == job1_id
+        assert restored['status'] == 'done'
+        assert restored['out_dir'] == str(out_dir.resolve())
+        assert restored['cache_bytes'] > 0
+        assert restored['revision']['revisable'] is True
+        assert restored['revision']['added'] == 1
+        assert restored['revision']['meta_changed'] is True
+        assert restored['revision']['exported_score'] is True
+        assert len(restored['revision']['history']) == 1
+        assert restored['stages']['DrumUNet']['state'] == 'done'
+
+        # Verify restored /api/revise/<id> and /api/reveal work immediately
+        st_rev2, rev2 = call(port2, 'GET', f'/api/revise/{job1_id}')
+        assert st_rev2 == 200
+        assert rev2['diff']['added'] == 1
+        assert rev2['title'] == 'Persist Song Edited'
+        revealed: list[Path] = []
+        monkeypatch.setattr(server_mod, 'reveal', revealed.append)
+        st_reveal, _ = post_json(port2, app2.token, '/api/reveal', {'path': str(exported_musicxml)})
+        assert st_reveal == 200 and revealed == [exported_musicxml.resolve()]
+
+        # Start App #2 models now, transcribe a second song, then test single & bulk cleanup
+        app2.start()
+        wait_for(port2, lambda s: s['warmup']['state'] == 'ready')
+        st2, second = upload(
+            port2,
+            app2.token,
+            'persist_two.wav',
+            out_dir,
+            purposes='edit',
+            title='Second Song',
+            data=b'wav-2',
+        )
+        assert st2 == 201
+        job2_id = second['id']
+        wait_for(
+            port2,
+            lambda s: len(s['jobs']) == 2 and all(j['status'] == 'done' for j in s['jobs']),
+        )
+        second_musicxml = out_dir / 'Second Song.musicxml'
+        assert second_musicxml.is_file()
+
+        # Single-card DELETE removes job + disk cache while preserving exported score files
+        st_del, _ = call(port2, 'DELETE', f'/api/jobs/{job1_id}', headers={'X-Token': app2.token})
+        assert st_del == 200
+        assert not (revise_dir / job1_id).exists()
+        assert exported_musicxml.is_file()
+        st_after_del, after_del = call(port2, 'GET', '/api/state')
+        assert st_after_del == 200 and [j['id'] for j in after_del['jobs']] == [job2_id]
+
+        # Clear history deletes remaining finished job + cache dir while keeping exported scores
+        st_clr, clr_res = post_json(port2, app2.token, '/api/jobs/clear', {})
+        assert st_clr == 200
+        assert clr_res['removed'] == 1 and clr_res['freed_bytes'] > 0
+        assert not (revise_dir / job2_id).exists()
+        assert second_musicxml.is_file()
+        st_after_clr, after_clr = call(port2, 'GET', '/api/state')
+        assert st_after_clr == 200 and after_clr['jobs'] == []
+    finally:
+        server2.shutdown()
+        server2.server_close()
+        app2.close()
+
+
+

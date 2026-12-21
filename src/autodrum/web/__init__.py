@@ -10,7 +10,7 @@ from pathlib import Path
 from drumunet.infer import VALID_PRECISIONS
 
 from ..pipeline import Pipeline
-from .server import App, make_server
+from .server import App, default_revise_cache, make_server
 
 
 def _default_output_dir() -> Path:
@@ -172,6 +172,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         allowed_hosts=allowed_hosts,
         log_file=log_file,
         donate_dir=donate_dir,
+        revise_dir=None if args.hosted else default_revise_cache(),
     )
     server = make_server(app, host, args.port)
     shown_host = '127.0.0.1' if host in ('0.0.0.0', '::') else host

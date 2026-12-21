@@ -14,6 +14,8 @@
       upload: '提交任务失败',
       load: '加载修订页失败',
       reveal: '打开文件夹失败',
+      remove: '移除记录失败',
+      clear: '清空历史失败',
       warmup: '模型加载失败',
       job: '处理失败',
       AudioPrep: '音频预处理失败',
@@ -30,6 +32,8 @@
       upload: 'Submission failed',
       load: 'Failed to load revision',
       reveal: 'Could not open folder',
+      remove: 'Failed to remove entry',
+      clear: 'Failed to clear history',
       warmup: 'Failed to load models',
       job: 'Processing failed',
       AudioPrep: 'Audio preparation failed',
@@ -395,10 +399,14 @@
         : 'Audio track is not cached, so playback is unavailable';
     }
 
-    if (lower.includes('only waiting songs can be removed')) {
+    if (
+      lower.includes('only waiting songs can be removed')
+      || lower.includes('running songs cannot be removed')
+      || lower.includes('cannot remove a running')
+    ) {
       return lang === 'zh'
-        ? '该歌曲已开始处理或已完成，仅“等待”状态的任务可移除'
-        : 'Only queued songs can be removed once processing has started';
+        ? '该歌曲正在下载或处理中，请等待完成后再移除'
+        : 'Cannot remove a song while it is downloading or running';
     }
 
     // 5. File / audio / URL validation errors

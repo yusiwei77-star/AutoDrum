@@ -62,6 +62,7 @@ STATIC_TYPES = {
 _RANGE_RE = re.compile(r'^bytes=(\d*)-(\d*)$')
 _UNSET: Any = object()
 MAX_CACHED_JOBS = 20
+JOB_META_FILENAME = 'job_meta.json'
 _UNSAFE_NAME_CHARS = str.maketrans({c: '_' for c in '<>:"/\\|?*'})
 SESSION_COOKIE = 'autodrum_sid'
 DEFAULT_HOSTED_MAX_UPLOAD_BYTES = 30 * 1024 * 1024
@@ -337,11 +338,104 @@ def _default_revision() -> dict[str, Any]:
         'deleted': 0,
         'layout_changed': False,
         'layout_approved': False,
+        'meta_changed': False,
         'updated_at': None,
         'exported_score': False,
         'exported_contrib': False,
         'latest_contrib_id': None,
         'history': [],
+    }
+
+
+def default_revise_cache() -> Path:
+    """Return the platform-appropriate persistent local revision cache directory."""
+    env_cache = os.environ.get('AUTODRUM_REVISE_CACHE', '').strip()
+    if env_cache:
+        return Path(env_cache).expanduser().resolve()
+    if sys.platform == 'win32':
+        local_app_data = os.environ.get('LOCALAPPDATA')
+        if local_app_data:
+            return Path(local_app_data).expanduser() / 'AutoDrum' / 'revisions'
+        return Path.home() / '.cache' / 'autodrum' / 'revisions'
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library' / 'Caches' / 'AutoDrum' / 'revisions'
+    xdg_cache = os.environ.get('XDG_CACHE_HOME')
+    if xdg_cache:
+        return Path(xdg_cache).expanduser() / 'autodrum' / 'revisions'
+    return Path.home() / '.cache' / 'autodrum' / 'revisions'
+
+
+def _dir_size_bytes(path: Path | None) -> int:
+    """Return total byte size of all files under `path`, ignoring transient OS errors."""
+    if path is None or not path.is_dir():
+        return 0
+    total = 0
+    try:
+        for entry in path.rglob('*'):
+            try:
+                if entry.is_file():
+                    total += entry.stat().st_size
+            except OSError:
+                continue
+    except OSError:
+        return total
+    return total
+
+
+def _stages_from_raw_doc(
+    raw_doc: dict[str, Any], files: Sequence[str] = ()
+) -> dict[str, dict[str, Any]]:
+    """Build fallback stage metadata from `raw_prediction.json` if `job_meta.json` lacks it."""
+    rmeta = raw_doc.get('revision_meta') or {}
+    bars = raw_doc.get('bars') or ()
+    events = raw_doc.get('events') or ()
+    quant = raw_doc.get('quantized') or {}
+    q_bars = quant.get('score_bars')
+    diag = quant.get('diagnostics') or {}
+
+    dur = rmeta.get('duration_seconds')
+    audio_info = {'duration': float(dur)} if isinstance(dur, (int, float)) else {}
+
+    bpm = rmeta.get('bpm') or raw_doc.get('bpm')
+    num = rmeta.get('numerator')
+    den = rmeta.get('denominator')
+    meter = raw_doc.get('meter')
+    if (num is None or den is None) and isinstance(meter, list) and len(meter) >= 2:
+        num, den = meter[0], meter[1]
+    if isinstance(bpm, (int, float)) and isinstance(num, int) and isinstance(den, int):
+        bar_info: dict[str, Any] = {
+            'meter': [int(num), int(den)],
+            'bpm': float(bpm),
+            'bars': len(q_bars) if isinstance(q_bars, list) else len(bars),
+        }
+    else:
+        bar_info = {}
+
+    if isinstance(q_bars, list):
+        notes_count = sum(
+            len(bar.get('events') or ())
+            for bar in q_bars
+            if isinstance(bar, dict)
+        )
+    else:
+        notes_count = len(events)
+    quant_info: dict[str, Any] = {'notes': notes_count}
+    raw_swing = diag.get('swing')
+    if isinstance(raw_swing, dict):
+        if raw_swing.get('mode') is not None:
+            quant_info['swing'] = raw_swing['mode']
+        if raw_swing.get('swing8_feel_ratio') is not None:
+            quant_info['swing8'] = raw_swing['swing8_feel_ratio']
+    elif raw_swing is not None:
+        quant_info['swing'] = raw_swing
+
+    file_names = [Path(fp).name for fp in files]
+    return {
+        'AudioPrep': {'state': 'done', 'info': audio_info},
+        'BarDecoder': {'state': 'done', 'info': bar_info},
+        'DrumUNet': {'state': 'done', 'info': {'hits': len(events)}},
+        'RhythmQuant': {'state': 'done', 'info': quant_info},
+        'ScoreCraft': {'state': 'done', 'info': {'files': file_names}},
     }
 
 
@@ -371,6 +465,7 @@ class Job:
     error: str | None = None
     warning: str | None = None
     cache_dir: Path | None = None
+    cache_bytes: int = 0
     revision: dict[str, Any] = field(default_factory=_default_revision)
 
     def public(self, *, hosted: bool = False) -> dict[str, Any]:
@@ -421,6 +516,7 @@ class Job:
             'files': public_files,
             'error': self.error,
             'warning': self.warning,
+            'cache_bytes': 0 if hosted else self.cache_bytes,
             'revision': {
                 **self.revision,
                 'history': history,
@@ -455,6 +551,7 @@ class App:
         log_file: Path | str | None = None,
         event_log: Callable[[str], None] | None = None,
         donate_dir: Path | str | None = None,
+        revise_dir: Path | str | None = None,
     ) -> None:
         from scorecraft import find_musescore
 
@@ -491,7 +588,13 @@ class App:
         )
         self.token = secrets.token_urlsafe(18)
         self.upload_dir = Path(tempfile.mkdtemp(prefix='autodrum-uploads-'))
-        self.revise_dir = Path(tempfile.mkdtemp(prefix='autodrum-revise-'))
+        if revise_dir is not None and not hosted:
+            self.revise_dir = Path(revise_dir).expanduser().resolve()
+            self.revise_dir.mkdir(parents=True, exist_ok=True)
+            self._persistent_revise_dir = True
+        else:
+            self.revise_dir = Path(tempfile.mkdtemp(prefix='autodrum-revise-'))
+            self._persistent_revise_dir = False
         self._hosted_out_root = (
             Path(tempfile.mkdtemp(prefix='autodrum-hosted-out-')) if hosted else None
         )
@@ -528,6 +631,8 @@ class App:
         self._donate_assets: dict[str, tuple[bytes, str]] = (
             _load_donate_assets(self._donate_dir) if hosted else {}
         )
+        if self._persistent_revise_dir:
+            self._restore_persisted_jobs()
 
     def log_event(self, event: str, **fields: Any) -> None:
         """Emit one compact key=value line for `--hosted` traffic without holding `_lock`."""
@@ -897,23 +1002,343 @@ class App:
             n += 1
         return f'{base}-{n}'
 
+    def _is_managed_cache_dir(self, path: Path | None) -> bool:
+        if path is None:
+            return False
+        try:
+            return path.resolve().parent == self.revise_dir.resolve()
+        except OSError:
+            return False
+
+    def _discard_unreferenced_written_locked(self, candidate_files: Sequence[str]) -> None:
+        if not candidate_files:
+            return
+        still_used = {
+            Path(p).resolve()
+            for j in self.jobs.values()
+            if j.status != 'removed'
+            for p in j.files
+        }
+        for fp in candidate_files:
+            resolved = Path(fp).resolve()
+            if resolved not in still_used:
+                self.written.discard(resolved)
+
+    def _save_job_meta(self, job: Job) -> None:
+        if self.hosted:
+            return
+        with self._lock:
+            cache_dir = job.cache_dir
+            if (
+                job.status == 'removed'
+                or cache_dir is None
+                or not cache_dir.is_dir()
+                or not self._is_managed_cache_dir(cache_dir)
+            ):
+                return
+            revise_lock = self._revise_locks.get(job.id)
+            meta = {
+                'version': 1,
+                'id': job.id,
+                'name': job.name,
+                'filename': job.filename,
+                'kind': job.kind,
+                'purposes': list(job.purposes),
+                'out_dir': str(job.out_dir),
+                'title': job.title,
+                'byline': job.byline,
+                'source_url': job.source_url,
+                'created': job.created,
+                'started': job.started,
+                'finished': job.finished,
+                'files': list(job.files),
+                'warning': job.warning,
+                'stages': job.stages,
+                'revision': {
+                    'exported_score': bool(job.revision.get('exported_score', False)),
+                    'exported_contrib': bool(job.revision.get('exported_contrib', False)),
+                    'latest_contrib_id': job.revision.get('latest_contrib_id'),
+                    'updated_at': job.revision.get('updated_at'),
+                    'history': list(job.revision.get('history') or ())[-50:],
+                },
+            }
+        size = 0
+        with revise_lock if revise_lock is not None else nullcontext():
+            if not cache_dir.is_dir():
+                return
+            try:
+                atomic_write_json(cache_dir / JOB_META_FILENAME, meta)
+            except OSError:
+                pass
+            size = _dir_size_bytes(cache_dir)
+        with self._lock:
+            if job.status != 'removed' and job.cache_dir == cache_dir:
+                job.cache_bytes = size
+
+    def _restore_persisted_jobs(self) -> None:
+        if self.hosted or not self.revise_dir.is_dir():
+            return
+        restored: list[Job] = []
+        for child in sorted(self.revise_dir.iterdir(), key=lambda p: p.name):
+            if not child.is_dir() or not (child / 'raw_prediction.json').is_file():
+                continue
+            try:
+                raw_doc, draft, original_bars, bars, auto_breaks, system_breaks, _swing = (
+                    _load_active_revision(child)
+                )
+                meta_path = child / JOB_META_FILENAME
+                raw_meta = _read_json(meta_path) if meta_path.is_file() else {}
+                meta = raw_meta if isinstance(raw_meta, dict) else {}
+                fallback_title = meta.get('title') or meta.get('name') or child.name
+                orig_title, orig_byline, active_title, active_byline = _resolve_header_meta(
+                    raw_doc,
+                    draft,
+                    fallback_title=str(fallback_title) if fallback_title else child.name,
+                    fallback_byline=meta.get('byline'),
+                )
+                meta_changed = (active_title != orig_title) or (active_byline != orig_byline)
+                diff = compute_revision_diff(
+                    original_bars,
+                    bars,
+                    auto_breaks,
+                    system_breaks,
+                    meta_changed=meta_changed,
+                )
+                jid = child.name
+                rmeta = raw_doc.get('revision_meta') or {}
+                raw_kind = str(meta.get('kind') or rmeta.get('kind') or 'song')
+                kind = 'drums' if raw_kind == 'drums' else 'song'
+                raw_purposes = meta.get('purposes')
+                if isinstance(raw_purposes, list):
+                    purposes = tuple(
+                        str(p) for p in raw_purposes if isinstance(p, str) and p in PURPOSES
+                    )
+                else:
+                    purposes = ()
+                if not purposes:
+                    purposes = ('read',)
+                raw_out = meta.get('out_dir')
+                out_dir = (
+                    Path(raw_out).expanduser()
+                    if isinstance(raw_out, str) and raw_out.strip()
+                    else self.output_dir
+                )
+                raw_files = meta.get('files')
+                files = (
+                    [str(p) for p in raw_files if isinstance(p, str) and p.strip()]
+                    if isinstance(raw_files, list)
+                    else []
+                )
+                raw_stages = meta.get('stages')
+                if (
+                    isinstance(raw_stages, dict)
+                    and all(
+                        isinstance(raw_stages.get(stage), dict)
+                        and isinstance(raw_stages[stage].get('state'), str)
+                        for stage in STAGES
+                    )
+                ):
+                    stages = {stage: dict(raw_stages[stage]) for stage in STAGES}
+                else:
+                    stages = _stages_from_raw_doc(raw_doc, files)
+                try:
+                    mtime = (child / 'raw_prediction.json').stat().st_mtime
+                except OSError:
+                    mtime = time.time()
+                created = (
+                    float(meta['created'])
+                    if isinstance(meta.get('created'), (int, float))
+                    else mtime
+                )
+                started = (
+                    float(meta['started'])
+                    if isinstance(meta.get('started'), (int, float))
+                    else None
+                )
+                finished = (
+                    float(meta['finished'])
+                    if isinstance(meta.get('finished'), (int, float))
+                    else mtime
+                )
+                meta_rev = meta.get('revision') if isinstance(meta.get('revision'), dict) else {}
+                ts_candidates = [
+                    float(val)
+                    for val in (
+                        (draft or {}).get('updated_at'),
+                        meta_rev.get('updated_at'),
+                    )
+                    if isinstance(val, (int, float))
+                ]
+                raw_history = meta_rev.get('history')
+                history = (
+                    [dict(item) for item in raw_history[-50:] if isinstance(item, dict)]
+                    if isinstance(raw_history, list)
+                    else []
+                )
+                rev = {
+                    **_default_revision(),
+                    'revisable': True,
+                    'modified': diff['modified'],
+                    'added': diff['added'],
+                    'deleted': diff['deleted'],
+                    'layout_changed': bool(diff['layout_changed']),
+                    'layout_approved': bool((draft or {}).get('layout_approved', False)),
+                    'meta_changed': bool(diff.get('meta_changed')),
+                    'updated_at': max(ts_candidates) if ts_candidates else None,
+                    'exported_score': bool(meta_rev.get('exported_score', False)),
+                    'exported_contrib': bool(meta_rev.get('exported_contrib', False)),
+                    'latest_contrib_id': meta_rev.get('latest_contrib_id'),
+                    'history': history,
+                }
+                fallback_name = _trim_stem_bytes(
+                    orig_title.translate(_UNSAFE_NAME_CHARS).strip(' .') or jid, 160
+                )
+                job_name = (
+                    str(meta['name']).strip()
+                    if isinstance(meta.get('name'), str) and meta['name'].strip()
+                    else fallback_name
+                )
+                job_filename = (
+                    str(meta['filename']).strip()
+                    if isinstance(meta.get('filename'), str) and meta['filename'].strip()
+                    else orig_title
+                )
+                raw_title = meta.get('title') if 'title' in meta else (orig_title or None)
+                raw_byline = meta.get('byline') if 'byline' in meta else (orig_byline or None)
+                clean_title = str(raw_title) if isinstance(raw_title, str) and raw_title else None
+                clean_byline = (
+                    str(raw_byline) if isinstance(raw_byline, str) and raw_byline else None
+                )
+                src_url = meta.get('source_url')
+                warn_text = meta.get('warning')
+                restored.append(
+                    Job(
+                        id=jid,
+                        name=job_name,
+                        filename=job_filename,
+                        upload=None,
+                        kind=kind,
+                        purposes=purposes,
+                        out_dir=out_dir,
+                        title=clean_title,
+                        byline=clean_byline,
+                        source_url=src_url if isinstance(src_url, str) else None,
+                        status='done',
+                        created=created,
+                        started=started,
+                        finished=finished,
+                        stages=stages,
+                        files=files,
+                        warning=warn_text if isinstance(warn_text, str) else None,
+                        cache_dir=child,
+                        cache_bytes=_dir_size_bytes(child),
+                        revision=rev,
+                    )
+                )
+            except Exception:
+                continue
+
+        restored.sort(key=lambda item: item.finished or item.created)
+        with self._lock:
+            for job in restored:
+                self.jobs[job.id] = job
+                self._revise_locks.setdefault(job.id, threading.Lock())
+                for fp in job.files:
+                    resolved = Path(fp).resolve()
+                    if resolved.exists():
+                        self.written.add(resolved)
+
     def remove_job(self, job_id: str, *, owner_sid: str | None = None) -> bool:
         with self._lock:
             job = self.jobs.get(job_id)
-            if job is None or job.status != 'queued':
+            if job is None or job.status not in ('queued', 'done', 'error'):
                 return False
             if self.hosted and job.owner_sid != owner_sid:
                 return False
             job.status = 'removed'
+            upload = job.upload
+            cache_dir = job.cache_dir
+            revise_lock = self._revise_locks.pop(job_id, None)
+            job.cache_dir = None
+            job.cache_bytes = 0
+            job.revision['revisable'] = False
+            hosted_out = (
+                job.out_dir
+                if (
+                    self._hosted_out_root is not None
+                    and job.out_dir.parent == self._hosted_out_root
+                )
+                else None
+            )
+            old_files = list(job.files)
+            self._discard_unreferenced_written_locked(old_files)
             if self.hosted:
                 job.expires_at = time.time() + self.job_ttl_seconds
             job_owner = job.owner_sid
-        if job.upload is not None:
-            job.upload.unlink(missing_ok=True)
+        if upload is not None:
+            upload.unlink(missing_ok=True)
+        if self._is_managed_cache_dir(cache_dir):
+            with revise_lock if revise_lock is not None else nullcontext():
+                assert cache_dir is not None
+                shutil.rmtree(cache_dir, ignore_errors=True)
+        if hosted_out is not None:
+            shutil.rmtree(hosted_out, ignore_errors=True)
         self._publish({'type': 'remove', 'id': job_id}, target_sid=job_owner)
         if self.hosted:
             self.log_event('job.removed', job=_short_id(job_id), sid=_short_id(job_owner))
         return True
+
+    def clear_finished_jobs(self, *, owner_sid: str | None = None) -> tuple[int, int]:
+        removals: list[
+            tuple[str, str | None, Path | None, Path | None, threading.Lock | None, Path | None]
+        ] = []
+        freed_bytes = 0
+        with self._lock:
+            targets = [
+                job
+                for job in self.jobs.values()
+                if job.status in ('done', 'error')
+                and (not self.hosted or job.owner_sid == owner_sid)
+            ]
+            for job in targets:
+                if self._is_managed_cache_dir(job.cache_dir):
+                    freed_bytes += job.cache_bytes
+                job.status = 'removed'
+                upload = job.upload
+                cache_dir = job.cache_dir
+                revise_lock = self._revise_locks.pop(job.id, None)
+                job.cache_dir = None
+                job.cache_bytes = 0
+                job.revision['revisable'] = False
+                hosted_out = (
+                    job.out_dir
+                    if (
+                        self._hosted_out_root is not None
+                        and job.out_dir.parent == self._hosted_out_root
+                    )
+                    else None
+                )
+                self._discard_unreferenced_written_locked(list(job.files))
+                if self.hosted:
+                    job.expires_at = time.time() + self.job_ttl_seconds
+                removals.append((job.id, job.owner_sid, upload, cache_dir, revise_lock, hosted_out))
+        for jid, job_owner, upload, cache_dir, revise_lock, hosted_out in removals:
+            if upload is not None:
+                upload.unlink(missing_ok=True)
+            if self._is_managed_cache_dir(cache_dir):
+                with revise_lock if revise_lock is not None else nullcontext():
+                    assert cache_dir is not None
+                    shutil.rmtree(cache_dir, ignore_errors=True)
+            if hosted_out is not None:
+                shutil.rmtree(hosted_out, ignore_errors=True)
+            self._publish({'type': 'remove', 'id': jid}, target_sid=job_owner)
+        if self.hosted and removals:
+            self.log_event(
+                'job.cleared',
+                sid=_short_id(owner_sid),
+                count=len(removals),
+            )
+        return len(removals), freed_bytes
 
     def mount_revision(
         self,
@@ -1086,6 +1511,7 @@ class App:
 
     def _prune_revise_cache(self) -> None:
         revise_root = self.revise_dir.resolve()
+        evictions: list[tuple[Path, str | None, dict[str, Any]]] = []
         with self._lock:
             cached = [
                 j
@@ -1108,18 +1534,22 @@ class App:
                 ),
                 key=lambda item: item.finished or item.created,
             )
-            evict_dirs: list[Path] = []
             excess = len(cached) - MAX_CACHED_JOBS
             for victim in candidates[:excess]:
                 if (
                     victim.cache_dir is not None
                     and victim.cache_dir.resolve().parent == revise_root
                 ):
-                    evict_dirs.append(victim.cache_dir)
+                    victim_dir = victim.cache_dir
                     victim.cache_dir = None
+                    victim.cache_bytes = 0
                     victim.revision['revisable'] = False
-        for directory in evict_dirs:
+                    evictions.append(
+                        (victim_dir, victim.owner_sid, self._job_message(victim))
+                    )
+        for directory, owner_sid, msg in evictions:
             shutil.rmtree(directory, ignore_errors=True)
+            self._publish(msg, target_sid=owner_sid)
 
     # Worker ------------------------------------------------------------------------------------
 
@@ -1134,7 +1564,8 @@ class App:
         if self.hosted:
             self.log_event('server.stop')
         shutil.rmtree(self.upload_dir, ignore_errors=True)
-        shutil.rmtree(self.revise_dir, ignore_errors=True)
+        if not self._persistent_revise_dir:
+            shutil.rmtree(self.revise_dir, ignore_errors=True)
         if self._hosted_out_root is not None:
             shutil.rmtree(self._hosted_out_root, ignore_errors=True)
 
@@ -1353,6 +1784,15 @@ class App:
             n_files = len(job.files)
             elapsed_s = max(0.0, job.finished - (job.started or job.created))
             job_id = job.id
+        if cache_dir is not None:
+            if not self.hosted:
+                self._save_job_meta(job)
+            else:
+                size = _dir_size_bytes(cache_dir)
+                with self._lock:
+                    if job.cache_dir == cache_dir:
+                        job.cache_bytes = size
+        with self._lock:
             message = self._job_message(job)
         self._publish(message, target_sid=owner_sid)
         if self.hosted:
@@ -1870,6 +2310,10 @@ class Handler(BaseHTTPRequestHandler):
             self._resolve()
         elif path == '/api/jobs/url':
             self._add_url_job()
+        elif path == '/api/jobs/clear':
+            sid = self._request_sid() if self.app.hosted else None
+            removed, freed_bytes = self.app.clear_finished_jobs(owner_sid=sid)
+            self._json(HTTPStatus.OK, {'removed': removed, 'freed_bytes': freed_bytes})
         elif path == '/api/pick-folder':
             if self.app.hosted:
                 self._log_hosted(
@@ -2214,6 +2658,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.app.hosted:
                 job.expires_at = time.time() + self.app.job_ttl_seconds
             owner_sid = job.owner_sid
+        self.app._save_job_meta(job)
+        with self.app._lock:
             payload = job.public(hosted=self.app.hosted)
         self.app._publish({'type': 'job', 'job': payload}, target_sid=owner_sid)
         return payload['revision']
@@ -2605,7 +3051,7 @@ class Handler(BaseHTTPRequestHandler):
         ):
             self._json(HTTPStatus.OK, {})
         else:
-            self._json(HTTPStatus.CONFLICT, {'error': 'only waiting songs can be removed'})
+            self._json(HTTPStatus.CONFLICT, {'error': 'running songs cannot be removed'})
 
     def _validate_job_options(
         self, kind: str, purposes: tuple[str, ...], raw_out_dir: str, *, job_id: str

@@ -25,6 +25,21 @@ const TEXT = {
       + (names.length > 3 ? ` 等 ${names.length} 个` : ''),
     input: '输入', song: '完整歌曲', drums: '已是鼓轨', saveTo: '保存到',
     purpose: '用途', read: '看谱', edit: '改谱', daw: '编曲', dev: '开发',
+    removeCacheTip: '移除此记录并清理本地修订缓存（已导出的乐谱文件不受影响）',
+    clearHistory: '清空历史',
+    clearHistoryTip: '清空已完成与失败记录并清理本地修订缓存（已导出的乐谱文件不受影响）',
+    historySummary: (n, sizeText) => (sizeText ? `历史记录 · ${n} 首 · 缓存 ${sizeText}` : `已完成 · ${n} 首`),
+    confirmRemoveEdited: (name) => `“${name}”包含已保存的修订记录，移除后将删除本地修订缓存（已导出的乐谱文件会保留）。确定移除吗？`,
+    confirmClearHistory: (n, sizeText, editedCount) => {
+      const cachePart = sizeText ? `并释放约 ${sizeText} 本地修订缓存` : '';
+      const editPart = editedCount > 0 ? `其中有 ${editedCount} 首包含修订记录，` : '';
+      return `确定清空全部 ${n} 条历史记录${cachePart}吗？${editPart}已导出的乐谱文件都会保留。`;
+    },
+    clearedHistory: (n, sizeText) => (
+      sizeText
+        ? `已清理 ${n} 条记录（释放 ${sizeText} 缓存，已导出的乐谱文件不受影响）`
+        : `已清理 ${n} 条记录`
+    ),
     change: '更改…', start: '开始扒谱', remove: '移除',
     byline: '署名', bylineHint: '比如：扒谱 张三', titleLabel: '标题',
     editTitle: '改标题', titleHint: '谱面标题和文件名',
@@ -89,6 +104,21 @@ const TEXT = {
       + (names.length > 3 ? ` and ${names.length - 3} more` : ''),
     input: 'Input', song: 'Full song', drums: 'Drum track only', saveTo: 'Save to',
     purpose: 'Files for', read: 'Reading', edit: 'Editing', daw: 'Arranging', dev: 'Development',
+    removeCacheTip: 'Remove record and clear local revision cache (exported score files are kept)',
+    clearHistory: 'Clear history',
+    clearHistoryTip: 'Clear finished/failed records and local revision cache (exported score files are kept)',
+    historySummary: (n, sizeText) => (sizeText ? `History · ${n} song${n === 1 ? '' : 's'} · ${sizeText} cache` : `Finished · ${n} song${n === 1 ? '' : 's'}`),
+    confirmRemoveEdited: (name) => `"${name}" has saved revisions. Removing it deletes the local revision cache (exported score files are kept). Remove anyway?`,
+    confirmClearHistory: (n, sizeText, editedCount) => {
+      const cachePart = sizeText ? ` and free ${sizeText} of local revision cache` : '';
+      const editPart = editedCount > 0 ? ` ${editedCount} include saved revisions.` : '';
+      return `Clear all ${n} finished record${n === 1 ? '' : 's'}${cachePart}?${editPart} Exported score files are kept.`;
+    },
+    clearedHistory: (n, sizeText) => (
+      sizeText
+        ? `Cleared ${n} record${n === 1 ? '' : 's'} (freed ${sizeText} cache; exported files kept)`
+        : `Cleared ${n} record${n === 1 ? '' : 's'}`
+    ),
     change: 'Change…', start: 'Transcribe', remove: 'Remove',
     byline: 'Byline', bylineHint: 'e.g. Transcribed by Alex', titleLabel: 'Title',
     editTitle: 'Edit title', titleHint: 'Score title and file name',
@@ -269,12 +299,16 @@ function stageLines(name, stage) {
   if (stage.state === 'skipped') return [[t('reason')[info.reason] || '']];
   if (stage.state === 'error') return [formatUserError(info.message || '', { context: name })];
   if (stage.state !== 'done') return [];
-  if (name === 'AudioPrep') return [[clock(info.duration)]];
+  if (name === 'AudioPrep') return Number.isFinite(info.duration) ? [[clock(info.duration)]] : [];
   if (name === 'BarDecoder') {
+    if (!Array.isArray(info.meter) || info.meter.length < 2 || !Number.isFinite(info.bpm) || !Number.isFinite(info.bars)) {
+      return [];
+    }
     return [[`${info.meter[0]}/${info.meter[1]}`, `${Math.round(info.bpm)}${NB}BPM`, t('bars', info.bars)]];
   }
-  if (name === 'DrumUNet') return [[t('hits', info.hits)]];
+  if (name === 'DrumUNet') return Number.isFinite(info.hits) ? [[t('hits', info.hits)]] : [];
   if (name === 'RhythmQuant') {
+    if (!Number.isFinite(info.notes)) return [];
     const feel = info.swing === 'SW16' ? t('swing16') : (info.swing === 'SW8' || info.swing8) ? t('swing8') : t('straight');
     return [[t('notes', info.notes), feel]];
   }
@@ -296,7 +330,8 @@ function stageView(name, stage) {
   if (stage.state === 'running') {
     time = el('span', { class: 'stage-time', 'data-since': stage.started }, seconds(now() - stage.started));
   } else if (stage.state === 'done') {
-    time = el('span', { class: 'stage-time' }, `✓ ${seconds(stage.seconds)}`);
+    const timeText = stage.seconds !== null && stage.seconds !== undefined ? `✓ ${seconds(stage.seconds)}` : '✓';
+    time = el('span', { class: 'stage-time' }, timeText);
   } else if (stage.state === 'skipped' || stage.state === 'error') {
     time = el('span', { class: 'stage-time' }, t(stage.state));
   }
@@ -420,6 +455,44 @@ function revisionView(job) {
     historyList);
 }
 
+async function removeJob(job) {
+  const hasEdits = job.status === 'done' && diffParts(job.revision || {}).length > 0;
+  if (hasEdits && !window.confirm(t('confirmRemoveEdited', job.filename))) return;
+  try {
+    await api('DELETE', `/api/jobs/${encodeURIComponent(job.id)}`, undefined, {}, { context: 'remove' });
+  } catch (err) {
+    say(err.message, true);
+  }
+}
+
+async function clearHistory() {
+  const finished = state.jobs.filter((job) => job.status === 'done' || job.status === 'error');
+  if (!finished.length) return;
+  const totalBytes = state.hosted
+    ? 0
+    : finished.reduce((sum, job) => sum + (Number(job.cache_bytes) || 0), 0);
+  const editedCount = finished.filter(
+    (job) => job.status === 'done' && diffParts(job.revision || {}).length > 0,
+  ).length;
+  const sizeText = totalBytes > 0 ? megabytes(totalBytes) : '';
+  if (!window.confirm(t('confirmClearHistory', finished.length, sizeText, editedCount))) return;
+  try {
+    const res = await api(
+      'POST',
+      '/api/jobs/clear',
+      '{}',
+      { 'Content-Type': 'application/json' },
+      { context: 'clear' },
+    );
+    if (res && res.removed > 0) {
+      const freedText = res.freed_bytes > 0 ? megabytes(res.freed_bytes) : '';
+      say(t('clearedHistory', res.removed, freedText));
+    }
+  } catch (err) {
+    say(err.message, true);
+  }
+}
+
 function jobView(job) {
   let elapsed = null;
   if (job.status === 'downloading' && job.download_started !== null && job.download_started !== undefined) {
@@ -433,7 +506,7 @@ function jobView(job) {
   if (job.status === 'queued') {
     foot.push(el('button', {
       type: 'button', class: 'plain',
-      onclick: () => api('DELETE', `/api/jobs/${job.id}`).catch((err) => say(err.message, true)),
+      onclick: () => removeJob(job),
     }, t('remove')));
   }
   if (job.status === 'done') {
@@ -465,10 +538,12 @@ function jobView(job) {
       }
     } else {
       foot.push(el('span', {}, t('savedTo'), ' ', el('span', { class: 'path' }, job.out_dir)));
-      foot.push(el('button', {
-        type: 'button', class: 'plain',
-        onclick: () => revealFile(revealTarget(job.files), job.out_dir),
-      }, t('reveal')));
+      if (job.files && job.files.length) {
+        foot.push(el('button', {
+          type: 'button', class: 'plain',
+          onclick: () => revealFile(revealTarget(job.files), job.out_dir),
+        }, t('reveal')));
+      }
       foot.push(el('button', {
         type: 'button', class: 'plain',
         onclick: async () => {
@@ -489,6 +564,14 @@ function jobView(job) {
   const stagesFailed = STAGES.some((name) => job.stages[name].state === 'error');
   if (job.error && !stagesFailed) foot.push(el('span', { class: 'error-text' }, formatUserError(job.error, { context: 'job' })));
   if (job.warning) foot.push(el('span', { class: 'error-text' }, formatUserError(job.warning, { context: 'engrave' })));
+  if (job.status === 'done' || job.status === 'error') {
+    foot.push(el('button', {
+      type: 'button',
+      class: 'plain job-remove',
+      title: state.hosted ? '' : t('removeCacheTip'),
+      onclick: () => removeJob(job),
+    }, t('remove')));
+  }
 
   return el('article', { class: 'job', 'data-status': job.status },
     el('div', { class: 'job-head' },
@@ -574,7 +657,26 @@ function renderStart() {
 }
 
 function renderJobs() {
-  $('jobs').replaceChildren(...state.jobs.map(jobView));
+  const nodes = [];
+  const finished = state.jobs.filter((job) => job.status === 'done' || job.status === 'error');
+  if (finished.length) {
+    const totalBytes = state.hosted
+      ? 0
+      : finished.reduce((sum, job) => sum + (Number(job.cache_bytes) || 0), 0);
+    const sizeText = totalBytes > 0 ? megabytes(totalBytes) : '';
+    nodes.push(
+      el('div', { class: 'jobs-bar' },
+        el('span', {}, t('historySummary', finished.length, sizeText)),
+        el('button', {
+          type: 'button',
+          class: 'plain',
+          title: state.hosted ? '' : t('clearHistoryTip'),
+          onclick: clearHistory,
+        }, t('clearHistory'))),
+    );
+  }
+  nodes.push(...state.jobs.map(jobView));
+  $('jobs').replaceChildren(...nodes);
 }
 
 const SUN_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
