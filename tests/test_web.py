@@ -4375,6 +4375,36 @@ def test_upload_contrib_zip_retries_transient_ssl_eof_and_formats_errors(
     assert calls_cert == 1
     assert 'TLS certificate verification failed' in str(cert_exc.value)
 
+    # 5. Timeout errors are never retried across multiple rounds
+    for timeout_err in (
+        TimeoutError('timed out'),
+        urllib.error.URLError(TimeoutError('The read operation timed out')),
+        ssl.SSLError('The read operation timed out'),
+    ):
+        calls_timeout = 0
+
+        def timeout_fail_urlopen(
+            *_args: Any, _err: BaseException = timeout_err, **_kwargs: Any
+        ) -> Any:
+            nonlocal calls_timeout
+            calls_timeout += 1
+            raise _err
+
+        monkeypatch.setattr(urllib.request, 'urlopen', timeout_fail_urlopen)
+        with pytest.raises(ContribUploadError) as timeout_exc:
+            upload_contrib_zip(
+                zip_path,
+                size_bytes=zip_path.stat().st_size,
+                sha256_hex='b' * 64,
+                upload_meta=meta,
+                endpoint='https://example.invalid/v1/contrib',
+                max_retries=2,
+                retry_backoff=0.0,
+            )
+        assert calls_timeout == 1
+        assert timeout_exc.value.status == 502
+        assert 'connection timed out' in str(timeout_exc.value)
+
 
 def test_web_error_formatting_and_modal_partial_success(
     serve: Callable[..., tuple[App, int]],

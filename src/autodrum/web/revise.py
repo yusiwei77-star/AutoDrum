@@ -2469,7 +2469,6 @@ _CONTRIB_RETRYABLE_MARKERS = (
     'eof occurred',
     'connection reset',
     'broken pipe',
-    'timed out',
     'remote end closed',
     'temporarily unavailable',
 )
@@ -2480,7 +2479,7 @@ def _is_retryable_contrib_error(exc: BaseException) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code in _CONTRIB_RETRYABLE_HTTP_CODES
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-    if isinstance(reason, ssl.SSLCertVerificationError):
+    if isinstance(reason, (ssl.SSLCertVerificationError, TimeoutError)):
         return False
     if isinstance(
         reason,
@@ -2489,14 +2488,13 @@ def _is_retryable_contrib_error(exc: BaseException) -> bool:
             ssl.SSLZeroReturnError,
             ConnectionResetError,
             BrokenPipeError,
-            TimeoutError,
             http.client.RemoteDisconnected,
             http.client.IncompleteRead,
         ),
     ):
         return True
     lower = str(reason).lower()
-    if 'certificate' in lower and 'verify' in lower:
+    if ('certificate' in lower and 'verify' in lower) or 'timed out' in lower or 'timeout' in lower:
         return False
     return any(marker in lower for marker in _CONTRIB_RETRYABLE_MARKERS)
 
