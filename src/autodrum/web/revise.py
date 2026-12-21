@@ -44,7 +44,7 @@ from scorecraft.musicxml import _build_musicxml_bytes_with_lock_hint
 
 CONTRIB_ENDPOINT = 'https://contrib.siweiyu.com/v1/contrib'
 CONTRIB_UPLOAD_TIMEOUT_SECONDS = 90.0
-CONTRIB_SCHEMA_VERSION = 2
+CONTRIB_SCHEMA_VERSION = 1
 CONTRIB_MAX_FLAC_BYTES = 46 * 1024 * 1024
 
 
@@ -1878,8 +1878,8 @@ def render_revision_preview(
         config=cfg,
     )
     expected_breaks = _musicxml_system_breaks(xml_bytes)
-    unlocked_version = hashlib.sha256(xml_bytes + b'\n--svg-preview-v3--').hexdigest()[:16]
-    locked_version = hashlib.sha256(xml_bytes + b'\n--svg-preview-v3-locked--').hexdigest()[:16]
+    unlocked_version = hashlib.sha256(xml_bytes + b'\n--svg-preview--').hexdigest()[:16]
+    locked_version = hashlib.sha256(xml_bytes + b'\n--svg-preview-locked--').hexdigest()[:16]
     preview_root = cache_dir / 'preview'
     preview_root.mkdir(parents=True, exist_ok=True)
 
@@ -2162,7 +2162,7 @@ def build_contrib_zip(
     contributor: str | None,
     all_bars_verified: bool = False,
 ) -> tuple[int, str, dict[str, Any], dict[str, str]]:
-    """Bundle lossless audio/features, beat evidence, and aligned labels into a v2 ZIP."""
+    """Bundle lossless drum audio, beat evidence, and raw labels into a ZIP archive."""
     raw_doc, draft, original_bars, bars, auto_breaks, system_breaks, swing = _load_active_revision(
         cache_dir
     )

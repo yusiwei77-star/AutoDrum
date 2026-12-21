@@ -8511,7 +8511,7 @@ def test_single_bar_cymbal_dropout_groove_skeleton_preserves_four_bar_phrases() 
     assert compute_auto_system_breaks(bars) == [7, 11, 15]
 
 
-def test_v8_multirest_standalone_pickup_and_sparse_pair_grouping() -> None:
+def test_multirest_standalone_pickup_and_sparse_pair_grouping() -> None:
     from scorecraft.layout import visible_bar_indices
     from scorecraft.phrasing import (
         bar_rhythmic_signature,
@@ -8636,7 +8636,7 @@ def test_v8_multirest_standalone_pickup_and_sparse_pair_grouping() -> None:
     assert compute_auto_system_breaks(mr_pair_bars) == [10]
 
 
-def test_v8_comfortable_five_six_bar_ties_and_phrasing_signals() -> None:
+def test_comfortable_five_six_bar_ties_and_phrasing_signals() -> None:
     from scorecraft.layout import visible_bar_indices
     from scorecraft.phrasing import (
         bar_rhythmic_signature,

@@ -1104,7 +1104,7 @@ def test_revise_workflow_range_concurrent_engrave_and_contrib_zip(
             assert 'revised_score.musicxml' not in names
             meta = json.loads(zf.read('meta.json'))
             assert (
-                meta['schema_version'] == 2
+                meta['schema_version'] == 1
                 and meta['contributor'] == 'yusiwei77-star'
                 and meta['all_bars_verified'] is False
                 and meta['drums_audio'] == 'drums.flac'
@@ -1118,7 +1118,7 @@ def test_revise_workflow_range_concurrent_engrave_and_contrib_zip(
                 and meta['privacy_notice'] == 'Only for improving AutoDrum; never redistributed.'
             )
             labels_doc = json.loads(zf.read('revised_labels.json'))
-            assert labels_doc['schema_version'] == 2
+            assert labels_doc['schema_version'] == 1
             assert 'canonical_vocabulary' not in labels_doc
             assert all('events' not in bar for bar in labels_doc['bars'])
             human_evs = [e for e in labels_doc['events'] if e['origin'] == 'human']
@@ -4683,7 +4683,7 @@ vm.runInContext(`${reviseSrc}\n;globalThis.__runExport = () => runUnifiedExport(
     )
 
 
-def test_contrib_zip_v2_supports_reextract_rebar_and_exact_onsets(tmp_path: Path) -> None:
+def test_contrib_zip_supports_reextract_rebar_and_raw_onsets(tmp_path: Path) -> None:
     import zipfile
 
     from audioprep.decode import decode_audio_stereo_44k
@@ -4838,7 +4838,7 @@ def test_contrib_zip_v2_supports_reextract_rebar_and_exact_onsets(tmp_path: Path
 
     save_revision_draft(cache_dir, {'bars': bars})
 
-    zip_out = tmp_path / 'v2_contrib.zip'
+    zip_out = tmp_path / 'contrib.zip'
     build_contrib_zip(
         cache_dir,
         zip_out,
@@ -4863,7 +4863,7 @@ def test_contrib_zip_v2_supports_reextract_rebar_and_exact_onsets(tmp_path: Path
         labels = json.loads(zf.read('revised_labels.json'))
         pred = json.loads(zf.read('model_prediction.json'))
 
-        assert meta['schema_version'] == 2
+        assert meta['schema_version'] == 1
         assert meta['drums_audio'] == 'drums.flac'
         assert 0.5 < meta['drums_peak_scale'] < 1.0
         assert meta['has_beat_evidence'] is True
