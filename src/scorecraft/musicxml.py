@@ -1,6 +1,7 @@
 """MusicXML 4.0 and compressed `.mxl` engraving serialization for `scorecraft`."""
 from __future__ import annotations
 
+import re
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -62,6 +63,30 @@ def _esc_text(value: object) -> str:
 def _esc_attr(value: object) -> str:
     text = _esc_text(value)
     return text.replace('"', '&quot;') if '"' in text else text
+
+
+_CJK_CHAR_RE = re.compile(
+    r'[\u2e80-\u2eff\u3000-\u30ff\u31f0-\u31ff\u3400-\u4dbf'
+    r'\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef'
+    r'\U00020000-\U0002ebef]'
+)
+
+
+def _resolve_credit_font_family(base_family: str, cjk_fallback: str, text: str) -> str:
+    """Append serif CJK font fallbacks when credit text contains CJK/kana/hangul characters."""
+    if not text or not cjk_fallback.strip() or _CJK_CHAR_RE.search(text) is None:
+        return base_family
+    families: list[str] = []
+    seen: set[str] = set()
+    for raw in f'{base_family},{cjk_fallback}'.split(','):
+        token = raw.strip()
+        if not token:
+            continue
+        key = token.casefold()
+        if key not in seen:
+            seen.add(key)
+            families.append(token)
+    return ', '.join(families) if families else base_family
 
 
 def _format_duration_notation(
@@ -347,6 +372,16 @@ def _build_musicxml_str_with_lock_hint(
 
     title_text = _esc_text(meta.title)
     font_family_attr = _esc_attr(cfg.title_font_family)
+    title_font_attr = _esc_attr(
+        _resolve_credit_font_family(cfg.title_font_family, cfg.cjk_font_family, meta.title)
+    )
+    artist_font_attr = (
+        _esc_attr(
+            _resolve_credit_font_family(cfg.title_font_family, cfg.cjk_font_family, meta.artist)
+        )
+        if meta.artist
+        else font_family_attr
+    )
     artist_xml = (
         f'    <creator type="artist">{_esc_text(meta.artist)}</creator>\n' if meta.artist else ''
     )
@@ -366,7 +401,7 @@ def _build_musicxml_str_with_lock_hint(
         '    <credit-type>composer</credit-type>\n'
         '    <credit-words justify="right" halign="right" valign="bottom" '
         'default-x="1218.75" default-y="1650" '
-        f'font-family="{font_family_attr}" font-size="{cfg.artist_font_size:g}">'
+        f'font-family="{artist_font_attr}" font-size="{cfg.artist_font_size:g}">'
         f'{_esc_text(meta.artist)}</credit-words>\n'
         '  </credit>\n'
         if meta.artist
@@ -442,7 +477,7 @@ def _build_musicxml_str_with_lock_hint(
         '    <credit-type>title</credit-type>\n'
         '    <credit-words justify="center" halign="center" valign="middle" '
         'default-x="656.25" default-y="1732.5" '
-        f'font-family="{font_family_attr}" font-size="{cfg.title_font_size:g}"'
+        f'font-family="{title_font_attr}" font-size="{cfg.title_font_size:g}"'
         f'{font_weight_attr}>{title_text}</credit-words>\n'
         '  </credit>\n'
         f'{artist_credit_xml}'

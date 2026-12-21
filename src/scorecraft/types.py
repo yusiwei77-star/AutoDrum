@@ -140,6 +140,7 @@ class EngraveConfig:
     ghost_velocity_max: int | None = 45
     accent_velocity_min: int | None = 115
     title_font_family: str = 'Edwin'
+    cjk_font_family: str = 'Songti SC, SimSun, Noto Serif CJK SC, Noto Serif SC, serif'
     title_font_size: float = 22.0
     title_font_weight: Literal['normal', 'bold'] = 'normal'
     artist_font_size: float = 11.0

@@ -508,7 +508,7 @@ body.is-marquee .row-bars-input { pointer-events: none; user-select: none; }
   background: transparent;
   color: transparent;
   caret-color: #1c1b19;
-  font-family: Georgia, 'Songti SC', 'Noto Serif SC', serif;
+  font-family: Georgia, 'Songti SC', 'SimSun', 'Noto Serif CJK SC', 'Noto Serif SC', serif;
   line-height: 1.15;
   cursor: text;
   user-select: text;
@@ -530,7 +530,7 @@ body.is-marquee .row-bars-input { pointer-events: none; user-select: none; }
 }
 .sheet-title-input {
   text-align: center;
-  font-weight: 600;
+  font-weight: 400;
   font-size: calc(26px * var(--zoom));
 }
 .sheet-byline-input {

@@ -8912,3 +8912,75 @@ def test_build_voice_slots_and_musicxml_dedup_same_staff_position(tmp_path: Path
             cur_positions = []
 
 
+def test_cjk_credit_font_fallback_and_xsd(tmp_path: Path) -> None:
+    expected_fallback = 'Edwin, Songti SC, SimSun, Noto Serif CJK SC, Noto Serif SC, serif'
+    bars = [ScoreBar(1, 0, 1920, 4, 4, (ScoreNote(0, 'kick'),))]
+
+    latin_xml = tmp_path / 'latin.musicxml'
+    build_musicxml(latin_xml, bars, ScoreMetadata(title='Stay With Me', artist='AutoDrum v0.1.0'))
+    r_latin = ET.parse(latin_xml).getroot()
+    wf_latin = r_latin.find('./defaults/word-font')
+    assert wf_latin is not None and wf_latin.attrib.get('font-family') == 'Edwin'
+    assert r_latin.findall('./credit')[0].find('credit-words').attrib.get('font-family') == 'Edwin'
+    assert r_latin.findall('./credit')[1].find('credit-words').attrib.get('font-family') == 'Edwin'
+
+    for idx, title in enumerate(
+        ('宋冬野 - 谢谢你', '五月天 溫柔', '氷熱の界 (ハイスイノナサ)')
+    ):
+        cjk_xml = tmp_path / f'cjk_{idx}.musicxml'
+        build_musicxml(cjk_xml, bars, ScoreMetadata(title=title, artist='AutoDrum v0.1.0'))
+        rep = validate_musicxml(cjk_xml, strict_xsd=True)
+        assert rep.valid is True, rep.errors
+        r_cjk = ET.parse(cjk_xml).getroot()
+        wf_cjk = r_cjk.find('./defaults/word-font')
+        assert wf_cjk is not None and wf_cjk.attrib.get('font-family') == 'Edwin'
+        assert (
+            r_cjk.findall('./credit')[0].find('credit-words').attrib.get('font-family')
+            == expected_fallback
+        )
+        assert (
+            r_cjk.findall('./credit')[1].find('credit-words').attrib.get('font-family') == 'Edwin'
+        )
+
+    cjk_artist_xml = tmp_path / 'cjk_artist.musicxml'
+    build_musicxml(
+        cjk_artist_xml,
+        bars,
+        ScoreMetadata(title='Stay With Me', artist='AutoDrum v0.1.0 / 宋冬野'),
+    )
+    r_artist = ET.parse(cjk_artist_xml).getroot()
+    assert r_artist.findall('./credit')[0].find('credit-words').attrib.get('font-family') == 'Edwin'
+    assert (
+        r_artist.findall('./credit')[1].find('credit-words').attrib.get('font-family')
+        == expected_fallback
+    )
+
+    disabled_xml = tmp_path / 'disabled.musicxml'
+    build_musicxml(
+        disabled_xml,
+        bars,
+        ScoreMetadata(title='宋冬野 - 谢谢你', artist='宋冬野'),
+        config=EngraveConfig(cjk_font_family=''),
+    )
+    r_disabled = ET.parse(disabled_xml).getroot()
+    assert (
+        r_disabled.findall('./credit')[0].find('credit-words').attrib.get('font-family') == 'Edwin'
+    )
+    assert (
+        r_disabled.findall('./credit')[1].find('credit-words').attrib.get('font-family') == 'Edwin'
+    )
+
+    dedup_xml = tmp_path / 'dedup_font.musicxml'
+    build_musicxml(
+        dedup_xml,
+        bars,
+        ScoreMetadata(title='宋冬野 - 谢谢你'),
+        config=EngraveConfig(title_font_family='Edwin, Songti SC'),
+    )
+    r_dedup = ET.parse(dedup_xml).getroot()
+    assert (
+        r_dedup.findall('./credit')[0].find('credit-words').attrib.get('font-family')
+        == expected_fallback
+    )
+
+
