@@ -1110,9 +1110,7 @@ def test_revise_workflow_range_concurrent_engrave_and_contrib_zip(
                 and meta['drums_audio'] == 'drums.flac'
                 and meta['has_beat_evidence'] is True
                 and meta['swing']['mode'] in ('NONE', 'SW8', 'SW16')
-                and meta['onset_timing_summary']['total'] == len(
-                    json.loads(zf.read('revised_labels.json'))['events']
-                )
+                and 'onset_timing_summary' not in meta
                 and meta['system_breaks'] == custom_breaks
                 and meta['title'] == 'Alpha Edited'
                 and meta['byline'] == 'Edited Artist'
@@ -1127,14 +1125,10 @@ def test_revise_workflow_range_concurrent_engrave_and_contrib_zip(
             assert len(human_evs) == 1
             assert human_evs[0]['labels'] == ['tom_high', 'kick']
             assert 'canonical_labels' not in human_evs[0]
+            assert 'onset_time_seconds' not in human_evs[0]
+            assert 'onset_source' not in human_evs[0]
             assert human_evs[0]['source_time_seconds'] is None
             assert human_evs[0]['grid_time_seconds'] is not None
-            assert human_evs[0]['onset_time_seconds'] is not None
-            assert human_evs[0]['onset_source'] in (
-                'model_recovered',
-                'acoustic_flux',
-                'grid_fallback',
-            )
             pred_doc = json.loads(zf.read('model_prediction.json'))
             assert 'events' in pred_doc
             assert 'quantized' not in pred_doc and 'score' not in pred_doc
@@ -4830,7 +4824,7 @@ def test_contrib_zip_v2_supports_reextract_rebar_and_exact_onsets(tmp_path: Path
     # Adjust bar 0 events:
     # - keep m-0-0 (unmoved model_exact)
     # - nudge m-0-360 -> 480 (closer to src 0.512 -> keeps source_time_seconds)
-    # - shift m-0-960 -> 1200 (far away >60ms -> clears stale src 1.000, snaps via flux ~1.254)
+    # - shift m-0-960 -> 1200 (raw evidence kept intact for offline alignment)
     # - add human hit at 1440 (1.50s -> recovers 1.508 from raw_events)
     ev_keep = next(e for e in bars[0]['events'] if e['bar_tick'] == 0)
     ev_nudge = next(e for e in bars[0]['events'] if e['bar_tick'] == 360)
@@ -4896,22 +4890,23 @@ def test_contrib_zip_v2_supports_reextract_rebar_and_exact_onsets(tmp_path: Path
     for b1, b2 in zip(bars_orig, bars_re, strict=True):
         assert abs(b1['start_seconds'] - b2['start_seconds']) < 0.005
 
-    # 3. Verify onset resolution accuracy and stale-drift suppression
+    # 3. Verify strictly raw evidence preserved without export-time alignment fields
+    assert 'onset_timing_summary' not in meta
     by_id = {e['id']: e for e in labels['events']}
-    assert by_id[ev_keep['id']]['onset_source'] == 'model_exact'
-    assert by_id[ev_keep['id']]['onset_time_seconds'] == pytest.approx(0.015, abs=1e-4)
-
-    assert by_id[ev_nudge['id']]['onset_source'] == 'model_exact'
-    assert by_id[ev_nudge['id']]['onset_time_seconds'] == pytest.approx(0.512, abs=1e-4)
-
-    assert by_id[ev_far['id']]['source_time_seconds'] is None
-    assert by_id[ev_far['id']]['onset_source'] == 'acoustic_flux'
-    assert by_id[ev_far['id']]['onset_time_seconds'] == pytest.approx(1.254, abs=0.010)
-
-    assert by_id['h-0-1440-1']['onset_source'] == 'model_recovered'
-    assert by_id['h-0-1440-1']['onset_time_seconds'] == pytest.approx(1.508, abs=1e-4)
-
-    assert by_id['h-1-0-1']['onset_source'] == 'acoustic_flux'
-    assert by_id['h-1-0-1']['onset_time_seconds'] == pytest.approx(2.011, abs=0.010)
+    for ev in labels['events']:
+        assert 'onset_time_seconds' not in ev
+        assert 'onset_source' not in ev
+        assert 'onset_confidence' not in ev
+    assert by_id[ev_keep['id']]['origin'] == 'model'
+    assert by_id[ev_keep['id']]['source_time_seconds'] == pytest.approx(0.015, abs=1e-4)
+    assert by_id[ev_nudge['id']]['origin'] == 'model'
+    assert by_id[ev_nudge['id']]['source_time_seconds'] == pytest.approx(0.512, abs=1e-4)
+    assert by_id['h-0-1440-1']['origin'] == 'human'
+    assert by_id['h-0-1440-1']['source_time_seconds'] is None
+    assert by_id['h-0-1440-1']['grid_time_seconds'] == pytest.approx(1.5, abs=1e-4)
+    assert any(abs(e['onset_seconds'] - 1.508) < 1e-4 for e in pred['events'])
+    assert by_id['h-1-0-1']['origin'] == 'human'
+    assert by_id['h-1-0-1']['source_time_seconds'] is None
+    assert by_id['h-1-0-1']['grid_time_seconds'] == pytest.approx(2.0, abs=1e-4)
 
 

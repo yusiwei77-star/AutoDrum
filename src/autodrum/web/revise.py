@@ -1,7 +1,6 @@
 """Backend state, asset capture, re-engraving, and contribution ZIP export for score revision."""
 from __future__ import annotations
 
-import bisect
 import copy
 import hashlib
 import http.client
@@ -2137,29 +2136,6 @@ def re_engrave_revision(
     return files, warning, diff
 
 
-_CONTRIB_BAND_BY_LABEL: dict[str, str] = {
-    'kick': 'low',
-    'snare': 'mid',
-    'side_stick': 'mid',
-    'rimshot': 'mid',
-    'tom_high': 'mid',
-    'tom_mid': 'mid',
-    'tom_floor': 'low',
-    'tom_high_or_mid': 'mid',
-    'cowbell': 'mid',
-    'hihat_closed': 'high',
-    'hihat_open': 'high',
-    'hihat_pedal': 'high',
-    'crash': 'high',
-    'ride': 'high',
-    'ride_bell': 'high',
-    'ride_or_bell': 'high',
-    'splash': 'high',
-    'china': 'high',
-    'tambourine': 'high',
-    'shaker': 'high',
-}
-
 _CONTRIB_MODEL_PREDICTION_KEYS: tuple[str, ...] = (
     'model',
     'checkpoint_sha256',
@@ -2173,230 +2149,6 @@ _CONTRIB_MODEL_PREDICTION_KEYS: tuple[str, ...] = (
     'label_vocabulary',
     'events',
 )
-
-
-def _load_short_mel_for_onset_align(cache_dir: Path) -> tuple[np.ndarray, float] | None:
-    """Load short-window mono `[128, T]` log-mel from workspace cache or drum audio."""
-    mel_path = cache_dir / 'drum_logmel.npz'
-    if mel_path.is_file():
-        try:
-            with np.load(mel_path) as data:
-                mel = np.asarray(data['mel'], dtype=np.float32)
-                if mel.ndim == 3:
-                    mel = mel[0]
-                fps = float(data['fps']) if 'fps' in data else float(FPS)
-                if mel.ndim == 2 and mel.shape[0] > 0 and mel.shape[1] > 1:
-                    return mel, fps
-        except Exception:
-            pass
-
-    for audio_name in ('drums.flac', 'drums.mp3'):
-        audio_path = cache_dir / audio_name
-        if audio_path.is_file():
-            try:
-                from audioprep.decode import decode_audio_stereo_44k
-                from drumunet.features import extract_stereo_logmel
-
-                wav = decode_audio_stereo_44k(audio_path)
-                feat = extract_stereo_logmel(wav, sample_rate=44100)
-                return np.asarray(feat[0], dtype=np.float32), float(FPS)
-            except Exception:
-                continue
-    return None
-
-
-def _compute_band_flux_curves(mel: np.ndarray) -> dict[str, np.ndarray]:
-    pos_diff = np.maximum(0.0, np.diff(mel, axis=1, prepend=mel[:, :1]))
-    n_bins = int(pos_diff.shape[0])
-    return {
-        'low': np.mean(pos_diff[: min(28, n_bins)], axis=0),
-        'mid': np.mean(pos_diff[min(24, n_bins - 1) : min(76, n_bins)], axis=0),
-        'high': np.mean(pos_diff[min(72, n_bins - 1) :], axis=0),
-    }
-
-
-def _resolve_contrib_event_onsets(
-    bars: Sequence[dict[str, Any]],
-    original_bars: Sequence[dict[str, Any]],
-    raw_events: Sequence[Any],
-    cache_dir: Path,
-) -> tuple[dict[tuple[int, int], tuple[float | None, float | None, str, float]], dict[str, int]]:
-    """Resolve effective `source_time_seconds` and acoustic onset timestamps for v2 export."""
-    resolved: dict[tuple[int, int], tuple[float | None, float | None, str, float]] = {}
-    summary: dict[str, int] = {
-        'total': 0,
-        'model_exact': 0,
-        'model_recovered': 0,
-        'acoustic_flux': 0,
-        'grid_fallback': 0,
-    }
-    orig_lookup: dict[str, tuple[int, dict[str, Any]]] = {
-        ev['id']: (int(bar['bar_index']), ev) for bar in original_bars for ev in bar['events']
-    }
-
-    claimed_times: list[float] = []
-    pending: list[tuple[int, int, float | None, float, list[str]]] = []
-    for bar in bars:
-        b_idx = int(bar['bar_index'])
-        s0 = bar.get('start_seconds')
-        s1 = bar.get('end_seconds')
-        dur = int(bar.get('duration_ticks', 0))
-        den = max(1, int(bar.get('denominator', 4)))
-        beat_ticks = float(bar.get('beat_ticks') or max(1.0, TPQ * 4.0 / den))
-        bar_dur_sec = (float(s1) - float(s0)) if (s0 is not None and s1 is not None) else 0.0
-        beat_sec = (bar_dur_sec * (beat_ticks / dur)) if (bar_dur_sec > 0 and dur > 0) else 0.5
-        tight_moved_limit = min(0.055, 0.25 * beat_sec)
-
-        for col in bar['events']:
-            tk = int(col['bar_tick'])
-            key = (b_idx, tk)
-            summary['total'] += 1
-            aligned_t = col.get('aligned_time_seconds')
-            src_t = col.get('source_time_seconds') if col.get('origin') == 'model' else None
-            grid_t = col.get('grid_time_seconds')
-            if src_t is not None and grid_t is not None:
-                orig_entry = orig_lookup.get(col['id'])
-                if orig_entry is not None:
-                    orig_bar_idx, orig_ev = orig_entry
-                    moved = orig_bar_idx != b_idx or int(orig_ev['bar_tick']) != tk
-                    orig_grid_t = orig_ev.get('grid_time_seconds')
-                    if (
-                        moved
-                        and orig_grid_t is not None
-                        and abs(float(src_t) - float(grid_t))
-                        > abs(float(src_t) - float(orig_grid_t))
-                        and abs(float(src_t) - float(grid_t)) > tight_moved_limit
-                    ):
-                        src_t = None
-
-            src_out = round(float(src_t), 6) if src_t is not None else None
-            if aligned_t is not None:
-                t_val = round(float(aligned_t), 6)
-                tier = str(col.get('alignment_tier') or 'tier1_exact')
-                conf = float(col.get('alignment_confidence') or (0.7 if 'tier2' in tier else 1.0))
-                src_tag = (
-                    'model_recovered'
-                    if 'recovered' in tier
-                    else ('acoustic_flux' if 'flux' in tier else 'model_exact')
-                )
-                resolved[key] = (src_out, t_val, src_tag, conf)
-                summary[src_tag] += 1
-                claimed_times.append(t_val)
-            elif src_out is not None:
-                resolved[key] = (src_out, src_out, 'model_exact', 1.0)
-                summary['model_exact'] += 1
-                claimed_times.append(src_out)
-            else:
-                if grid_t is None:
-                    resolved[key] = (None, None, 'grid_fallback', 0.0)
-                    summary['grid_fallback'] += 1
-                else:
-                    pending.append(
-                        (b_idx, tk, src_out, float(grid_t), list(col.get('labels') or ()))
-                    )
-
-    if not pending:
-        return resolved, summary
-
-    claimed_sorted = sorted(claimed_times)
-
-    def _is_claimed(t_val: float) -> bool:
-        pos = bisect.bisect_left(claimed_sorted, t_val - 0.015)
-        return pos < len(claimed_sorted) and claimed_sorted[pos] <= t_val + 0.015
-
-    raw_pairs: list[tuple[float, set[str]]] = []
-    for ev in raw_events:
-        if not isinstance(ev, dict):
-            continue
-        ot = ev.get('onset_seconds')
-        if ot is None:
-            continue
-        can_set = set(project_canonical_9(ev.get('labels') or ()))
-        raw_pairs.append((float(ot), can_set))
-    raw_pairs.sort(key=lambda x: x[0])
-    raw_times = [p[0] for p in raw_pairs]
-
-    still_pending: list[tuple[int, int, float | None, float, list[str]]] = []
-    for b_idx, tk, src_out, grid_t, labels in pending:
-        key = (b_idx, tk)
-        can_target = set(project_canonical_9(labels))
-        lo = bisect.bisect_left(raw_times, grid_t - 0.040)
-        hi = bisect.bisect_right(raw_times, grid_t + 0.040)
-        best_match: tuple[int, float, float] | None = None
-        for r_idx in range(lo, hi):
-            raw_t, raw_can = raw_pairs[r_idx]
-            if _is_claimed(raw_t):
-                continue
-            dt = abs(raw_t - grid_t)
-            cand = (0 if (can_target and (can_target & raw_can)) else 1, dt, raw_t)
-            if best_match is None or cand < best_match:
-                best_match = cand
-        if best_match is not None:
-            rec_t = round(best_match[2], 6)
-            resolved[key] = (src_out, rec_t, 'model_recovered', 0.9)
-            summary['model_recovered'] += 1
-            bisect.insort(claimed_sorted, rec_t)
-        else:
-            still_pending.append((b_idx, tk, src_out, grid_t, labels))
-
-    if not still_pending:
-        return resolved, summary
-
-    flux_by_band: dict[str, np.ndarray] | None = None
-    fps = float(FPS)
-    mel_loaded = _load_short_mel_for_onset_align(cache_dir)
-    if mel_loaded is not None:
-        mel_short, fps = mel_loaded
-        flux_by_band = _compute_band_flux_curves(mel_short)
-
-    for b_idx, tk, src_out, grid_t, labels in still_pending:
-        key = (b_idx, tk)
-        if flux_by_band is None or fps <= 0.0:
-            resolved[key] = (src_out, round(grid_t, 6), 'grid_fallback', 0.0)
-            summary['grid_fallback'] += 1
-            continue
-
-        bands = sorted({_CONTRIB_BAND_BY_LABEL.get(lbl, 'mid') for lbl in labels}) or ['mid']
-        curve = (
-            flux_by_band[bands[0]]
-            if len(bands) == 1
-            else np.mean([flux_by_band[b] for b in bands], axis=0)
-        )
-        n_frames = int(curve.shape[0])
-        center = int(round(grid_t * fps))
-        win = max(1, int(round(0.045 * fps)))
-        bg_win = max(3, int(round(0.350 * fps)))
-        lo = max(0, center - win)
-        hi = min(n_frames, center + win + 1)
-        if lo >= hi:
-            resolved[key] = (src_out, round(grid_t, 6), 'grid_fallback', 0.0)
-            summary['grid_fallback'] += 1
-            continue
-        seg = curve[lo:hi]
-        bg_lo = max(0, center - bg_win)
-        bg_hi = min(n_frames, center + bg_win + 1)
-        med = float(np.median(curve[bg_lo:bg_hi])) + 1e-6
-        pk_rel = int(np.argmax(seg))
-        pk_idx = lo + pk_rel
-        pk_val = float(seg[pk_rel])
-        snr = pk_val / med
-        if snr >= 2.5 and pk_val >= 1.0:
-            delta = 0.0
-            if 0 < pk_idx < n_frames - 1:
-                left = float(curve[pk_idx - 1])
-                mid = float(curve[pk_idx])
-                right = float(curve[pk_idx + 1])
-                denom = left - 2.0 * mid + right
-                if denom < -1e-9:
-                    delta = max(-0.5, min(0.5, 0.5 * (left - right) / denom))
-            snapped_t = round(max(0.0, (float(pk_idx) + delta) / fps), 6)
-            resolved[key] = (src_out, snapped_t, 'acoustic_flux', round(min(1.0, snr / 8.0), 3))
-            summary['acoustic_flux'] += 1
-        else:
-            resolved[key] = (src_out, round(grid_t, 6), 'grid_fallback', 0.0)
-            summary['grid_fallback'] += 1
-
-    return resolved, summary
 
 
 def build_contrib_zip(
@@ -2475,10 +2227,6 @@ def build_contrib_zip(
             bar_entry['trusted'] = trusted_mask[idx]
         labels_bars.append(bar_entry)
 
-    resolved_onsets, onset_summary = _resolve_contrib_event_onsets(
-        bars, original_bars, raw_doc.get('events') or (), cache_dir
-    )
-
     revised_events: list[dict[str, Any]] = []
     for bar in bars:
         b_idx = bar['bar_index']
@@ -2488,19 +2236,13 @@ def build_contrib_zip(
             else True
         )
         for col in bar['events']:
-            src_time_val, onset_t, onset_src, onset_conf = resolved_onsets.get(
-                (b_idx, int(col['bar_tick'])),
-                (None, col.get('grid_time_seconds'), 'grid_fallback', 0.0),
-            )
+            src_time_val = col.get('source_time_seconds') if col.get('origin') == 'model' else None
             ev_entry: dict[str, Any] = {
                 'id': col['id'],
                 'bar_index': b_idx,
                 'bar_tick': col['bar_tick'],
                 'grid_time_seconds': col.get('grid_time_seconds'),
                 'source_time_seconds': src_time_val,
-                'onset_time_seconds': onset_t,
-                'onset_source': onset_src,
-                'onset_confidence': onset_conf,
                 'labels': col['labels'],
                 'velocity': int(col.get('velocity', 90)),
                 'flam': bool(col.get('flam', False)),
@@ -2646,7 +2388,6 @@ def build_contrib_zip(
         'auto_system_breaks': auto_breaks,
         'system_breaks': system_breaks,
         'diff': diff,
-        'onset_timing_summary': onset_summary,
         'contributor': clean_contrib,
         'all_bars_verified': bool(all_bars_verified),
         'privacy_notice': 'Only for improving AutoDrum; never redistributed.',
