@@ -8984,3 +8984,205 @@ def test_cjk_credit_font_fallback_and_xsd(tmp_path: Path) -> None:
     )
 
 
+def test_extract_title_credit_guard_and_mscx_title_repair(tmp_path: Path) -> None:
+    from scorecraft.render import (
+        _extract_musicxml_title_credit,
+        _rewrite_mscz_systems,
+        _title_needs_credit_guard,
+    )
+
+    bars = [ScoreBar(1, 0, 1920, 4, 4, (ScoreNote(0, 'kick'),))]
+    guarded_xml = tmp_path / 'by_title.musicxml'
+    build_musicxml(
+        guarded_xml,
+        bars,
+        ScoreMetadata(title='Radiohead - 15 Step - by Kota Totori', artist='AutoDrum v0.1.0'),
+    )
+    extracted = _extract_musicxml_title_credit(guarded_xml)
+    assert extracted is not None
+    assert extracted[0] == 'Radiohead - 15 Step - by Kota Totori'
+    assert extracted[1] == '22'
+    assert extracted[2] == 'Edwin'
+    assert _title_needs_credit_guard(extracted) is True
+
+    for phrase in (
+        'Song (Drum Cover by John Doe)',
+        'Theme - Music by Joe Hisaishi',
+        'Song - Lyrics by Someone Else',
+        '鼓谱 by Kota Totori',
+    ):
+        assert _title_needs_credit_guard((phrase, '22', 'Edwin', False)) is True
+
+    for safe_phrase in (
+        '宋冬野 - 谢谢你',
+        'Flim',
+        "Here's Where The Story Ends",
+    ):
+        assert _title_needs_credit_guard((safe_phrase, '22', 'Edwin', False)) is False
+    assert _title_needs_credit_guard(None) is False
+
+    bold_xml = tmp_path / 'bold_title.musicxml'
+    bold_xml.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  <credit page="1">
+    <credit-type>title</credit-type>
+    <credit-words
+      font-family="Edwin" font-size="24" font-weight="bold"
+    >Theme by Artist Name</credit-words>
+  </credit>
+  <part-list><score-part id="P1"><part-name>Drums</part-name></score-part></part-list>
+</score-partwise>""",
+        encoding='utf-8',
+    )
+    assert _extract_musicxml_title_credit(bold_xml) == (
+        'Theme by Artist Name',
+        '24',
+        'Edwin',
+        True,
+    )
+
+    mscz_misclassified = tmp_path / 'misclassified.mscz'
+    mscx_misclassified = """<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.70">
+  <Score>
+    <Staff>
+      <VBox>
+        <height>10</height>
+        <eid>VB_1</eid>
+        <Text>
+          <eid>T_COMP</eid>
+          <style>composer</style>
+          <text><font size="11"/><font face="Edwin"/>AutoDrum v0.1.0</text>
+        </Text>
+        <Text>
+          <eid>T_TITLE</eid>
+          <style>composer</style>
+          <text>Radiohead - 15 Step - by Kota Totori</text>
+        </Text>
+      </VBox>
+      <Measure><eid>M1</eid><voice/></Measure>
+    </Staff>
+  </Score>
+</museScore>"""
+    with zipfile.ZipFile(mscz_misclassified, 'w') as zf:
+        zf.writestr('score.mscx', mscx_misclassified.encode('utf-8'))
+
+    assert (
+        _rewrite_mscz_systems(
+            mscz_misclassified,
+            lock_all=False,
+            balance_sparse_mmr=False,
+            expected_title=('Radiohead - 15 Step - by Kota Totori', '22', 'Edwin', False),
+        )
+        is True
+    )
+    with zipfile.ZipFile(mscz_misclassified, 'r') as zf:
+        repaired_bytes = zf.read('score.mscx')
+    repaired_root = ET.fromstring(repaired_bytes)
+    vbox_texts = repaired_root.findall('.//Staff/VBox/Text')
+    assert [
+        (tb.findtext('style'), ''.join(tb.find('text').itertext()).strip())
+        for tb in vbox_texts
+        if tb.find('text') is not None
+    ] == [
+        ('title', 'Radiohead - 15 Step - by Kota Totori'),
+        ('composer', 'AutoDrum v0.1.0'),
+    ]
+    title_text_el = vbox_texts[0].find('text')
+    assert title_text_el is not None
+    fonts = title_text_el.findall('font')
+    assert [(f.get('size'), f.get('face')) for f in fonts] == [('22', None), (None, 'Edwin')]
+
+    # Already-valid title remains a clean no-op without modifying XML bytes.
+    assert (
+        _rewrite_mscz_systems(
+            mscz_misclassified,
+            lock_all=False,
+            balance_sparse_mmr=False,
+            expected_title=('Radiohead - 15 Step - by Kota Totori', '22', 'Edwin', False),
+        )
+        is True
+    )
+    with zipfile.ZipFile(mscz_misclassified, 'r') as zf:
+        assert zf.read('score.mscx') == repaired_bytes
+
+    mscz_bold = tmp_path / 'misclassified_bold.mscz'
+    mscx_bold = mscx_misclassified.replace(
+        'Radiohead - 15 Step - by Kota Totori', 'Bold Title - by Jane Doe'
+    )
+    with zipfile.ZipFile(mscz_bold, 'w') as zf:
+        zf.writestr('score.mscx', mscx_bold.encode('utf-8'))
+    assert (
+        _rewrite_mscz_systems(
+            mscz_bold,
+            lock_all=False,
+            balance_sparse_mmr=False,
+            expected_title=('Bold Title - by Jane Doe', '20', 'Edwin', True),
+        )
+        is True
+    )
+    with zipfile.ZipFile(mscz_bold, 'r') as zf:
+        bold_root = ET.fromstring(zf.read('score.mscx'))
+    bold_text_el = bold_root.findall('.//Staff/VBox/Text')[0].find('text')
+    assert bold_text_el is not None
+    assert [(f.get('size'), f.get('face')) for f in bold_text_el.findall('font')] == [
+        ('20', None),
+        (None, 'Edwin'),
+    ]
+    bold_tag = bold_text_el.find('b')
+    assert bold_tag is not None and bold_tag.text == 'Bold Title - by Jane Doe'
+
+
+def test_render_with_musescore_preserves_by_title_and_composer_credits(tmp_path: Path) -> None:
+    if find_musescore() is None:
+        pytest.skip('MuseScore 4 binary not available')
+
+    notes = (
+        ScoreNote(0, 'kick'),
+        ScoreNote(480, 'snare'),
+        ScoreNote(960, 'kick'),
+        ScoreNote(1440, 'snare'),
+    )
+    bars = [ScoreBar(i + 1, i * 1920, 1920, 4, 4, notes) for i in range(4)]
+    xml_path = tmp_path / 'radiohead_15_step.musicxml'
+    build_musicxml(
+        xml_path,
+        bars,
+        metadata=ScoreMetadata(
+            title='Radiohead - 15 Step - by Kota Totori',
+            artist='AutoDrum v0.1.0',
+            bpm=120.0,
+        ),
+        profile=EXTENDED_PERCUSSION_KIT,
+    )
+
+    rep = render_with_musescore(
+        xml_path,
+        tmp_path / 'out_unlocked',
+        formats=('mscz', 'svg'),
+        export_thumbnail=False,
+        allow_download=False,
+        lock_system_breaks=False,
+    )
+    assert rep.available and 'mscz' in rep.outputs and 'svg' in rep.outputs
+    with zipfile.ZipFile(rep.outputs['mscz'], 'r') as zf:
+        mscx_name = next(n for n in zf.namelist() if n.endswith('.mscx'))
+        root = ET.fromstring(zf.read(mscx_name))
+    credits = [
+        (
+            tb.findtext('style'),
+            ''.join(tb.find('text').itertext()).strip(),
+        )
+        for tb in root.findall('.//Staff/VBox/Text')
+        if tb.find('text') is not None
+    ]
+    assert credits == [
+        ('title', 'Radiohead - 15 Step - by Kota Totori'),
+        ('composer', 'AutoDrum v0.1.0'),
+    ]
+    svg_root = ET.parse(rep.outputs['svg']).getroot()
+    assert svg_root.tag.endswith('svg')
+
+
+

@@ -312,14 +312,82 @@ def _balance_short_last_system_in_root(
     return modified, lock_entries
 
 
+def _repair_mscx_title_credit(
+    staff: ET.Element,
+    expected_title: tuple[str, str, str, bool] | None,
+) -> bool:
+    """Restore `<style>title</style>` if MuseScore reclassified the header title credit."""
+    if expected_title is None:
+        return False
+    expected_text, font_size, font_family, is_bold = expected_title
+    normalized_expected = ' '.join(expected_text.split())
+    if not normalized_expected:
+        return False
+
+    for vbox in staff.findall('VBox'):
+        text_boxes = vbox.findall('Text')
+        for tb in text_boxes:
+            style_val = (tb.findtext('style') or '').strip().lower()
+            tb_text = tb.find('text')
+            if style_val == 'title' and tb_text is not None:
+                tb_norm = ' '.join(''.join(tb_text.itertext()).split())
+                if tb_norm == normalized_expected:
+                    return False
+
+        for tb in text_boxes:
+            text_el = tb.find('text')
+            if text_el is None:
+                continue
+            current_text = ' '.join(''.join(text_el.itertext()).split())
+            if current_text != normalized_expected:
+                continue
+
+            style_el = tb.find('style')
+            if style_el is None:
+                style_el = ET.Element('style')
+                eid_idx = next((i + 1 for i, ch in enumerate(tb) if ch.tag == 'eid'), 0)
+                tb.insert(eid_idx, style_el)
+            style_el.text = 'title'
+
+            for child in list(text_el):
+                text_el.remove(child)
+            text_el.text = None
+            last_child: ET.Element | None = None
+            if font_size:
+                size_el = ET.SubElement(text_el, 'font')
+                size_el.set('size', font_size)
+                last_child = size_el
+            if font_family:
+                family_el = ET.SubElement(text_el, 'font')
+                family_el.set('face', font_family)
+                last_child = family_el
+            if is_bold:
+                bold_el = ET.SubElement(text_el, 'b')
+                bold_el.text = expected_text
+            elif last_child is not None:
+                last_child.tail = expected_text
+            else:
+                text_el.text = expected_text
+
+            children = list(vbox)
+            first_text_idx = next((i for i, ch in enumerate(children) if ch.tag == 'Text'), -1)
+            target_idx = children.index(tb)
+            if first_text_idx >= 0 and target_idx > first_text_idx:
+                vbox.remove(tb)
+                vbox.insert(first_text_idx, tb)
+            return True
+    return False
+
+
 def _rewrite_mscz_systems(
     mscz_path: Path,
     *,
     lock_all: bool,
     balance_sparse_mmr: bool,
     balance_short_last: bool = False,
+    expected_title: tuple[str, str, str, bool] | None = None,
 ) -> bool:
-    """Apply system locks and/or stretch balancing to an `.mscz` file."""
+    """Apply system locks, stretch balancing, and title credit repair to an `.mscz` file."""
     try:
         with zipfile.ZipFile(mscz_path, 'r') as zf:
             entries = [(info, zf.read(info.filename)) for info in zf.infolist()]
@@ -343,6 +411,7 @@ def _rewrite_mscz_systems(
     if staff is None:
         return False
 
+    title_repaired = _repair_mscx_title_credit(staff, expected_title)
     systems = _collect_mscx_systems(staff)
     balanced = _balance_sparse_mmr_in_root(systems) if balance_sparse_mmr else []
     short_last_modified, short_last_lock = (
@@ -362,7 +431,7 @@ def _rewrite_mscz_systems(
             if first_id not in seen_first_ids:
                 seen_first_ids.add(first_id)
                 lockable.append(entry)
-    if not lockable and not short_last_modified:
+    if not lockable and not short_last_modified and not title_repaired:
         return True
 
     if lockable:
@@ -480,6 +549,78 @@ def _musicxml_has_part_name(src_xml: Path) -> bool:
         (el.text or '').strip()
         for el in tree.getroot().findall('.//part-list/score-part/part-name')
     )
+
+
+_TITLE_CREDIT_GUARD_RE = re.compile(
+    r'\b(?:by|arr|music|lyrics|words|arranged|transcribed|adapted|cover)\b|©',
+    re.IGNORECASE,
+)
+
+
+def _read_musicxml_credits_root(src_xml: Path) -> ET.Element | None:
+    """Parse MusicXML header `<credit>` blocks without reading the full measure body."""
+    try:
+        with src_xml.open('r', encoding='utf-8', errors='replace') as fh:
+            prefix = fh.read(65536)
+    except OSError:
+        return None
+    part_idx = prefix.find('<part-list')
+    if part_idx >= 0:
+        head = prefix[:part_idx]
+        first_idx = head.find('<credit')
+        if first_idx < 0:
+            return None
+        last_idx = head.rfind('</credit>')
+        if last_idx > first_idx:
+            snippet = f'<credits>{head[first_idx : last_idx + 9]}</credits>'
+            try:
+                return ET.fromstring(snippet)
+            except ET.ParseError:
+                pass
+    try:
+        return ET.parse(src_xml).getroot()
+    except (OSError, ET.ParseError):
+        return None
+
+
+def _extract_musicxml_title_credit(src_xml: Path) -> tuple[str, str, str, bool] | None:
+    """Return `(text, font_size, font_family, is_bold)` for page-1 `title` credit."""
+    root = _read_musicxml_credits_root(src_xml)
+    if root is None:
+        return None
+    for credit in root.findall('.//credit'):
+        page = (credit.get('page') or '1').strip()
+        if page != '1':
+            continue
+        credit_type = (credit.findtext('credit-type') or '').strip().lower()
+        if credit_type != 'title':
+            continue
+        words_els = credit.findall('credit-words')
+        text = ''.join(el.text or '' for el in words_els).strip()
+        if not text:
+            continue
+        font_size = '22'
+        font_family = 'Edwin'
+        for el in words_els:
+            if el.get('font-size'):
+                font_size = el.get('font-size', font_size).strip()
+                break
+        for el in words_els:
+            if el.get('font-family'):
+                font_family = el.get('font-family', font_family).strip()
+                break
+        is_bold = any(
+            (el.get('font-weight') or '').strip().lower() == 'bold' for el in words_els
+        )
+        return (text, font_size, font_family, is_bold)
+    return None
+
+
+def _title_needs_credit_guard(expected_title: tuple[str, str, str, bool] | None) -> bool:
+    """Return whether a title credit may trigger MuseScore's composer-heuristic override."""
+    if expected_title is None:
+        return False
+    return bool(_TITLE_CREDIT_GUARD_RE.search(expected_title[0]))
 
 
 _MULTIPAGE_FORMATS: frozenset[str] = frozenset({'png', 'svg'})
@@ -809,6 +950,8 @@ def render_with_musescore(
     pages: dict[str, tuple[str, ...]] = {}
     disable_first_indent = not _musicxml_has_part_name(src_xml)
     env = _musescore_env()
+    expected_title = _extract_musicxml_title_credit(src_xml) if norm_formats else None
+    needs_title_guard = _title_needs_credit_guard(expected_title)
     xml_systems = _inspect_musicxml_systems(src_xml) if norm_formats else []
     last_cells = xml_systems[-1][0] if xml_systems else 0
     last_fill_limit = (
@@ -830,7 +973,12 @@ def render_with_musescore(
         )
         render_source = src_xml
         formats_to_render = list(norm_formats)
-        if (lock_system_breaks or needs_sparse_mmr or needs_short_last) and norm_formats:
+        if (
+            lock_system_breaks
+            or needs_sparse_mmr
+            or needs_short_last
+            or needs_title_guard
+        ) and norm_formats:
             locked_mscz = Path(style_dir) / f'{stem}.mscz'
             _run_musescore_export(
                 executable,
@@ -842,15 +990,24 @@ def render_with_musescore(
                 png_dpi=png_dpi,
                 env=env,
             )
-            post_ok = locked_mscz.is_file() and (
-                _lock_mscz_systems(locked_mscz)
-                if lock_system_breaks
-                else _balance_mscz_systems(
+            if lock_system_breaks:
+                post_ok = locked_mscz.is_file() and _lock_mscz_systems(locked_mscz)
+            elif needs_sparse_mmr or needs_short_last:
+                post_ok = locked_mscz.is_file() and _balance_mscz_systems(
                     locked_mscz,
                     balance_sparse_mmr=needs_sparse_mmr,
                     balance_short_last=needs_short_last,
                 )
-            )
+            else:
+                post_ok = locked_mscz.is_file()
+            if post_ok and expected_title is not None:
+                post_ok = _rewrite_mscz_systems(
+                    locked_mscz,
+                    lock_all=False,
+                    balance_sparse_mmr=False,
+                    balance_short_last=False,
+                    expected_title=expected_title,
+                )
             if post_ok:
                 render_source = locked_mscz
                 if 'mscz' in formats_to_render:
