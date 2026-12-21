@@ -46,6 +46,7 @@ from scorecraft.musicxml import _build_musicxml_bytes_with_lock_hint
 
 CONTRIB_ENDPOINT = 'https://contrib.siweiyu.com/v1/contrib'
 CONTRIB_UPLOAD_TIMEOUT_SECONDS = 90.0
+CONTRIB_UPLOAD_MAX_SECONDS = 180.0
 CONTRIB_SCHEMA_VERSION = 1
 CONTRIB_MAX_FLAC_BYTES = 46 * 1024 * 1024
 CONTRIB_STREAM_BLOCKSIZE = 64 * 1024
@@ -2655,6 +2656,22 @@ def _open_contrib_request(
     return opener.open(req, timeout=timeout)
 
 
+def _url_uses_proxy(url: str) -> bool:
+    """Return True when `url` will route through a configured HTTP(S) proxy."""
+    proxies = urllib.request.getproxies()
+    if not proxies:
+        return False
+    parsed = urllib.parse.urlsplit(url)
+    proxies_lower = {k.lower(): v for k, v in proxies.items() if v}
+    scheme = parsed.scheme.lower()
+    if scheme and scheme not in proxies_lower and 'all' not in proxies_lower:
+        return False
+    host = parsed.hostname
+    if host and urllib.request.proxy_bypass(host):
+        return False
+    return True
+
+
 class _ProgressFileReader:
     """File-like wrapper that reports bytes sent via `read()` without exposing `fileno()`."""
 
@@ -2662,11 +2679,12 @@ class _ProgressFileReader:
         self,
         fp: Any,
         total_bytes: int,
-        on_bytes: Callable[[int], None],
+        on_bytes: Callable[[int], None] | None = None,
         *,
         on_eof: Callable[[], None] | None = None,
         min_interval: float = 0.12,
         min_step_bytes: int = 131_072,
+        deadline: float | None = None,
     ) -> None:
         self._fp = fp
         self._total = max(0, int(total_bytes))
@@ -2674,6 +2692,7 @@ class _ProgressFileReader:
         self._on_eof = on_eof
         self._min_interval = max(0.0, float(min_interval))
         self._min_step_bytes = max(1, int(min_step_bytes))
+        self._deadline = deadline
         self._sent = 0
         self._pending = 0
         self._last_reported = -1
@@ -2693,9 +2712,12 @@ class _ProgressFileReader:
         if self._sent != self._last_reported:
             self._last_reported = self._sent
             self._last_emit = now
-            self._on_bytes(self._sent)
+            if self._on_bytes is not None:
+                self._on_bytes(self._sent)
 
     def read(self, size: int = -1) -> bytes:
+        if self._deadline is not None and time.monotonic() > self._deadline:
+            raise TimeoutError('upload exceeded total time limit')
         if self._pending > 0:
             self._sent += self._pending
             if self._total > 0 and self._sent > self._total:
@@ -2739,6 +2761,7 @@ def upload_contrib_zip(
     upload_meta: dict[str, str],
     endpoint: str | None = None,
     timeout: float = CONTRIB_UPLOAD_TIMEOUT_SECONDS,
+    max_total_seconds: float | None = CONTRIB_UPLOAD_MAX_SECONDS,
     max_retries: int = 2,
     retry_backoff: float = 0.6,
     allow_direct_fallback: bool = True,
@@ -2773,18 +2796,32 @@ def upload_contrib_zip(
     def _send_once(attempt_num: int, *, bypass_proxy: bool) -> bytes:
         if on_progress is not None:
             on_progress(0, size_bytes, 'uploading', attempt_num)
+        deadline = (
+            (time.monotonic() + float(max_total_seconds))
+            if (max_total_seconds is not None and max_total_seconds > 0)
+            else None
+        )
         with zip_path.open('rb') as fp:
             body: Any = fp
-            if on_progress is not None:
+            if on_progress is not None or deadline is not None:
                 body = _ProgressFileReader(
                     fp,
                     size_bytes,
-                    on_bytes=lambda n, a=attempt_num: on_progress(
-                        n, size_bytes, 'uploading', a
+                    on_bytes=(
+                        (lambda n, a=attempt_num: on_progress(n, size_bytes, 'uploading', a))
+                        if on_progress is not None
+                        else None
                     ),
-                    on_eof=lambda a=attempt_num: on_progress(
-                        size_bytes, size_bytes, 'finalizing', a
+                    on_eof=(
+                        (
+                            lambda a=attempt_num: on_progress(
+                                size_bytes, size_bytes, 'finalizing', a
+                            )
+                        )
+                        if on_progress is not None
+                        else None
                     ),
+                    deadline=deadline,
                 )
             req = urllib.request.Request(url, data=body, headers=headers, method='POST')
             with _open_contrib_request(
@@ -2795,7 +2832,7 @@ def upload_contrib_zip(
             ) as resp:
                 return resp.read()
 
-    has_proxy = bool(urllib.request.getproxies())
+    has_proxy = _url_uses_proxy(url)
     can_fallback = bool(
         allow_direct_fallback
         and has_proxy
@@ -3071,6 +3108,14 @@ class ContribSpool:
                     sha256_hex = file_sha256(zip_path)
                 upload_meta = dict(sidecar.get('upload_meta') or {})
                 attempts = int(sidecar.get('attempts') or 0) + 1
+                self._emit(
+                    'contrib_spool.start',
+                    id=spool_id[:8],
+                    bytes=size_bytes,
+                    attempt=attempts,
+                    direct=not _url_uses_proxy(active_contrib_endpoint()),
+                )
+                t0 = time.perf_counter()
 
                 try:
                     receipt = uploader(
@@ -3081,6 +3126,7 @@ class ContribSpool:
                         max_retries=self._upload_max_retries,
                     )
                 except ContribUploadError as exc:
+                    elapsed = f'{time.perf_counter() - t0:.1f}s'
                     err_text = str(exc)
                     if 400 <= exc.status < 500 and exc.status != 429:
                         self._move_to_failed(
@@ -3095,6 +3141,7 @@ class ContribSpool:
                             id=spool_id[:8],
                             status=exc.status,
                             attempts=attempts,
+                            elapsed=elapsed,
                             error=err_text,
                         )
                         continue
@@ -3117,10 +3164,12 @@ class ContribSpool:
                         status=exc.status,
                         attempts=attempts,
                         retry_in=f'{delay:.0f}s',
+                        elapsed=elapsed,
                         error=err_text,
                     )
                     continue
                 except Exception as exc:
+                    elapsed = f'{time.perf_counter() - t0:.1f}s'
                     err_text = str(exc).strip() or type(exc).__name__
                     retry_now = time.time() if now is None else float(now)
                     delay = min(
@@ -3140,10 +3189,12 @@ class ContribSpool:
                         id=spool_id[:8],
                         attempts=attempts,
                         retry_in=f'{delay:.0f}s',
+                        elapsed=elapsed,
                         error=err_text,
                     )
                     continue
 
+                elapsed = f'{time.perf_counter() - t0:.1f}s'
                 self.uploaded_dir.mkdir(parents=True, exist_ok=True)
                 receipt_doc = {
                     'spool_id': spool_id,
@@ -3166,6 +3217,7 @@ class ContribSpool:
                     remote_id=str(receipt_doc['remote_id'])[:8],
                     bytes=receipt_doc['size_bytes'],
                     attempts=attempts,
+                    elapsed=elapsed,
                 )
             return min_wait
 

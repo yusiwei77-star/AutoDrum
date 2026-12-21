@@ -5454,6 +5454,56 @@ def test_upload_contrib_zip_retries_windows_abort_and_direct_fallback(
         )
     assert t_exc.value.status == 502 and timeout_flags == [False]
 
+    # 5. Total wall-clock deadline aborts slow-drip stalled uploads without blind retries
+    drip_zip = tmp_path / 'drip.zip'
+    drip_zip.write_bytes(b'PK\x03\x04' + b'd' * 96)
+    drip_calls = 0
+
+    def slow_drip(req: Any, **_kw: Any) -> Any:
+        nonlocal drip_calls
+        drip_calls += 1
+        assert req.data.read(32)
+        time.sleep(0.06)
+        req.data.read(32)
+        raise AssertionError('deadline should have aborted slow-drip read')
+
+    monkeypatch.setattr(revise_mod, '_open_contrib_request', slow_drip)
+    with pytest.raises(ContribUploadError) as drip_exc:
+        upload_contrib_zip(
+            drip_zip,
+            size_bytes=drip_zip.stat().st_size,
+            sha256_hex='d' * 64,
+            upload_meta=meta,
+            endpoint='https://example.invalid/v1/contrib',
+            max_total_seconds=0.05,
+            max_retries=2,
+            retry_backoff=0.0,
+        )
+    assert drip_calls == 1 and drip_exc.value.status == 502
+    assert 'connection timed out' in str(drip_exc.value)
+
+    # 6. NO_PROXY / proxy_bypass disables redundant direct-no-proxy fallback attempt
+    monkeypatch.setattr(urllib.request, 'getproxies', lambda: {'https': 'http://127.0.0.1:7897'})
+    monkeypatch.setattr(urllib.request, 'proxy_bypass', lambda host: host == 'contrib.example')
+    bypass_flags_noproxy: list[bool] = []
+
+    def noproxy_fail(_req: Any, *, bypass_proxy: bool = False, **_kw: Any) -> Any:
+        bypass_flags_noproxy.append(bypass_proxy)
+        raise ConnectionRefusedError(10061, 'direct connection refused')
+
+    monkeypatch.setattr(revise_mod, '_open_contrib_request', noproxy_fail)
+    with pytest.raises(ContribUploadError):
+        upload_contrib_zip(
+            zip_path,
+            size_bytes=zip_path.stat().st_size,
+            sha256_hex='b' * 64,
+            upload_meta=meta,
+            endpoint='https://contrib.example/v1/contrib',
+            max_retries=1,
+            retry_backoff=0.0,
+        )
+    assert bypass_flags_noproxy == [False]
+
 
 def test_contrib_spool_and_hosted_async_upload(
     serve: Callable[..., tuple[App, int]],
@@ -5539,6 +5589,15 @@ def test_contrib_spool_and_hosted_async_upload(
     assert spool.pending_count() == 0
     assert len(list(spool.failed_dir.glob('*.zip'))) == 1
     assert len(list(spool.failed_dir.glob('*.json'))) == 1
+
+    start_evs = [kw for name, kw in events if name == 'contrib_spool.start']
+    retry_evs = [kw for name, kw in events if name == 'contrib_spool.retry']
+    uploaded_evs = [kw for name, kw in events if name == 'contrib_spool.uploaded']
+    failed_evs = [kw for name, kw in events if name == 'contrib_spool.failed']
+    assert len(start_evs) == 3 and all(isinstance(e['direct'], bool) for e in start_evs)
+    assert len(retry_evs) == 1 and str(retry_evs[0]['elapsed']).endswith('s')
+    assert len(uploaded_evs) == 1 and str(uploaded_evs[0]['elapsed']).endswith('s')
+    assert len(failed_evs) == 1 and str(failed_evs[0]['elapsed']).endswith('s')
 
     # Simulate process restart with a leftover pending item on disk; start() drains it
     mode['state'] = 'ok'
