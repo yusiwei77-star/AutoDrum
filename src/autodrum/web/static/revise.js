@@ -95,9 +95,9 @@ const TEXT = {
     purposeDev: '开发',
     modalVideoSection: '动态鼓谱视频',
     videoFullLabel: '全谱面动态鼓谱',
-    videoFullHint: 'MP4 · 16:9 平滑滚动',
+    videoFullHint: 'MP4',
     videoStripLabel: '视频 + 单行鼓谱',
-    videoStripHintLocal: 'MP4 · 16:9 上视频下谱',
+    videoStripHintLocal: 'MP4',
     videoStripHintFetch: 'MP4 · 导出时自动获取原视频',
     videoStripHintUnavailable: '需上传视频文件',
     videoTrackLabel: '音轨',
@@ -225,9 +225,9 @@ const TEXT = {
     purposeDev: 'Development',
     modalVideoSection: 'Dynamic score video',
     videoFullLabel: 'Full-score video',
-    videoFullHint: 'MP4 · 16:9 smooth scroll',
+    videoFullHint: 'MP4',
     videoStripLabel: 'Video + single-line score',
-    videoStripHintLocal: 'MP4 · 16:9 video + strip',
+    videoStripHintLocal: 'MP4',
     videoStripHintFetch: 'MP4 · fetches source video',
     videoStripHintUnavailable: 'Requires video input',
     videoTrackLabel: 'Audio',
@@ -2840,6 +2840,7 @@ async function runUnifiedExport() {
   $('modal-contrib-result').hidden = true;
 
   let activeContext = 'draft';
+  let pendingAutoDownloadUrl = '';
   try {
     await syncPendingDraft();
     const payload = buildDraftPayload();
@@ -2868,7 +2869,7 @@ async function runUnifiedExport() {
         dlEl.setAttribute('download', '');
         dlEl.textContent = (res.files || []).length > 1 ? t('modalDownloadZip') : t('modalDownload');
         dlEl.hidden = !dlUrl;
-        if (dlUrl) triggerBrowserDownload(dlUrl);
+        if (dlUrl && !videoModes.length) pendingAutoDownloadUrl = dlUrl;
       } else {
         $('modal-score-path').textContent = res.path || rev?.out_dir || '';
         $('modal-score-reveal').hidden = !res.path;
@@ -2967,7 +2968,7 @@ async function runUnifiedExport() {
       $('modal-video-result').hidden = rowNodes.length === 0;
       $('modal-result').hidden = false;
       if (rev?.hosted && items.length === 1 && !purposes.length && items[0].download_url) {
-        triggerBrowserDownload(items[0].download_url);
+        pendingAutoDownloadUrl = items[0].download_url;
       }
     }
 
@@ -3011,6 +3012,7 @@ async function runUnifiedExport() {
     }
 
     statusEl.textContent = t('modalDone');
+    if (pendingAutoDownloadUrl) triggerBrowserDownload(pendingAutoDownloadUrl);
   } catch (err) {
     statusEl.textContent = formatUserError(err, { context: activeContext });
     statusEl.classList.add('error');

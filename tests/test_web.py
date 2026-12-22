@@ -6275,6 +6275,351 @@ def test_web_serves_adaptive_svg_favicon(serve) -> None:
     assert status == 200 and link_tag.encode('utf-8') in page
 
 
+def test_revise_hosted_export_defers_download_and_simplifies_video_hints() -> None:
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node executable not available')
+
+    errors_js_path = server_mod.STATIC_DIR / 'errors.js'
+    revise_js_path = server_mod.STATIC_DIR / 'revise.js'
+    rev_doc = {
+        'title': 'Test',
+        'original_title': 'Test',
+        'byline': '',
+        'original_byline': '',
+        'name': 'test',
+        'duration_seconds': 2.0,
+        'system_breaks': None,
+        'auto_system_breaks': [],
+        'audio': {'mix': True, 'drums': True},
+        'video': {'available': True, 'can_fetch': False},
+        'kit': [
+            {
+                'id': 'kick',
+                'name_zh': '底鼓',
+                'name_en': 'Kick',
+                'key_hint': '1',
+                'group': 'core',
+                'allowFlam': False,
+                'staff_step': 'F',
+                'staff_octave': 4,
+                'notehead': 'normal',
+            },
+        ],
+        'mutex_groups': [],
+        'original_bars': [
+            {
+                'bar_index': 0,
+                'bar_number': 1,
+                'start_tick': 0,
+                'duration_ticks': 1920,
+                'start_seconds': 0.0,
+                'end_seconds': 2.0,
+                'subdivision': 16,
+                'events': [],
+            },
+        ],
+        'bars': [
+            {
+                'bar_index': 0,
+                'bar_number': 1,
+                'start_tick': 0,
+                'duration_ticks': 1920,
+                'start_seconds': 0.0,
+                'end_seconds': 2.0,
+                'subdivision': 16,
+                'events': [],
+            },
+        ],
+        'render': {'version': 'v1', 'layout': {'pages': [], 'measures': []}},
+        'out_dir': '',
+        'hosted': True,
+        'purposes': ['read'],
+    }
+
+    driver_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const errorsSrc = fs.readFileSync(process.argv[1], 'utf8');
+const reviseSrc = fs.readFileSync(process.argv[2], 'utf8');
+const revDoc = JSON.parse(process.argv[3]);
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (c) => set.add(c),
+    remove: (c) => set.delete(c),
+    toggle: (c, f) => {
+      const next = f === undefined ? !set.has(c) : Boolean(f);
+      if (next) set.add(c); else set.delete(c);
+    },
+    contains: (c) => set.has(c),
+  };
+}
+function makeEl(id = '') {
+  return {
+    id,
+    href: '',
+    children: [],
+    hidden: false,
+    disabled: false,
+    checked: false,
+    value: '',
+    textContent: '',
+    innerHTML: '',
+    style: { setProperty() {} },
+    dataset: {},
+    classList: makeClassList(),
+    setAttribute() {},
+    append(...nodes) { this.children.push(...nodes); },
+    appendChild(n) { this.children.push(n); return n; },
+    replaceChildren(...nodes) { this.children = [...nodes]; },
+    addEventListener() {},
+    remove() {},
+    click() {},
+    querySelectorAll: () => [],
+  };
+}
+
+const byId = new Map();
+function getEl(id) {
+  if (!byId.has(id)) byId.set(id, makeEl(id));
+  return byId.get(id);
+}
+const readCb = makeEl('cb-read');
+readCb.name = 'export-purpose';
+readCb.value = 'read';
+readCb.checked = true;
+const videoFullCb = getEl('video-full-cb');
+videoFullCb.name = 'export-video';
+videoFullCb.value = 'full_score';
+const videoStripCb = getEl('video-strip-cb');
+videoStripCb.name = 'export-video';
+videoStripCb.value = 'video_strip';
+getEl('export-contrib-cb').checked = false;
+getEl('contrib-all-verified-cb').checked = true;
+getEl('contrib-user').value = 'tester';
+getEl('export-modal').hidden = true;
+getEl('guide-modal').hidden = true;
+
+const events = [];
+const fakeDoc = {
+  documentElement: {
+    dataset: {},
+    style: { setProperty() {} },
+    clientHeight: 800,
+    scrollTop: 0,
+    scrollHeight: 1000,
+  },
+  body: { classList: makeClassList(), appendChild() {}, append() {} },
+  title: '',
+  getElementById: getEl,
+  createElement: (tag) => {
+    const el = makeEl(tag);
+    if (tag === 'a') {
+      el.click = () => events.push(`download:${el.href}`);
+    }
+    return el;
+  },
+  createElementNS: () => makeEl(),
+  querySelector: (sel) => {
+    if (sel === 'meta[name=token]') return { content: 'tok' };
+    if (sel === 'meta[name=session]') return { content: 'sess' };
+    if (sel === 'meta[name=job-id]') return { content: 'job1' };
+    return null;
+  },
+  querySelectorAll: (sel) => {
+    if (sel === 'input[name="export-purpose"]:checked') {
+      return [readCb].filter((el) => el.checked);
+    }
+    if (sel === 'input[name="export-video"]:checked') {
+      return [videoFullCb, videoStripCb].filter((el) => el.checked);
+    }
+    if (sel === 'input[name="export-video"]') {
+      return [videoFullCb, videoStripCb];
+    }
+    return [];
+  },
+  addEventListener() {},
+};
+
+const enc = (s) => Buffer.from(s, 'utf8');
+function makeSseResponse(chunks) {
+  let i = 0;
+  const ctype = 'text/event-stream; charset=utf-8';
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (k.toLowerCase() === 'content-type' ? ctype : null) },
+    body: {
+      getReader: () => ({
+        read: async () => (i < chunks.length ? { done: false, value: chunks[i++] } : { done: true }),
+      }),
+    },
+  };
+}
+
+const ctx = vm.createContext({
+  console,
+  Math,
+  JSON,
+  Set,
+  Map,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Promise,
+  Error,
+  document: fakeDoc,
+  navigator: { platform: 'MacIntel', language: 'zh-CN' },
+  localStorage: { getItem: () => null, setItem: () => {} },
+  Image: class { set src(_v) { if (this.onload) this.onload(); } },
+  fetch: async (path) => {
+    const url = String(path);
+    if (url.endsWith('/batch')) return { ok: true, status: 200, json: async () => ({}) };
+    if (url.endsWith('/engrave')) {
+      events.push('fetch:engrave');
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          purposes: ['read'],
+          files: ['song.pdf', 'song-1.png'],
+          download_url: '/api/jobs/job1/download',
+          warning: '',
+        }),
+      };
+    }
+    if (url.endsWith('/video')) {
+      events.push('fetch:video');
+      return makeSseResponse([
+        enc('data: {"type":"progress","phase":"rendering_full_score","percent":50}\n\n'),
+        enc(
+          'data: {"type":"done","result":{"videos":[{"mode":"full_score",'
+          + '"filename":"song-dynamic-score.mp4","size_bytes":1234567,'
+          + '"download_url":"/api/jobs/job1/download?file=song-dynamic-score.mp4"}],'
+          + '"video":{"available":true,"can_fetch":false}}}\n\n',
+        ),
+      ]);
+    }
+    if (url.endsWith('/contrib')) {
+      events.push('fetch:contrib');
+      return makeSseResponse([
+        enc('data: {"type":"done","result":{"id":"deadbeef","size_bytes":500000}}\n\n'),
+      ]);
+    }
+    return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(revDoc)) };
+  },
+  innerHeight: 800,
+  scrollY: 0,
+  pageYOffset: 0,
+  addEventListener() {},
+  scrollTo() {},
+  setTimeout: () => 1,
+  clearTimeout() {},
+  requestAnimationFrame: () => 1,
+  cancelAnimationFrame() {},
+  matchMedia: null,
+  TextDecoder,
+});
+ctx.window = ctx;
+ctx.globalThis = ctx;
+
+vm.runInContext(errorsSrc, ctx);
+vm.runInContext(
+  `${reviseSrc}\n;globalThis.__runExport = () => runUnifiedExport();`
+  + 'globalThis.__setLang = (v) => { lang = v; renderExportModalLabels(); };',
+  ctx,
+);
+
+(async () => {
+  await new Promise((r) => setImmediate(r));
+
+  // 1. Dynamic video hints drop unnecessary "16:9 平滑滚动 / 上视频下谱" details
+  ctx.__setLang('zh');
+  assert.strictEqual(getEl('video-full-hint').textContent, 'MP4');
+  assert.strictEqual(getEl('video-strip-hint').textContent, 'MP4');
+  ctx.__setLang('en');
+  assert.strictEqual(getEl('video-full-hint').textContent, 'MP4');
+  assert.strictEqual(getEl('video-strip-hint').textContent, 'MP4');
+  ctx.__setLang('zh');
+
+  // 2. Score + Video: do NOT call triggerBrowserDownload before/during /video
+  readCb.checked = true;
+  videoFullCb.checked = true;
+  videoStripCb.checked = false;
+  getEl('export-contrib-cb').checked = false;
+  events.length = 0;
+  await ctx.__runExport();
+  assert.deepStrictEqual(events, ['fetch:engrave', 'fetch:video']);
+  assert.strictEqual(getEl('modal-score-result').hidden, false);
+  assert.strictEqual(getEl('modal-score-download').hidden, false);
+  assert.strictEqual(getEl('modal-score-download').href, '/api/jobs/job1/download');
+  assert.strictEqual(getEl('modal-video-result').hidden, false);
+  assert.strictEqual(getEl('modal-video-res-list').children.length, 1);
+  assert.strictEqual(getEl('modal-status').textContent, '导出完成');
+  assert.strictEqual(getEl('modal-status').classList.contains('error'), false);
+
+  // 3. Score + Contrib: defer download until after /contrib finishes
+  readCb.checked = true;
+  videoFullCb.checked = false;
+  getEl('export-contrib-cb').checked = true;
+  events.length = 0;
+  await ctx.__runExport();
+  assert.deepStrictEqual(
+    events,
+    ['fetch:engrave', 'fetch:contrib', 'download:/api/jobs/job1/download'],
+  );
+
+  // 4. Single video + Contrib: defer MP4 download until after /contrib finishes
+  readCb.checked = false;
+  videoFullCb.checked = true;
+  getEl('export-contrib-cb').checked = true;
+  events.length = 0;
+  await ctx.__runExport();
+  assert.deepStrictEqual(
+    events,
+    [
+      'fetch:video',
+      'fetch:contrib',
+      'download:/api/jobs/job1/download?file=song-dynamic-score.mp4',
+    ],
+  );
+
+  // 5. Single video only: auto-download MP4 at completion
+  readCb.checked = false;
+  videoFullCb.checked = true;
+  getEl('export-contrib-cb').checked = false;
+  events.length = 0;
+  await ctx.__runExport();
+  assert.deepStrictEqual(
+    events,
+    ['fetch:video', 'download:/api/jobs/job1/download?file=song-dynamic-score.mp4'],
+  );
+
+  // 6. Score only: auto-download ZIP at completion
+  readCb.checked = true;
+  videoFullCb.checked = false;
+  getEl('export-contrib-cb').checked = false;
+  events.length = 0;
+  await ctx.__runExport();
+  assert.deepStrictEqual(events, ['fetch:engrave', 'download:/api/jobs/job1/download']);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    subprocess.run(
+        [node, '-e', driver_js, str(errors_js_path), str(revise_js_path), json.dumps(rev_doc)],
+        check=True,
+    )
+
+
+
 
 
 
