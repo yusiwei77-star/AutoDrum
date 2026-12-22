@@ -88,6 +88,8 @@ const TEXT = {
     tooLarge: (size, max) => `文件过大（${size}，上限 ${max}）`,
     downloadAll: '打包下载全部 (.zip)',
     downloadFile: '下载结果',
+    videoFullMp4: '全谱面 MP4',
+    videoStripMp4: '视频鼓谱 MP4',
     donateLead: '在线算力由作者个人承担 · ',
     donateBtn: '请作者喝杯咖啡',
     donateTitle: '支持 AutoDrum 在线算力',
@@ -169,6 +171,8 @@ const TEXT = {
     tooLarge: (size, max) => `File too large (${size}, max ${max})`,
     downloadAll: 'Download all (.zip)',
     downloadFile: 'Download',
+    videoFullMp4: 'Full-score MP4',
+    videoStripMp4: 'Video+score MP4',
     donateLead: 'Hosted GPU is self-funded by the author · ',
     donateBtn: 'Buy me a coffee',
     donateTitle: 'Support AutoDrum',
@@ -495,6 +499,43 @@ function withHostedSid(url) {
   return `${url}${sep}sid=${encodeURIComponent(activeSid)}`;
 }
 
+function hostedDownloadItems(job) {
+  const files = Array.isArray(job?.download_files) ? job.download_files : [];
+  const nonVideo = [];
+  const videos = [];
+  for (const f of files) {
+    const ext = String(f.name || '').split('.').pop().toLowerCase();
+    if (ext === 'mp4') videos.push(f);
+    else nonVideo.push({ file: f, ext });
+  }
+  const byExt = new Map();
+  for (const { file, ext } of nonVideo) {
+    if (!byExt.has(ext)) byExt.set(ext, []);
+    byExt.get(ext).push(file);
+  }
+  const items = [];
+  for (const [ext, group] of byExt.entries()) {
+    items.push({
+      label: FORMATS[ext] || ext.toUpperCase(),
+      url: group.length > 1
+        ? `${job.download_url}?ext=${encodeURIComponent(ext)}`
+        : group[0].url,
+    });
+  }
+  if (videos.length === 1) {
+    items.push({ label: FORMATS.mp4, url: videos[0].url });
+  } else if (videos.length > 1) {
+    for (const v of videos) {
+      const name = String(v.name || '');
+      const label = /-dynamic-score\.mp4$/i.test(name)
+        ? t('videoFullMp4')
+        : (/-video-score\.mp4$/i.test(name) ? t('videoStripMp4') : FORMATS.mp4);
+      items.push({ label, url: v.url });
+    }
+  }
+  return { showAllZip: nonVideo.length > 1, items };
+}
+
 function jobView(job) {
   let elapsed = null;
   if (job.status === 'downloading' && job.download_started !== null && job.download_started !== undefined) {
@@ -514,29 +555,20 @@ function jobView(job) {
   if (job.status === 'done') {
     if (state.hosted) {
       if (job.download_url) {
-        const files = Array.isArray(job.download_files) ? job.download_files : [];
-        const nonThumb = files.filter((f) => !f.name.endsWith('_thumb.png'));
-        const nonVideo = nonThumb.filter((f) => !f.name.toLowerCase().endsWith('.mp4'));
-        if (nonVideo.length > 1) {
+        const { showAllZip, items } = hostedDownloadItems(job);
+        if (showAllZip) {
           foot.push(el('a', {
             class: 'plain-link',
             href: withHostedSid(job.download_url),
             download: true,
           }, t('downloadAll')));
         }
-        const extCounts = {};
-        for (const f of nonThumb) {
-          const ext = f.name.split('.').pop().toLowerCase();
-          extCounts[ext] = (extCounts[ext] || 0) + 1;
-        }
-        for (const f of nonThumb) {
-          const ext = f.name.split('.').pop().toLowerCase();
-          const label = extCounts[ext] === 1 && FORMATS[ext] ? FORMATS[ext] : f.name;
+        for (const item of items) {
           foot.push(el('a', {
             class: 'plain-link',
-            href: withHostedSid(f.url),
+            href: withHostedSid(item.url),
             download: true,
-          }, files.length === 1 ? `${t('downloadFile')} (${label})` : label));
+          }, (!showAllZip && items.length === 1) ? `${t('downloadFile')} (${item.label})` : item.label));
         }
       }
     } else {

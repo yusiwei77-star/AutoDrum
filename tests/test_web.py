@@ -6756,7 +6756,7 @@ def test_hosted_session_cookie_resync_sid_fallback_and_html_revise_errors(
     assert 'item.download_url' not in app_js
     assert 'revealFile(item.path' not in app_js
     assert 'withHostedSid(job.download_url)' in app_js
-    assert 'withHostedSid(f.url)' in app_js
+    assert 'withHostedSid(item.url)' in app_js
     assert 'withHostedSid(`/revise/${encodeURIComponent(job.id)}`)' in app_js
     node = shutil.which('node')
     if node is not None:
@@ -6774,6 +6774,168 @@ def test_hosted_session_cookie_resync_sid_fallback_and_html_revise_errors(
             'assert.strictEqual(ctx.withHostedSid("/revise/j1"),"/revise/j1");'
         )
         subprocess.run([node, '-e', vm_check, str(server_mod.STATIC_DIR / 'app.js')], check=True)
+
+
+def test_hosted_ext_zip_download_asset_cache_busting_and_category_links(
+    serve, tmp_path: Path
+) -> None:
+    import io
+    import zipfile
+
+    app, port = serve(
+        FakePipeline,
+        hosted=True,
+        max_upload_bytes=1024 * 1024,
+        max_duration_seconds=None,
+    )
+    wait_for(port, lambda s: s['warmup']['state'] == 'ready')
+
+    sid, tok, index_bytes, _ = _open_hosted_session(port)
+    index_html = index_bytes.decode('utf-8')
+    for route, filename in (
+        ('/app.css', 'app.css'),
+        ('/errors.js', 'errors.js'),
+        ('/app.js', 'app.js'),
+    ):
+        expected_v = server_mod._static_asset_version(filename)
+        assert f'"{route}?v={expected_v}"' in index_html
+    st_js, app_js_body = call(
+        port, 'GET', f"/app.js?v={server_mod._static_asset_version('app.js')}"
+    )
+    assert st_js == 200 and app_js_body == (server_mod.STATIC_DIR / 'app.js').read_bytes()
+
+    st_up, up_res = _hosted_upload(port, sid, tok, 'song.mp3', purposes='read')
+    assert st_up == 201
+    jid = up_res['id']
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        _, snap = call(port, 'GET', '/api/state', headers={'X-Session': sid})
+        if snap['jobs'] and snap['jobs'][0]['status'] == 'done':
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError('hosted job did not finish')
+
+    out_dir = tmp_path / 'hosted_multi_png'
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pdf_file = out_dir / 'song.pdf'
+    thumb_file = out_dir / 'song-thumbnail.png'
+    p1_file = out_dir / 'song-1.png'
+    p2_file = out_dir / 'song-2.png'
+    mp4_file = out_dir / 'song-dynamic-score.mp4'
+    pdf_file.write_bytes(b'%PDF-1.4\n')
+    thumb_file.write_bytes(b'\x89PNG-THUMB')
+    p1_file.write_bytes(b'\x89PNG-1')
+    p2_file.write_bytes(b'\x89PNG-2')
+    mp4_file.write_bytes(b'\x00\x00\x00\x18ftypmp42')
+
+    rev_dir = tmp_path / 'rev_cache_assets'
+    rev_dir.mkdir(parents=True, exist_ok=True)
+    (rev_dir / 'raw_prediction.json').write_text('{}', encoding='utf-8')
+    with app._lock:
+        job = app.jobs[jid]
+        job.cache_dir = rev_dir
+        job.revision['revisable'] = True
+        job.files = [
+            str(pdf_file),
+            str(thumb_file),
+            str(p1_file),
+            str(p2_file),
+            str(mp4_file),
+        ]
+
+    # /revise/<id> injects ?v=<hash> for app.css, revise.css, errors.js, revise.js
+    st_rev, rev_bytes = call(port, 'GET', f'/revise/{quote(jid)}?sid={quote(sid)}')
+    rev_html = rev_bytes.decode('utf-8')
+    assert st_rev == 200
+    for route, filename in (
+        ('/app.css', 'app.css'),
+        ('/revise.css', 'revise.css'),
+        ('/errors.js', 'errors.js'),
+        ('/revise.js', 'revise.js'),
+    ):
+        expected_v = server_mod._static_asset_version(filename)
+        assert f'"{route}?v={expected_v}"' in rev_html
+
+    # ?ext=png packs all PNGs (including -thumbnail.png) into <name>-png.zip
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn.request('GET', f'/api/jobs/{quote(jid)}/download?ext=png&sid={quote(sid)}')
+    resp_png = conn.getresponse()
+    png_zip_bytes = resp_png.read()
+    cd_png = resp_png.getheader('Content-Disposition', '')
+    ctype_png = resp_png.getheader('Content-Type', '')
+    conn.close()
+    assert resp_png.status == 200 and ctype_png == 'application/zip'
+    assert '-png.zip' in cd_png
+    with zipfile.ZipFile(io.BytesIO(png_zip_bytes)) as zf:
+        assert zf.namelist() == ['song-1.png', 'song-2.png', 'song-thumbnail.png']
+        assert zf.read('song-thumbnail.png') == b'\x89PNG-THUMB'
+        assert zf.read('song-1.png') == b'\x89PNG-1'
+
+    # ?ext=pdf serves single PDF directly; missing or invalid ext -> 404
+    st_pdf, pdf_data = call(port, 'GET', f'/api/jobs/{quote(jid)}/download?ext=pdf&sid={quote(sid)}')
+    assert st_pdf == 200 and pdf_data == b'%PDF-1.4\n'
+    assert call(port, 'GET', f'/api/jobs/{quote(jid)}/download?ext=mid&sid={quote(sid)}')[0] == 404
+    assert call(port, 'GET', f'/api/jobs/{quote(jid)}/download?ext=bad/ext&sid={quote(sid)}')[0] == 404
+
+    # Frontend hostedDownloadItems displays category labels only and groups multi-PNG via ?ext=png
+    node = shutil.which('node')
+    if node is not None:
+        vm_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const fnMatch = src.match(/function hostedDownloadItems\(job\)[\s\S]*?^\}/m);
+assert.ok(fnMatch, 'hostedDownloadItems missing');
+const langObj = {
+  zh: { videoFullMp4: '全谱面 MP4', videoStripMp4: '视频鼓谱 MP4' },
+  en: { videoFullMp4: 'Full-score MP4', videoStripMp4: 'Video+score MP4' },
+};
+let curLang = 'zh';
+const ctx = {
+  Map,
+  Array,
+  String,
+  encodeURIComponent,
+  FORMATS: { musicxml: 'MusicXML', mid: 'MIDI', pdf: 'PDF', png: 'PNG', mscz: 'MuseScore', json: 'JSON', mp4: 'MP4' },
+  t: (k) => langObj[curLang][k],
+};
+vm.runInNewContext(fnMatch[0], ctx);
+
+const job1 = {
+  download_url: '/api/jobs/j1/download',
+  download_files: [
+    { name: 'Long Song Name_1.pdf', url: '/api/jobs/j1/download?file=Long%20Song%20Name_1.pdf' },
+    { name: 'Long Song Name_1-thumbnail.png', url: '/api/jobs/j1/download?file=thumb.png' },
+    { name: 'Long Song Name_1-1.png', url: '/api/jobs/j1/download?file=p1.png' },
+    { name: 'Long Song Name_1-2.png', url: '/api/jobs/j1/download?file=p2.png' },
+    { name: 'Long Song Name_1-dynamic-score.mp4', url: '/api/jobs/j1/download?file=dyn.mp4' },
+  ],
+};
+const labelsOf = (r) => Array.from(r.items, (x) => x.label);
+const r1 = ctx.hostedDownloadItems(job1);
+assert.strictEqual(r1.showAllZip, true);
+assert.deepStrictEqual(labelsOf(r1), ['PDF', 'PNG', 'MP4']);
+assert.strictEqual(r1.items[1].url, '/api/jobs/j1/download?ext=png');
+assert.strictEqual(r1.items[2].url, '/api/jobs/j1/download?file=dyn.mp4');
+
+const job2 = {
+  download_url: '/api/jobs/j2/download',
+  download_files: [
+    { name: 'song-dynamic-score.mp4', url: '/api/jobs/j2/download?file=dyn.mp4' },
+    { name: 'song-video-score.mp4', url: '/api/jobs/j2/download?file=strip.mp4' },
+  ],
+};
+assert.deepStrictEqual(labelsOf(ctx.hostedDownloadItems(job2)), ['全谱面 MP4', '视频鼓谱 MP4']);
+curLang = 'en';
+assert.deepStrictEqual(
+  labelsOf(ctx.hostedDownloadItems(job2)),
+  ['Full-score MP4', 'Video+score MP4'],
+);
+"""
+        subprocess.run([node, '-e', vm_js, str(server_mod.STATIC_DIR / 'app.js')], check=True)
+
 
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import fnmatch
 import gc
+import hashlib
 import html
 import io
 import json
@@ -70,6 +71,29 @@ STATIC_TYPES = {
     '/favicon.svg': ('favicon.svg', 'image/svg+xml'),
     '/favicon.ico': ('favicon.svg', 'image/svg+xml'),
 }
+_STATIC_VERSION_CACHE: dict[str, tuple[int, int, str]] = {}
+
+
+def _static_asset_version(filename: str) -> str:
+    """Return a short content hash for a static file, refreshed when mtime or size changes."""
+    path = STATIC_DIR / filename
+    st = path.stat()
+    cached = _STATIC_VERSION_CACHE.get(filename)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()[:8]
+    _STATIC_VERSION_CACHE[filename] = (st.st_mtime_ns, st.st_size, digest)
+    return digest
+
+
+def _with_static_asset_versions(page: str) -> str:
+    """Append `?v=<hash>` to CSS/JS URLs in rendered HTML to defeat browser stale script caches."""
+    out = page
+    for route, (filename, _) in STATIC_TYPES.items():
+        if route.endswith(('.css', '.js')):
+            ver = _static_asset_version(filename)
+            out = out.replace(f'"{route}"', f'"{route}?v={ver}"')
+    return out
 _RANGE_RE = re.compile(r'^bytes=(\d*)-(\d*)$')
 _UNSET: Any = object()
 MAX_CACHED_JOBS = 20
@@ -2325,7 +2349,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         parts = [p for p in path.split('/') if p]
         if path in ('/', '/index.html'):
-            page = (STATIC_DIR / 'index.html').read_text(encoding='utf-8')
+            page = _with_static_asset_versions(
+                (STATIC_DIR / 'index.html').read_text(encoding='utf-8')
+            )
             attrs: list[str] = []
             if self.app.hosted:
                 attrs.append('data-hosted="1"')
@@ -2501,56 +2527,146 @@ class Handler(BaseHTTPRequestHandler):
             if file_path is None or not file_path.is_file():
                 self._json(HTTPStatus.NOT_FOUND, {'error': 'file not found'})
                 return
-            mime = DOWNLOAD_MIME_TYPES.get(file_path.suffix.lower(), 'application/octet-stream')
-            self._log_hosted(
-                'job.download',
-                job=_short_id(job_id),
-                sid=_short_id(owner_sid),
-                ip=self._client_ip(),
-                mode='single',
-                ext=file_path.suffix.lower() or None,
-            )
-            self._stream_file_with_range(
+            self._send_single_download(
                 file_path,
-                mime,
+                file_path.name,
+                job_id=job_id,
+                owner_sid=owner_sid,
                 head_only=head_only,
-                extra_headers={'Content-Disposition': _content_disposition(file_path.name)},
+            )
+            return
+
+        req_ext = self._query_param('ext')
+        if req_ext is not None:
+            ext_clean = req_ext.lstrip('.').lower()
+            if not ext_clean or not ext_clean.isalnum() or f'.{ext_clean}' not in DOWNLOAD_MIME_TYPES:
+                self._json(HTTPStatus.NOT_FOUND, {'error': 'file not found'})
+                return
+            matched = dict(
+                sorted(
+                    (k, v) for k, v in by_name.items() if v.suffix.lower() == f'.{ext_clean}'
+                )
+            )
+            if not matched:
+                self._json(HTTPStatus.NOT_FOUND, {'error': 'file not found'})
+                return
+            if len(matched) == 1:
+                only_name, only_path = next(iter(matched.items()))
+                self._send_single_download(
+                    only_path,
+                    only_name,
+                    job_id=job_id,
+                    owner_sid=owner_sid,
+                    head_only=head_only,
+                )
+                return
+            compress = (
+                zipfile.ZIP_STORED if ext_clean in ('mp4', 'png') else zipfile.ZIP_DEFLATED
+            )
+            self._send_zip_archive(
+                matched,
+                zip_name=f'{job_name}-{ext_clean}.zip',
+                compress_type=compress,
+                stream_from_disk=(ext_clean == 'mp4'),
+                job_id=job_id,
+                owner_sid=owner_sid,
+                log_mode='ext_zip',
+                log_ext=f'.{ext_clean}',
+                head_only=head_only,
             )
             return
 
         if len(by_name) == 1 or (not non_video and len(videos) == 1):
             only_name, only_path = next(iter((videos if not non_video else by_name).items()))
-            mime = DOWNLOAD_MIME_TYPES.get(only_path.suffix.lower(), 'application/octet-stream')
-            self._log_hosted(
-                'job.download',
-                job=_short_id(job_id),
-                sid=_short_id(owner_sid),
-                ip=self._client_ip(),
-                mode='single',
-                ext=only_path.suffix.lower() or None,
-            )
-            self._stream_file_with_range(
+            self._send_single_download(
                 only_path,
-                mime,
+                only_name,
+                job_id=job_id,
+                owner_sid=owner_sid,
                 head_only=head_only,
-                extra_headers={'Content-Disposition': _content_disposition(only_name)},
             )
             return
 
         if non_video:
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-                for fname, fpath in non_video.items():
-                    zf.write(fpath, arcname=fname)
-            zip_name = f'{job_name}.zip'
-            self._log_hosted(
-                'job.download',
-                job=_short_id(job_id),
-                sid=_short_id(owner_sid),
-                ip=self._client_ip(),
-                mode='zip',
-                files=len(non_video),
+            self._send_zip_archive(
+                non_video,
+                zip_name=f'{job_name}.zip',
+                compress_type=zipfile.ZIP_DEFLATED,
+                stream_from_disk=False,
+                job_id=job_id,
+                owner_sid=owner_sid,
+                log_mode='zip',
+                log_ext=None,
+                head_only=head_only,
             )
+            return
+
+        # Multiple MP4s only: pack with ZIP_STORED in a temporary disk file and stream.
+        self._send_zip_archive(
+            videos,
+            zip_name=f'{job_name}-videos.zip',
+            compress_type=zipfile.ZIP_STORED,
+            stream_from_disk=True,
+            job_id=job_id,
+            owner_sid=owner_sid,
+            log_mode='zip',
+            log_ext=None,
+            head_only=head_only,
+        )
+
+    def _send_single_download(
+        self,
+        file_path: Path,
+        filename: str,
+        *,
+        job_id: str,
+        owner_sid: str | None,
+        head_only: bool,
+    ) -> None:
+        mime = DOWNLOAD_MIME_TYPES.get(file_path.suffix.lower(), 'application/octet-stream')
+        self._log_hosted(
+            'job.download',
+            job=_short_id(job_id),
+            sid=_short_id(owner_sid),
+            ip=self._client_ip(),
+            mode='single',
+            ext=file_path.suffix.lower() or None,
+        )
+        self._stream_file_with_range(
+            file_path,
+            mime,
+            head_only=head_only,
+            extra_headers={'Content-Disposition': _content_disposition(filename)},
+        )
+
+    def _send_zip_archive(
+        self,
+        files: dict[str, Path],
+        *,
+        zip_name: str,
+        compress_type: int,
+        stream_from_disk: bool,
+        job_id: str,
+        owner_sid: str | None,
+        log_mode: str,
+        log_ext: str | None,
+        head_only: bool,
+    ) -> None:
+        log_fields: dict[str, Any] = {
+            'job': _short_id(job_id),
+            'sid': _short_id(owner_sid),
+            'ip': self._client_ip(),
+            'mode': log_mode,
+            'files': len(files),
+        }
+        if log_ext is not None:
+            log_fields['ext'] = log_ext
+        if not stream_from_disk:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, 'w', compression=compress_type) as zf:
+                for fname, fpath in files.items():
+                    zf.write(fpath, arcname=fname)
+            self._log_hosted('job.download', **log_fields)
             self._send(
                 HTTPStatus.OK,
                 buf.getvalue(),
@@ -2559,23 +2675,14 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
 
-        # Multiple MP4s only: pack with ZIP_STORED in a temporary disk file and stream.
-        zip_name = f'{job_name}-videos.zip'
         fd_zip, tmp_zip_name = tempfile.mkstemp(prefix='autodrum-vidzip-', suffix='.zip')
         os.close(fd_zip)
         tmp_zip = Path(tmp_zip_name)
         try:
-            with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_STORED) as zf:
-                for fname, fpath in videos.items():
+            with zipfile.ZipFile(tmp_zip, 'w', compression=compress_type) as zf:
+                for fname, fpath in files.items():
                     zf.write(fpath, arcname=fname)
-            self._log_hosted(
-                'job.download',
-                job=_short_id(job_id),
-                sid=_short_id(owner_sid),
-                ip=self._client_ip(),
-                mode='zip',
-                files=len(videos),
-            )
+            self._log_hosted('job.download', **log_fields)
             self._stream_file_with_range(
                 tmp_zip,
                 DOWNLOAD_MIME_TYPES['.zip'],
@@ -2601,7 +2708,9 @@ class Handler(BaseHTTPRequestHandler):
             sid = ''
             token = self.app.token
             extra = None
-        page = (STATIC_DIR / 'revise.html').read_text(encoding='utf-8')
+        page = _with_static_asset_versions(
+            (STATIC_DIR / 'revise.html').read_text(encoding='utf-8')
+        )
         body = (
             page.replace('{{TOKEN}}', html.escape(token, quote=True))
             .replace('{{SESSION}}', html.escape(sid, quote=True))
