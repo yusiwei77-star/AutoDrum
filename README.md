@@ -2,7 +2,7 @@
 
 🌐 简体中文 | [English](README.en.md)
 
-开源免费的本地**架子鼓自动扒谱**工具，将完整歌曲里的鼓自动转成可直接看谱的 PDF/PNG、可继续微调的 MuseScore/MusicXML 工程以及对齐原曲速度的 MIDI。
+开源免费的本地**架子鼓自动扒谱**工具，将完整歌曲里的鼓自动转成可直接看谱的 PDF/PNG、可继续微调的 MuseScore/MusicXML 工程、对齐原曲速度的 MIDI 以及动态鼓谱视频 MP4。
 
 全程在**本地运行**，**无需注册**、不上传文件、不限时长和曲数，支持通过网页链接下载音频。
 
@@ -64,16 +64,64 @@
 
 ## 支持的输入
 
-- 音频：MP3、WAV、FLAC、M4A、AAC、OGG、Opus、AIFF、WMA、CAF
-- 视频：MP4、MOV、MKV、WebM（只用其中的声音）
-- 链接：B站、YouTube（网页版）
+<table>
+  <tr>
+    <td align="center" valign="top" width="33%">
+      <img src="images/io/input-audio.png" width="240" alt="音频输入"><br>
+      <b>音频</b><br>
+      <sub>MP3 · WAV · FLAC · M4A · AAC<br>OGG · Opus · AIFF · WMA · CAF</sub>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <img src="images/io/input-video.png" width="240" alt="视频输入"><br>
+      <b>视频</b><br>
+      <sub>MP4 · MOV · MKV · WebM</sub>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <img src="images/io/input-link.png" width="240" alt="链接输入"><br>
+      <b>链接</b><br>
+      <sub>B站 · YouTube</sub>
+    </td>
+  </tr>
+</table>
 
 ## 输出
 
-- 看谱：PDF、PNG
-- 改谱：MuseScore、MusicXML
-- 编曲：MIDI
-- 开发：JSON
+<table>
+  <tr>
+    <td align="center" valign="top" width="25%">
+      <img src="images/io/output-score.png" width="190" alt="看谱输出"><br>
+      <b>看谱</b><br>
+      <sub>PDF · PNG</sub>
+    </td>
+    <td align="center" valign="top" width="25%">
+      <img src="images/io/output-edit.png" width="190" alt="改谱输出"><br>
+      <b>改谱</b><br>
+      <sub>MuseScore · MusicXML</sub>
+    </td>
+    <td align="center" valign="top" width="25%">
+      <img src="images/io/output-midi.png" width="190" alt="编曲输出"><br>
+      <b>编曲</b><br>
+      <sub>MIDI</sub>
+    </td>
+    <td align="center" valign="top" width="25%">
+      <img src="images/io/output-json.png" width="190" alt="开发输出"><br>
+      <b>开发</b><br>
+      <sub>JSON</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" colspan="2">
+      <img src="images/io/output-video-full.png" width="290" alt="全谱面动态鼓谱"><br>
+      <b>全谱面动态鼓谱</b><br>
+      <sub>MP4</sub>
+    </td>
+    <td align="center" valign="top" colspan="2">
+      <img src="images/io/output-video-strip.png" width="290" alt="视频 + 单行鼓谱"><br>
+      <b>视频 + 单行鼓谱</b><br>
+      <sub>MP4</sub>
+    </td>
+  </tr>
+</table>
 
 ## 工作流程
 
@@ -159,13 +207,11 @@ PDF、PNG 和 MuseScore 工程需要用 MuseScore 4 生成，若检测没装会�
 
 ![AutoDrum 修订鼓谱](images/revise.png)
 
-- **听音与跟谱**：支持在 **原曲 / 纯鼓轨** 间切换与 `0.5× / 0.75× / 1×` 倍速播放；播放时实时高亮当前拍位与对应鼓件，**双击谱面**可从该拍起播，也支持页面缩放与 **全览** 查看整曲排版。
-- **修改音符**：支持切换 `16分 / 三连 / 32分` 细分网格；单击选格，或通过**框选 / `Shift + 单击` / `Shift + ← / →`** 选中多个音符后按网格整体平移修正拍位，点击顶部鼓件栏即可增删鼓件、开关 **装饰音（Flam）** 或 **清空**，修改后自动重排并支持 **撤销 / 重做**。
-  - 常用快捷键：`Space` 播放/暂停，`← / →`（或 `,` / `.`）按网格步进，`Ctrl/Cmd + ← / →` 跳转相邻音符，`Shift + 单击` 多选音符，`Shift + ← / →` 连选相邻音符，`Alt/Option + ← / →` 按网格平移音符，`1–9 / 0` 切换鼓件，`F` 装饰音，`Delete` 清空，`Ctrl/Cmd + Z` 撤销。
-- **调整排版与标题**：点击首页顶部的虚线框可直接修改**标题与署名**；点击**每行右侧的虚线数字框**可更改该行小节数（按 `Enter` 仅改本行并保留后续断行，按 `Shift + Enter` 将后续行按每行 4 小节重排），也可点击 **「恢复自动换行」** 还原默认断行。
-- **重新导出**：改完后点击右上角 **「导出」**，按需勾选 **看谱**（PDF / PNG）、**改谱**（MuseScore / MusicXML）、**编曲**（MIDI）或 **开发**（JSON），即可生成修订后的本地文件。
-
-如果你愿意帮助改进 AutoDrum 的识别模型，也可以在导出时顺手勾选上传贡献包，详见下方 [参与贡献](#参与贡献)。
+- **听音与跟谱**：支持 **原曲 / 纯鼓轨** 切换与 `0.5× / 0.75× / 1×` 倍速播放，播放时实时高亮当前拍位与对应鼓件；**双击谱面**可从该拍起播，也支持缩放与 **全览** 查看整曲排版。
+- **修改音符**：支持 `16分 / 32分 / 三连 / 六连` 细分网格；点击选格或框选多音符后，可通过顶部鼓件栏增删鼓件、开关 **装饰音（Flam）** 或 **清空**，并支持 **撤销 / 重做**。
+  - 常用快捷键：`Space` 播放/暂停，`← / →`（或 `,` / `.`）按网格步进，`Ctrl/Cmd + ← / →` 跳转相邻音符，`Shift + 单击 / ← / →` 多选与连选，`Alt/Option + ← / →` 按网格平移音符，`1–9 / 0` 切换鼓件，`F` 装饰音，`Delete` 清空，`Ctrl/Cmd + Z` 撤销。
+- **调整排版与标题**：点击首页顶部虚线框修改**标题与署名**；点击每行右侧虚线数字框调整该行小节数（`Enter` 仅改本行，`Shift + Enter` 将后续行按每行 4 小节重排），或点击 **「恢复自动换行」** 还原默认断行。
+- **重新导出**：改完后点击右上角 **「导出」**，可重新生成修订后的乐谱与 MIDI / JSON，或导出 **动态鼓谱视频（MP4）**——支持 **全谱面动态鼓谱** 与 **视频 + 单行鼓谱**（输入为视频文件或 B站 / YouTube 链接时可用），可选 **原曲 / 纯鼓轨** 及 `720p / 1080p`。
 
 ## 参与贡献
 

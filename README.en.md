@@ -2,7 +2,7 @@
 
 🌐 [简体中文](README.md) | English
 
-A free, open-source local **drum transcription** tool that turns drum tracks in full songs into print-ready PDF/PNG sheet music, editable MuseScore/MusicXML projects, and tempo-aligned MIDI.
+A free, open-source local **drum transcription** tool that turns drum tracks in full songs into print-ready PDF/PNG sheet music, editable MuseScore/MusicXML projects, tempo-aligned MIDI, and dynamic drum score MP4 videos.
 
 Everything **runs locally** with **no account required**, no file uploads, no limits on track length or count, and support for downloading audio from web links.
 
@@ -64,16 +64,64 @@ All 5 scores below are raw AutoDrum outputs with zero manual edits. Click any th
 
 ## Supported Inputs
 
-- **Audio**: MP3, WAV, FLAC, M4A, AAC, OGG, Opus, AIFF, WMA, CAF
-- **Video**: MP4, MOV, MKV, WebM (audio track only)
-- **Links**: Bilibili and YouTube (Web UI)
+<table>
+  <tr>
+    <td align="center" valign="top" width="33%">
+      <img src="images/io/input-audio.png" width="240" alt="Audio Input"><br>
+      <b>Audio</b><br>
+      <sub>MP3 · WAV · FLAC · M4A · AAC<br>OGG · Opus · AIFF · WMA · CAF</sub>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <img src="images/io/input-video.png" width="240" alt="Video Input"><br>
+      <b>Video</b><br>
+      <sub>MP4 · MOV · MKV · WebM</sub>
+    </td>
+    <td align="center" valign="top" width="33%">
+      <img src="images/io/input-link.png" width="240" alt="Link Input"><br>
+      <b>Links</b><br>
+      <sub>Bilibili · YouTube</sub>
+    </td>
+  </tr>
+</table>
 
 ## Outputs
 
-- **Reading**: PDF, PNG
-- **Editing**: MuseScore, MusicXML
-- **Arranging**: MIDI
-- **Development**: JSON
+<table>
+  <tr>
+    <td align="center" valign="top" width="25%">
+      <img src="images/io/output-score.png" width="190" alt="Reading Output"><br>
+      <b>Reading</b><br>
+      <sub>PDF · PNG</sub>
+    </td>
+    <td align="center" valign="top" width="25%">
+      <img src="images/io/output-edit.png" width="190" alt="Editing Output"><br>
+      <b>Editing</b><br>
+      <sub>MuseScore · MusicXML</sub>
+    </td>
+    <td align="center" valign="top" width="25%">
+      <img src="images/io/output-midi.png" width="190" alt="Arranging Output"><br>
+      <b>Arranging</b><br>
+      <sub>MIDI</sub>
+    </td>
+    <td align="center" valign="top" width="25%">
+      <img src="images/io/output-json.png" width="190" alt="Development Output"><br>
+      <b>Development</b><br>
+      <sub>JSON</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" colspan="2">
+      <img src="images/io/output-video-full.png" width="290" alt="Full-score video"><br>
+      <b>Full-score video</b><br>
+      <sub>MP4</sub>
+    </td>
+    <td align="center" valign="top" colspan="2">
+      <img src="images/io/output-video-strip.png" width="290" alt="Video + single-line score"><br>
+      <b>Video + single-line score</b><br>
+      <sub>MP4</sub>
+    </td>
+  </tr>
+</table>
 
 ## Workflow
 
@@ -161,12 +209,10 @@ If an automatic transcription has minor errors or you want to refine the layout,
 ![AutoDrum Score Revision Editor](images/revise_en.png)
 
 - **Playback & navigation**: Switch between **Full mix** and **Drums** at `0.5× / 0.75× / 1×` speed. Playback highlights the current beat and active drums in real time; **double-click anywhere on the score** to start playing from that beat, and use zoom controls or **Overview** to inspect the full page layout.
-- **Note editing**: Switch between `16th / Triplet / 32nd` grids, click a beat or **box-select / `Shift + click` / `Shift + ← / →`** to select multiple hits and nudge their timing along the grid to fix alignment, and use the top drum strip to toggle drums, **Flam**, or **Clear**. Edits re-engrave automatically with full **Undo / Redo** support.
-  - Shortcuts: `Space` play/pause, `← / →` (or `,` / `.`) step by grid, `Ctrl/Cmd + ← / →` jump between hits, `Shift + click` multi-select hits, `Shift + ← / →` range-select hits, `Alt/Option + ← / →` nudge hits along the grid, `1–9 / 0` toggle drums, `F` flam, `Delete` clear, `Ctrl/Cmd + Z` undo.
-- **Layout & header**: Click the dashed boxes at the top of page 1 to edit the **title and byline**. Edit the **dashed number box on the right of any line** to change how many bars appear on that line (`Enter` updates only that line while keeping subsequent breaks; `Shift + Enter` reflows following lines to 4 bars per line), or click **Auto breaks** to restore automatic line breaks.
-- **Re-export**: Click **Export** in the top-right corner and choose any combination of **Reading** (PDF / PNG), **Editing** (MuseScore / MusicXML), **Arranging** (MIDI), or **Development** (JSON) to generate your updated local files.
-
-If you would like to help improve AutoDrum's recognition models, you can also opt in to upload a contribution package when exporting—see [How to Contribute](#how-to-contribute) below.
+- **Note editing**: Switch between `16th / 32nd / Triplet / Sextuplet` grids, click a beat or drag-select multiple hits, and use the top drum strip to toggle drums, **Flam**, or **Clear**, with full **Undo / Redo**.
+  - Shortcuts: `Space` play/pause, `← / →` (or `,` / `.`) step by grid, `Ctrl/Cmd + ← / →` jump between hits, `Shift + click / ← / →` multi-select and range-select, `Alt/Option + ← / →` nudge hits along the grid, `1–9 / 0` toggle drums, `F` flam, `Delete` clear, `Ctrl/Cmd + Z` undo.
+- **Layout & header**: Click the dashed boxes at the top of page 1 to edit the **title and byline**. Edit the dashed number box on the right of any line to change its bar count (`Enter` updates only that line; `Shift + Enter` reflows following lines to 4 bars per line), or click **Auto breaks** to restore automatic line breaks.
+- **Re-export**: Click **Export** in the top-right corner to regenerate updated scores and MIDI/JSON files, or export **Dynamic score videos (MP4)**—either **Full-score video** or **Video + single-line score** (available for video files or Bilibili/YouTube links)—with selectable **Full mix / Drums** audio and `720p / 1080p` quality.
 
 ## How to Contribute
 
