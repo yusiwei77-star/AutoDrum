@@ -3,6 +3,30 @@
 const TOKEN = document.querySelector('meta[name=token]').content;
 const SESSION = document.querySelector('meta[name=session]')?.content || '';
 const JOB_ID = document.querySelector('meta[name=job-id]').content;
+try {
+  if (
+    typeof window !== 'undefined'
+    && typeof URLSearchParams === 'function'
+    && window.history?.replaceState
+    && window.location?.search
+  ) {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('sid')) {
+      params.delete('sid');
+      const qs = params.toString();
+      const nextUrl = `${window.location.pathname || ''}${qs ? `?${qs}` : ''}${window.location.hash || ''}`;
+      window.history.replaceState(null, '', nextUrl);
+    }
+  }
+} catch {
+  // Ignore History API errors in constrained environments.
+}
+
+function withSessionQuery(url) {
+  if (!SESSION || !url) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}sid=${encodeURIComponent(SESSION)}`;
+}
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ON_MAC = /Mac/.test(navigator.platform);
 const MOD_KEY = ON_MAC ? '⌘' : 'Ctrl';
@@ -948,7 +972,9 @@ function buildDraftPayload() {
 }
 
 function pageSvgUrl(pageNum, version) {
-  return `/api/revise/${encodeURIComponent(JOB_ID)}/page/${pageNum}.svg?v=${encodeURIComponent(version || '')}`;
+  return withSessionQuery(
+    `/api/revise/${encodeURIComponent(JOB_ID)}/page/${pageNum}.svg?v=${encodeURIComponent(version || '')}`,
+  );
 }
 
 async function preloadRender(renderInfo) {
@@ -2862,7 +2888,7 @@ async function runUnifiedExport() {
       }
       const dlEl = $('modal-score-download');
       if (rev?.hosted) {
-        const dlUrl = res.download_url || res.primary_download_url || '';
+        const dlUrl = withSessionQuery(res.download_url || res.primary_download_url || '');
         $('modal-score-path').textContent = (res.files || []).join(' · ') || res.path || '';
         $('modal-score-reveal').hidden = true;
         dlEl.href = dlUrl || '#';
@@ -2945,9 +2971,10 @@ async function runUnifiedExport() {
         sizeEl.textContent = item.size_bytes ? `(${megabytes(item.size_bytes)})` : '';
         line.append(lbl, pathEl, sizeEl);
         if (rev?.hosted && item.download_url) {
+          const itemDlUrl = withSessionQuery(item.download_url);
           const link = document.createElement('a');
           link.className = 'plain-link';
-          link.href = item.download_url;
+          link.href = itemDlUrl;
           link.setAttribute('download', '');
           link.textContent = t('modalVideoDownload');
           line.append(link);
@@ -2968,7 +2995,7 @@ async function runUnifiedExport() {
       $('modal-video-result').hidden = rowNodes.length === 0;
       $('modal-result').hidden = false;
       if (rev?.hosted && items.length === 1 && !purposes.length && items[0].download_url) {
-        pendingAutoDownloadUrl = items[0].download_url;
+        pendingAutoDownloadUrl = withSessionQuery(items[0].download_url);
       }
     }
 
@@ -3585,11 +3612,11 @@ async function init() {
       }
     }
     if (rev.audio.mix) {
-      $('audio-mix').src = `/api/revise/${encodeURIComponent(JOB_ID)}/audio/mix`;
+      $('audio-mix').src = withSessionQuery(`/api/revise/${encodeURIComponent(JOB_ID)}/audio/mix`);
       activeTrack = 'mix';
     }
     if (rev.audio.drums) {
-      $('audio-drums').src = `/api/revise/${encodeURIComponent(JOB_ID)}/audio/drums`;
+      $('audio-drums').src = withSessionQuery(`/api/revise/${encodeURIComponent(JOB_ID)}/audio/drums`);
       if (!rev.audio.mix) activeTrack = 'drums';
     }
     await preloadRender(rev.render);

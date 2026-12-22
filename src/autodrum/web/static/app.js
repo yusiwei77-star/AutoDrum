@@ -436,7 +436,7 @@ function revisionView(job) {
           : (item.filename ? el('span', { class: 'path' }, item.filename) : null),
         item.download_url ? el('a', {
           class: 'plain-link',
-          href: item.download_url,
+          href: withHostedSid(item.download_url),
           download: true,
         }, t('downloadFile')) : (item.path ? el('button', {
           type: 'button', class: 'plain',
@@ -497,6 +497,12 @@ async function clearHistory() {
   }
 }
 
+function withHostedSid(url) {
+  if (!state.hosted || !activeSid || !url) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}sid=${encodeURIComponent(activeSid)}`;
+}
+
 function jobView(job) {
   let elapsed = null;
   if (job.status === 'downloading' && job.download_started !== null && job.download_started !== undefined) {
@@ -522,7 +528,7 @@ function jobView(job) {
         if (nonVideo.length > 1) {
           foot.push(el('a', {
             class: 'plain-link',
-            href: job.download_url,
+            href: withHostedSid(job.download_url),
             download: true,
           }, t('downloadAll')));
         }
@@ -536,7 +542,7 @@ function jobView(job) {
           const label = extCounts[ext] === 1 && FORMATS[ext] ? FORMATS[ext] : f.name;
           foot.push(el('a', {
             class: 'plain-link',
-            href: f.url,
+            href: withHostedSid(f.url),
             download: true,
           }, files.length === 1 ? `${t('downloadFile')} (${label})` : label));
         }
@@ -560,7 +566,7 @@ function jobView(job) {
     if (job.revision && job.revision.revisable) {
       foot.push(el('a', {
         class: 'plain-link',
-        href: `/revise/${encodeURIComponent(job.id)}`,
+        href: withHostedSid(`/revise/${encodeURIComponent(job.id)}`),
         target: '_blank',
         rel: 'noopener',
       }, t('revise')));

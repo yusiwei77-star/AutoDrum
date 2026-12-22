@@ -6474,9 +6474,15 @@ const ctx = vm.createContext({
   Boolean,
   Promise,
   Error,
+  URLSearchParams,
   document: fakeDoc,
   navigator: { platform: 'MacIntel', language: 'zh-CN' },
   localStorage: { getItem: () => null, setItem: () => {} },
+  location: { pathname: '/revise/job1', search: '?sid=sess&keep=1', hash: '#top' },
+  history: {
+    replaced: '',
+    replaceState(_s, _t, url) { this.replaced = url; },
+  },
   Image: class { set src(_v) { if (this.onload) this.onload(); } },
   fetch: async (path) => {
     const url = String(path);
@@ -6532,12 +6538,19 @@ ctx.globalThis = ctx;
 vm.runInContext(errorsSrc, ctx);
 vm.runInContext(
   `${reviseSrc}\n;globalThis.__runExport = () => runUnifiedExport();`
+  + 'globalThis.__pageSvgUrl = (p, v) => pageSvgUrl(p, v);'
   + 'globalThis.__setLang = (v) => { lang = v; renderExportModalLabels(); };',
   ctx,
 );
 
 (async () => {
   await new Promise((r) => setImmediate(r));
+
+  // 0. Strip ?sid= from address bar and preserve SESSION on hosted resource URLs
+  assert.strictEqual(ctx.history.replaced, '/revise/job1?keep=1#top');
+  assert.strictEqual(getEl('audio-mix').src, '/api/revise/job1/audio/mix?sid=sess');
+  assert.strictEqual(getEl('audio-drums').src, '/api/revise/job1/audio/drums?sid=sess');
+  assert.strictEqual(ctx.__pageSvgUrl(1, 'v1'), '/api/revise/job1/page/1.svg?v=v1&sid=sess');
 
   // 1. Dynamic video hints drop unnecessary "16:9 平滑滚动 / 上视频下谱" details
   ctx.__setLang('zh');
@@ -6558,7 +6571,7 @@ vm.runInContext(
   assert.deepStrictEqual(events, ['fetch:engrave', 'fetch:video']);
   assert.strictEqual(getEl('modal-score-result').hidden, false);
   assert.strictEqual(getEl('modal-score-download').hidden, false);
-  assert.strictEqual(getEl('modal-score-download').href, '/api/jobs/job1/download');
+  assert.strictEqual(getEl('modal-score-download').href, '/api/jobs/job1/download?sid=sess');
   assert.strictEqual(getEl('modal-video-result').hidden, false);
   assert.strictEqual(getEl('modal-video-res-list').children.length, 1);
   assert.strictEqual(getEl('modal-status').textContent, '导出完成');
@@ -6572,7 +6585,7 @@ vm.runInContext(
   await ctx.__runExport();
   assert.deepStrictEqual(
     events,
-    ['fetch:engrave', 'fetch:contrib', 'download:/api/jobs/job1/download'],
+    ['fetch:engrave', 'fetch:contrib', 'download:/api/jobs/job1/download?sid=sess'],
   );
 
   // 4. Single video + Contrib: defer MP4 download until after /contrib finishes
@@ -6586,7 +6599,7 @@ vm.runInContext(
     [
       'fetch:video',
       'fetch:contrib',
-      'download:/api/jobs/job1/download?file=song-dynamic-score.mp4',
+      'download:/api/jobs/job1/download?file=song-dynamic-score.mp4&sid=sess',
     ],
   );
 
@@ -6598,7 +6611,7 @@ vm.runInContext(
   await ctx.__runExport();
   assert.deepStrictEqual(
     events,
-    ['fetch:video', 'download:/api/jobs/job1/download?file=song-dynamic-score.mp4'],
+    ['fetch:video', 'download:/api/jobs/job1/download?file=song-dynamic-score.mp4&sid=sess'],
   );
 
   // 6. Score only: auto-download ZIP at completion
@@ -6607,7 +6620,7 @@ vm.runInContext(
   getEl('export-contrib-cb').checked = false;
   events.length = 0;
   await ctx.__runExport();
-  assert.deepStrictEqual(events, ['fetch:engrave', 'download:/api/jobs/job1/download']);
+  assert.deepStrictEqual(events, ['fetch:engrave', 'download:/api/jobs/job1/download?sid=sess']);
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -6617,6 +6630,150 @@ vm.runInContext(
         [node, '-e', driver_js, str(errors_js_path), str(revise_js_path), json.dumps(rev_doc)],
         check=True,
     )
+
+
+def test_hosted_session_cookie_resync_sid_fallback_and_html_revise_errors(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, port = serve(
+        FakePipeline,
+        hosted=True,
+        max_upload_bytes=1024 * 1024,
+        max_duration_seconds=None,
+        allowed_hosts=['autodrum.siweiyu.com'],
+    )
+    wait_for(port, lambda s: s['warmup']['state'] == 'ready')
+
+    # 1. Cookie SameSite uses Lax on standalone HTTPS domain, None only on embedded iframe hosts
+    for host, expected_ss in (
+        ('autodrum.siweiyu.com', 'SameSite=Lax; Secure'),
+        ('user-autodrum.hf.space', 'SameSite=None; Secure'),
+    ):
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        conn.request('GET', '/', headers={'Host': host, 'X-Forwarded-Proto': 'https'})
+        resp = conn.getresponse()
+        resp.read()
+        sc = resp.getheader('Set-Cookie', '')
+        conn.close()
+        assert resp.status == 200
+        assert expected_ss in sc, f'{host}: {sc}'
+
+    # 2. Reproduce two-session overwrite: sid_a in tab, sid_b in browser Cookie
+    sid_a, tok_a, _, _ = _open_hosted_session(port, host='autodrum.siweiyu.com')
+    sid_b, _tok_b, _, _ = _open_hosted_session(port, host='autodrum.siweiyu.com')
+    stale_cookie = f'{server_mod.SESSION_COOKIE}={sid_b}'
+
+    # /api/state?sid=<sid_a>, /api/events?sid=<sid_a>, and POST /api/jobs re-sync Set-Cookie=<sid_a>
+    conn_st = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn_st.request('GET', f'/api/state?sid={quote(sid_a)}', headers={'Cookie': stale_cookie})
+    resp_st = conn_st.getresponse()
+    resp_st.read()
+    sc_state = resp_st.getheader('Set-Cookie', '')
+    conn_st.close()
+    assert resp_st.status == 200 and f'{server_mod.SESSION_COOKIE}={sid_a}' in sc_state
+
+    conn_ev = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn_ev.request('GET', f'/api/events?sid={quote(sid_a)}', headers={'Cookie': stale_cookie})
+    resp_ev = conn_ev.getresponse()
+    sc_events = resp_ev.getheader('Set-Cookie', '')
+    conn_ev.close()
+    assert resp_ev.status == 200 and f'{server_mod.SESSION_COOKIE}={sid_a}' in sc_events
+
+    conn_up = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn_up.request(
+        'POST',
+        '/api/jobs',
+        body=b'audio',
+        headers={
+            'Cookie': stale_cookie,
+            'X-Session': sid_a,
+            'X-Token': tok_a,
+            'X-File-Name': 'race.mp3',
+            'X-Kind': 'song',
+            'X-Purposes': 'read',
+            'Content-Type': 'application/octet-stream',
+        },
+    )
+    resp_up = conn_up.getresponse()
+    job_id = json.loads(resp_up.read())['id']
+    sc_upload = resp_up.getheader('Set-Cookie', '')
+    conn_up.close()
+    assert resp_up.status == 201 and f'{server_mod.SESSION_COOKIE}={sid_a}' in sc_upload
+
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        _, snap_a = call(port, 'GET', '/api/state', headers={'X-Session': sid_a})
+        if snap_a['jobs'] and snap_a['jobs'][0]['status'] == 'done':
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError('hosted job did not finish')
+    cache_dir = tmp_path / 'rev_cache_fallback'
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / 'raw_prediction.json').write_text('{}', encoding='utf-8')
+    with app._lock:
+        app.jobs[job_id].cache_dir = cache_dir
+        app.jobs[job_id].revision['revisable'] = True
+
+    # 3. GET /revise/<id>?sid=<sid_a> works even when Cookie holds sid_b, and refreshes Cookie=<sid_a>
+    conn_rev = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn_rev.request(
+        'GET', f'/revise/{quote(job_id)}?sid={quote(sid_a)}', headers={'Cookie': stale_cookie}
+    )
+    resp_rev = conn_rev.getresponse()
+    rev_html = resp_rev.read()
+    sc_rev = resp_rev.getheader('Set-Cookie', '')
+    conn_rev.close()
+    assert resp_rev.status == 200
+    assert f'<meta name="session" content="{sid_a}"'.encode() in rev_html
+    assert f'{server_mod.SESSION_COOKIE}={sid_a}' in sc_rev
+
+    # 4. GET /revise/<id> auth/404 failures render friendly HTML; /api/revise/<id> stays JSON
+    for url, caller_headers, expected_status in (
+        (f'/revise/{quote(job_id)}', {'Cookie': stale_cookie}, 403),
+        ('/revise/no_such_job', {}, 404),
+    ):
+        conn_err = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        conn_err.request('GET', url, headers=caller_headers)
+        resp_err = conn_err.getresponse()
+        body_err = resp_err.read()
+        ctype = resp_err.getheader('Content-Type', '')
+        conn_err.close()
+        assert resp_err.status == expected_status
+        assert ctype.startswith('text/html')
+        assert b'href="/"' in body_err
+        assert sid_a.encode() not in body_err and tok_a.encode() not in body_err
+
+    st_api_403, json_403 = call(
+        port, 'GET', f'/api/revise/{quote(job_id)}', headers={'Cookie': stale_cookie}
+    )
+    st_api_404, json_404 = call(port, 'GET', '/api/revise/no_such_job')
+    assert st_api_403 == 403 and json_403['error'] == 'reload the page'
+    assert st_api_404 == 404 and json_404['error'] == 'revision session not available'
+
+    # 5. app.js attaches withHostedSid to hosted download & /revise/ links
+    app_js = (server_mod.STATIC_DIR / 'app.js').read_text(encoding='utf-8')
+    assert 'withHostedSid(item.download_url)' in app_js
+    assert 'withHostedSid(job.download_url)' in app_js
+    assert 'withHostedSid(f.url)' in app_js
+    assert 'withHostedSid(`/revise/${encodeURIComponent(job.id)}`)' in app_js
+    node = shutil.which('node')
+    if node is not None:
+        subprocess.run([node, '--check', str(server_mod.STATIC_DIR / 'app.js')], check=True)
+        vm_check = (
+            'const fs=require("fs"),vm=require("vm"),assert=require("assert");'
+            'const m=fs.readFileSync(process.argv[1],"utf8")'
+            '.match(/function withHostedSid\\(url\\)[\\s\\S]*?^\\}/m);'
+            'assert.ok(m);'
+            'const ctx={state:{hosted:true},activeSid:"s/1"};'
+            'vm.runInNewContext(m[0],ctx);'
+            'assert.strictEqual(ctx.withHostedSid("/revise/j1"),"/revise/j1?sid=s%2F1");'
+            'assert.strictEqual(ctx.withHostedSid("/dl?file=a.pdf"),"/dl?file=a.pdf&sid=s%2F1");'
+            'ctx.state.hosted=false;'
+            'assert.strictEqual(ctx.withHostedSid("/revise/j1"),"/revise/j1");'
+        )
+        subprocess.run([node, '-e', vm_check, str(server_mod.STATIC_DIR / 'app.js')], check=True)
+
 
 
 

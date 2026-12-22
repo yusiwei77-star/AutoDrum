@@ -88,6 +88,18 @@ HOSTED_REVISE_MAX_RENDERS = 30
 HOSTED_VIDEO_WINDOW_SECONDS = 600.0
 HOSTED_VIDEO_MAX_EXPORTS = 6
 MAX_HOSTED_SESSIONS = 4096
+# Hosts that embed AutoDrum inside cross-site iframes and therefore need SameSite=None cookies.
+_EMBEDDED_IFRAME_HOST_PATTERNS: tuple[str, ...] = (
+    '*.hf.space',
+    'huggingface.co',
+    '*.huggingface.co',
+    '*.ms.show',
+    'modelscope.cn',
+    '*.modelscope.cn',
+    '*.modelscope.ai',
+    '*.modelscope.net',
+    '*.data.aliyun.com',
+)
 _FFMPEG_DURATION_RE = re.compile(r'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)')
 _FFMPEG_AUDIO_STREAM_RE = re.compile(r'Stream\s+#\d+:\d+[^\n]*Audio:')
 _FFMPEG_TIME_RE = re.compile(r'time=(\d+):(\d+):(\d+(?:\.\d+)?)')
@@ -2149,8 +2161,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != 'HEAD':
             self.wfile.write(body)
 
-    def _json(self, status: int, payload: dict[str, Any]) -> None:
-        self._send(status, json.dumps(payload, ensure_ascii=False).encode('utf-8'))
+    def _json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self._send(
+            status,
+            json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+            extra_headers=extra_headers,
+        )
 
     def _query_param(self, name: str) -> str | None:
         values = parse_qs(urlsplit(self.path).query).get(name)
@@ -2182,9 +2204,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def _session_cookie_header(self, sid: str) -> dict[str, str]:
         proto = self.headers.get('X-Forwarded-Proto', '').split(',')[0].strip().lower()
-        attrs = 'Path=/; HttpOnly; SameSite=None; Secure' if proto == 'https' else (
-            'Path=/; HttpOnly; SameSite=Lax'
-        )
+        if proto == 'https':
+            host = self.headers.get('Host', '').strip().lower()
+            hostname = host.rsplit(':', 1)[0] if (':' in host and not host.endswith(']')) else host
+            same_site = (
+                'None'
+                if any(fnmatch.fnmatch(hostname, pat) for pat in _EMBEDDED_IFRAME_HOST_PATTERNS)
+                else 'Lax'
+            )
+            attrs = f'Path=/; HttpOnly; SameSite={same_site}; Secure'
+        else:
+            attrs = 'Path=/; HttpOnly; SameSite=Lax'
         return {'Set-Cookie': f'{SESSION_COOKIE}={sid}; {attrs}'}
 
     def _client_ip(self) -> str:
@@ -2333,7 +2363,8 @@ class Handler(BaseHTTPRequestHandler):
             sid = self._request_sid() if self.app.hosted else None
             if self.app.hosted and self.app.session_token(sid) is None:
                 sid = None
-            self._json(HTTPStatus.OK, self.app.snapshot(sid))
+            extra = self._session_cookie_header(sid) if (self.app.hosted and sid) else None
+            self._json(HTTPStatus.OK, self.app.snapshot(sid), extra_headers=extra)
         elif path == '/api/events':
             self._events()
         elif len(parts) == 3 and parts[:2] == ['api', 'donate']:
@@ -2557,7 +2588,7 @@ class Handler(BaseHTTPRequestHandler):
     # Revision handlers -------------------------------------------------------------------------
 
     def _serve_revise_page(self, job_id: str) -> None:
-        target = self._revise_owned_target(job_id)
+        target = self._revise_owned_target(job_id, html_error=True)
         if target is None:
             return
         job, _cache_dir, _lock = target
@@ -2785,11 +2816,66 @@ class Handler(BaseHTTPRequestHandler):
         self.app._publish({'type': 'job', 'job': payload}, target_sid=owner_sid)
         return payload['revision']
 
-    def _revise_owned_target(self, job_id: str) -> tuple[Job, Path, threading.Lock] | None:
+    def _send_revise_error_page(self, status: HTTPStatus, *, expired_session: bool) -> None:
+        if expired_session:
+            title = '会话已过期或无访问权限 · AutoDrum'
+            heading = '无法打开鼓谱修订页面'
+            zh_msg = (
+                '当前页面会话已过期或与浏览器记录不一致，无法验证该任务的访问权限。'
+                '请返回 AutoDrum 首页刷新后再打开或重新扒谱。'
+            )
+            en_msg = (
+                'This revision session has expired or belongs to another tab. '
+                'Return to AutoDrum and refresh the page to reopen or start a new transcription.'
+            )
+        else:
+            title = '鼓谱任务不存在或已过期 · AutoDrum'
+            heading = '找不到对应的鼓谱修订页面'
+            zh_msg = '该在线任务可能已超过保留期限（1 小时自动清理）或链接已失效，请返回首页重新上传。'
+            en_msg = 'This revision session is unavailable or has expired. Return to AutoDrum to start again.'
+        body = (
+            '<!doctype html>\n'
+            '<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            f'<title>{html.escape(title)}</title>\n'
+            '<link rel="icon" type="image/svg+xml" href="/favicon.svg">\n'
+            "<script>(function(){try{var m=localStorage.getItem('theme');"
+            "if(m==='light'||m==='dark')document.documentElement.dataset.theme=m;"
+            '}catch(e){}})();</script>\n'
+            '<style>\n'
+            ':root{--bg:#faf9f6;--text:#1c1b19;--muted:#6d6b65;--rule:#e3e0d9;--accent:#8a6343;color-scheme:light;}\n'
+            ':root[data-theme="dark"]{--bg:#161615;--text:#e7e5e0;--muted:#9a978f;--rule:#2c2b28;--accent:#c8a27a;color-scheme:dark;}\n'
+            '@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){'
+            '--bg:#161615;--text:#e7e5e0;--muted:#9a978f;--rule:#2c2b28;--accent:#c8a27a;color-scheme:dark;}}\n'
+            'body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;'
+            'padding:24px;background:var(--bg);color:var(--text);'
+            'font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;}\n'
+            '.card{max-width:460px;width:100%;padding:28px 26px;border:1px solid var(--rule);border-radius:10px;}\n'
+            'h1{margin:0 0 12px;font-size:19px;font-weight:600;}\n'
+            'p{margin:0 0 10px;color:var(--muted);}\n'
+            '.en{font-size:13px;margin-bottom:20px;}\n'
+            '.btn{display:inline-block;padding:8px 16px;border-radius:6px;background:var(--accent);'
+            'color:#fff;text-decoration:none;font-weight:500;}\n'
+            '.btn:hover{opacity:.9;}\n'
+            '</style>\n</head>\n<body>\n<main class="card">\n'
+            f'<h1>{html.escape(heading)}</h1>\n'
+            f'<p>{html.escape(zh_msg)}</p>\n'
+            f'<p class="en">{html.escape(en_msg)}</p>\n'
+            '<a class="btn" href="/">返回 AutoDrum 首页 / Back to AutoDrum</a>\n'
+            '</main>\n</body>\n</html>\n'
+        ).encode('utf-8')
+        self._send(status, body, 'text/html; charset=utf-8')
+
+    def _revise_owned_target(
+        self, job_id: str, *, html_error: bool = False
+    ) -> tuple[Job, Path, threading.Lock] | None:
         self.app.prune_expired_jobs()
         target = self.app.revise_target(job_id)
         if target is None:
-            self._json(HTTPStatus.NOT_FOUND, {'error': 'revision session not available'})
+            if html_error:
+                self._send_revise_error_page(HTTPStatus.NOT_FOUND, expired_session=False)
+            else:
+                self._json(HTTPStatus.NOT_FOUND, {'error': 'revision session not available'})
             return None
         job, cache_dir, lock = target
         if self.app.hosted and not self._owns_sid(job.owner_sid):
@@ -2801,7 +2887,10 @@ class Handler(BaseHTTPRequestHandler):
                 status=403,
                 reason='session',
             )
-            self._json(HTTPStatus.FORBIDDEN, {'error': 'reload the page'})
+            if html_error:
+                self._send_revise_error_page(HTTPStatus.FORBIDDEN, expired_session=True)
+            else:
+                self._json(HTTPStatus.FORBIDDEN, {'error': 'reload the page'})
             return None
         return job, cache_dir, lock
 
@@ -3582,7 +3671,8 @@ class Handler(BaseHTTPRequestHandler):
             owner_sid=sid,
             client_ip=client_ip,
         )
-        self._json(HTTPStatus.CREATED, {'id': job.id, 'name': job.name})
+        extra = self._session_cookie_header(sid) if (self.app.hosted and sid) else None
+        self._json(HTTPStatus.CREATED, {'id': job.id, 'name': job.name}, extra_headers=extra)
 
     def _reject_oversized_upload(self, length: int) -> None:
         if length <= (1 << 20):
@@ -3792,7 +3882,8 @@ class Handler(BaseHTTPRequestHandler):
             owner_sid=sid, client_ip=client_ip, size_bytes=written_bytes,
             duration_seconds=duration,
         )
-        self._json(HTTPStatus.CREATED, {'id': job.id, 'name': job.name})
+        extra = self._session_cookie_header(sid) if (self.app.hosted and sid) else None
+        self._json(HTTPStatus.CREATED, {'id': job.id, 'name': job.name}, extra_headers=extra)
 
     def _events(self) -> None:
         sid = self._request_sid() if self.app.hosted else None
@@ -3802,6 +3893,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
         self.send_header('Cache-Control', 'no-store')
+        if self.app.hosted and sid:
+            for k, v in self._session_cookie_header(sid).items():
+                self.send_header(k, v)
         self.end_headers()
         try:
             first = json.dumps(
@@ -3847,15 +3941,7 @@ def make_server(app: App, host: str = '127.0.0.1', port: int = 8765, tries: int 
                     '127.0.0.1',
                     'localhost',
                     '[::1]',
-                    '*.hf.space',
-                    'huggingface.co',
-                    '*.huggingface.co',
-                    '*.ms.show',
-                    'modelscope.cn',
-                    '*.modelscope.cn',
-                    '*.modelscope.ai',
-                    '*.modelscope.net',
-                    '*.data.aliyun.com',
+                    *_EMBEDDED_IFRAME_HOST_PATTERNS,
                 }
             )
         app.allowed_hosts = allowed
