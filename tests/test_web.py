@@ -6751,9 +6751,10 @@ def test_hosted_session_cookie_resync_sid_fallback_and_html_revise_errors(
     assert st_api_403 == 403 and json_403['error'] == 'reload the page'
     assert st_api_404 == 404 and json_404['error'] == 'revision session not available'
 
-    # 5. app.js attaches withHostedSid to hosted download & /revise/ links
+    # 5. app.js attaches withHostedSid to hosted download & /revise/ links (not per-history links)
     app_js = (server_mod.STATIC_DIR / 'app.js').read_text(encoding='utf-8')
-    assert 'withHostedSid(item.download_url)' in app_js
+    assert 'item.download_url' not in app_js
+    assert 'revealFile(item.path' not in app_js
     assert 'withHostedSid(job.download_url)' in app_js
     assert 'withHostedSid(f.url)' in app_js
     assert 'withHostedSid(`/revise/${encodeURIComponent(job.id)}`)' in app_js

@@ -433,15 +433,7 @@ function revisionView(job) {
         el('span', {}, diffText),
         item.submission_id
           ? el('span', { class: 'path' }, `#${String(item.submission_id).slice(0, 8)}`)
-          : (item.filename ? el('span', { class: 'path' }, item.filename) : null),
-        item.download_url ? el('a', {
-          class: 'plain-link',
-          href: withHostedSid(item.download_url),
-          download: true,
-        }, t('downloadFile')) : (item.path ? el('button', {
-          type: 'button', class: 'plain',
-          onclick: () => revealFile(item.path, job.out_dir),
-        }, t('reveal')) : null));
+          : null);
     }))
     : null;
 
