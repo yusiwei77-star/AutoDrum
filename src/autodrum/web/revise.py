@@ -441,8 +441,11 @@ def capture_revision_assets(
     meta: ScoreMetadata | None,
     title: str | None,
     byline: str | None,
+    copy_source_video: bool = False,
+    scrub_paths: bool = False,
 ) -> None:
     """Persist acoustic features, lossless/playback stems, beat logits, and raw metadata."""
+    from autodrum.dynamic_video import capture_source_video
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     npz_tmp = cache_dir / '.drum_logmel.tmp.npz'
@@ -501,6 +504,16 @@ def capture_revision_assets(
     first_num = int(raw_bars[0].get('numerator', 4)) if raw_bars else 4
     first_den = int(raw_bars[0].get('denominator', 4)) if raw_bars else 4
     bpm = float(meta.bpm) if meta is not None else _infer_bpm_from_bars(raw_bars)
+    video_meta = (
+        capture_source_video(
+            source,
+            cache_dir,
+            copy_file=copy_source_video,
+            scrub_paths=scrub_paths,
+        )
+        if kind != 'mel'
+        else {'has_video': False}
+    )
 
     doc = dict(result)
     doc['revision_meta'] = {
@@ -523,6 +536,7 @@ def capture_revision_assets(
         'has_drums_flac': has_drums_flac,
         'drums_peak_scale': drums_peak_scale,
         'has_beat_evidence': has_beat_evidence,
+        **video_meta,
     }
     atomic_write_json(cache_dir / 'raw_prediction.json', doc)
 
@@ -560,6 +574,8 @@ def _sort_labels(labels: Iterable[str]) -> list[str]:
 def _infer_subdivision(ticks: Sequence[int]) -> int:
     if any(tk % 60 == 0 and tk % 120 != 0 for tk in ticks):
         return 32
+    if any(tk % 80 == 0 and tk % 120 != 0 and tk % 160 != 0 for tk in ticks):
+        return 24
     if any(tk % 160 == 0 and tk % 120 != 0 for tk in ticks):
         return 12
     return 16
@@ -841,7 +857,7 @@ def validate_and_normalize_bars(
             raise ValueError(f'invalid bar payload at index {idx}')
         dur = int(orig['duration_ticks'])
         subdiv = int(client.get('subdivision', orig['subdivision']))
-        if subdiv not in (12, 16, 32):
+        if subdiv not in (12, 16, 24, 32):
             subdiv = 16
         raw_events = client.get('events') or []
         if not isinstance(raw_events, list):
@@ -1150,8 +1166,11 @@ def load_revision_state(
     job_meta: dict[str, Any],
     *,
     offline: bool = False,
+    allow_url_downloads: bool = False,
+    hosted: bool = False,
 ) -> dict[str, Any]:
     """Load merged initial prediction + draft state + MuseScore SVG layout for `/revise/<id>`."""
+    from autodrum.dynamic_video import resolve_video_capabilities
     raw_doc = _read_json(cache_dir / 'raw_prediction.json')
     meta = raw_doc.get('revision_meta') or {}
     original_bars = initial_bars_from_prediction(raw_doc)
@@ -1194,6 +1213,13 @@ def load_revision_state(
     )
     has_mix = (cache_dir / 'mix.mp3').is_file()
     has_drums = (cache_dir / 'drums.mp3').is_file()
+    video = resolve_video_capabilities(
+        cache_dir,
+        source_url=job_meta.get('source_url'),
+        allow_url_downloads=allow_url_downloads,
+        offline=offline,
+        allow_external_path=not hosted,
+    )
 
     return {
         'job_id': job_meta.get('id'),
@@ -1211,6 +1237,7 @@ def load_revision_state(
         'denominator': meta.get('denominator', 4),
         'duration_seconds': meta.get('duration_seconds', 0.0),
         'audio': {'mix': has_mix, 'drums': has_drums},
+        'video': video,
         'kit': KIT_META,
         'mutex_groups': [list(g) for g in MUTEX_GROUPS],
         'auto_system_breaks': auto_breaks,

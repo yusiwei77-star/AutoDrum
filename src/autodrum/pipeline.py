@@ -124,6 +124,7 @@ class RunOptions:
     byline: str | None = None
     cache_dir: Path | None = None
     scrub_paths: bool = False
+    copy_source_video: bool = False
     max_duration_seconds: float | None = None
 
 
@@ -482,5 +483,7 @@ class Pipeline:
                 meta=cached_meta,
                 title=options.title or name,
                 byline=options.byline,
+                copy_source_video=options.copy_source_video,
+                scrub_paths=options.scrub_paths,
             )
         return RunResult(result=result, files=files, meter_bpm=meter_bpm, warning=warning)

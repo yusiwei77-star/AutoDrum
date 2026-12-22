@@ -8,6 +8,7 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -15,7 +16,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urljoin, urlsplit
 
-# Video files are read for their audio track.
+# Video files are read for their audio track (and optionally kept for video-score export).
+VIDEO_EXTENSIONS = frozenset({'.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi'})
 AUDIO_EXTENSIONS = frozenset({
     '.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg', '.opus', '.aif', '.aiff', '.wma', '.caf',
     '.mp4', '.mov', '.mkv', '.webm',
@@ -23,6 +25,7 @@ AUDIO_EXTENSIONS = frozenset({
 
 MAX_DURATION_SECONDS = 20 * 60
 MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
+MAX_VIDEO_DOWNLOAD_BYTES = 500 * 1024 * 1024
 
 CONTENT_TYPE_EXTS: dict[str, str] = {
     'audio/mpeg': '.mp3',
@@ -295,7 +298,7 @@ def _open_direct(url: str, *, method: str, extra_headers: dict[str, str] | None 
     return opener.open(req, timeout=timeout)
 
 
-def _probe_direct(url: str) -> ResolvedMedia | None:
+def _probe_direct(url: str, *, max_bytes: int = MAX_DOWNLOAD_BYTES) -> ResolvedMedia | None:
     if _is_platform_host(urlsplit(url).hostname):
         return None
     check_public_host(url)
@@ -337,8 +340,8 @@ def _probe_direct(url: str) -> ResolvedMedia | None:
         check_public_host(final_url)
         status = getattr(resp, 'status', None) or resp.getcode() or 200
         total_bytes = _response_total_bytes(resp.headers, status)
-        if total_bytes is not None and total_bytes > MAX_DOWNLOAD_BYTES:
-            limit_mb = MAX_DOWNLOAD_BYTES // (1024 * 1024)
+        if total_bytes is not None and total_bytes > max_bytes:
+            limit_mb = max_bytes // (1024 * 1024)
             raise FetchError(f'file is too large (maximum is {limit_mb} MB)')
         ctype = _raw_content_type(resp.headers)
         disp_name = _disposition_filename(resp.headers)
@@ -359,7 +362,12 @@ def _probe_direct(url: str) -> ResolvedMedia | None:
 
 
 def _download_direct(
-    url: str, dest_dir: Path, stem: str, *, ext_hint: str | None = None
+    url: str,
+    dest_dir: Path,
+    stem: str,
+    *,
+    ext_hint: str | None = None,
+    max_bytes: int = MAX_DOWNLOAD_BYTES,
 ) -> DownloadedMedia:
     check_public_host(url)
     try:
@@ -375,8 +383,8 @@ def _download_direct(
         check_public_host(final_url)
         status = getattr(resp, 'status', None) or resp.getcode() or 200
         total_bytes = _response_total_bytes(resp.headers, status)
-        if total_bytes is not None and total_bytes > MAX_DOWNLOAD_BYTES:
-            limit_mb = MAX_DOWNLOAD_BYTES // (1024 * 1024)
+        if total_bytes is not None and total_bytes > max_bytes:
+            limit_mb = max_bytes // (1024 * 1024)
             raise FetchError(f'file is too large (maximum is {limit_mb} MB)')
         ctype = _raw_content_type(resp.headers)
         disp_name = _disposition_filename(resp.headers)
@@ -391,8 +399,8 @@ def _download_direct(
                 if not chunk:
                     break
                 written += len(chunk)
-                if written > MAX_DOWNLOAD_BYTES:
-                    limit_mb = MAX_DOWNLOAD_BYTES // (1024 * 1024)
+                if written > max_bytes:
+                    limit_mb = max_bytes // (1024 * 1024)
                     raise FetchError(f'file is too large (maximum is {limit_mb} MB)')
                 fp.write(chunk)
         if written == 0:
@@ -573,21 +581,22 @@ def _find_downloaded_file(dest_dir: Path, stem: str, info: dict[str, Any] | None
     return None
 
 
+def _ytdlp_match_filter(entry: dict[str, Any], *, incomplete: bool = False) -> str | None:
+    del incomplete
+    if entry.get('is_live') or entry.get('live_status') == 'is_live':
+        return 'live streams are not supported'
+    dur = entry.get('duration')
+    if dur is not None and float(dur) > MAX_DURATION_SECONDS:
+        mins = int(round(float(dur) / 60))
+        max_mins = MAX_DURATION_SECONDS // 60
+        return f'audio is too long ({mins} min); maximum is {max_mins} min'
+    return None
+
+
 def _ytdlp_download(url: str, dest_dir: Path, stem: str) -> DownloadedMedia:
     yt_dlp = _import_ytdlp()
     out_path: Path | None = None
     info: dict[str, Any] | None = None
-
-    def match_filter(entry: dict[str, Any], *, incomplete: bool = False) -> str | None:
-        del incomplete
-        if entry.get('is_live') or entry.get('live_status') == 'is_live':
-            return 'live streams are not supported'
-        dur = entry.get('duration')
-        if dur is not None and float(dur) > MAX_DURATION_SECONDS:
-            mins = int(round(float(dur) / 60))
-            max_mins = MAX_DURATION_SECONDS // 60
-            return f'audio is too long ({mins} min); maximum is {max_mins} min'
-        return None
 
     try:
         use_sys_certs = _use_system_ssl_certs()
@@ -602,7 +611,7 @@ def _ytdlp_download(url: str, dest_dir: Path, stem: str) -> DownloadedMedia:
                 'retries': 2,
                 'quiet': True,
                 'no_warnings': True,
-                'match_filter': match_filter,
+                'match_filter': _ytdlp_match_filter,
                 'logger': logger,
             }
             if use_sys_certs:
@@ -691,3 +700,134 @@ def download_media(raw_url: str, dest_dir: Path, stem: str) -> DownloadedMedia:
     if direct is not None:
         return _download_direct(direct.url, dest_dir, stem, ext_hint=direct.ext)
     return _ytdlp_download(url, dest_dir, stem)
+
+
+def download_video(
+    raw_url: str,
+    dest_dir: Path,
+    stem: str,
+    *,
+    max_height: int = 1080,
+) -> Path:
+    """Download video (<= `max_height`p) from a URL into `dest_dir/<stem>.<ext>`."""
+    from audioprep.decode import find_ffmpeg
+    from autodrum.dynamic_video import probe_video_stream
+
+    url = extract_url(raw_url)
+    check_public_host(url)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=f'.{stem}-vid-', dir=str(dest_dir)))
+
+    try:
+        direct = _probe_direct(url, max_bytes=MAX_VIDEO_DOWNLOAD_BYTES)
+        out_path: Path | None = None
+        if direct is not None and direct.ext in VIDEO_EXTENSIONS:
+            media = _download_direct(
+                direct.url,
+                stage_dir,
+                stem,
+                ext_hint=direct.ext,
+                max_bytes=MAX_VIDEO_DOWNLOAD_BYTES,
+            )
+            out_path = media.path
+        else:
+            max_h = max(360, int(max_height))
+            fmt = (
+                f'bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/'
+                f'bestvideo[height<={max_h}]+bestaudio/'
+                f'best[height<={max_h}][ext=mp4]/'
+                f'best[height<={max_h}]/best'
+            )
+            ffmpeg_bin = find_ffmpeg()
+            use_sys_certs = _use_system_ssl_certs()
+            yt_dlp = _import_ytdlp()
+
+            if yt_dlp is not None:
+                logger = _QuietLogger()
+                opts: dict[str, Any] = {
+                    'format': fmt,
+                    'merge_output_format': 'mp4',
+                    'outtmpl': str(stage_dir / f'{stem}.%(ext)s'),
+                    'noplaylist': True,
+                    'max_filesize': MAX_VIDEO_DOWNLOAD_BYTES,
+                    'socket_timeout': 30,
+                    'retries': 2,
+                    'quiet': True,
+                    'no_warnings': True,
+                    'match_filter': _ytdlp_match_filter,
+                    'logger': logger,
+                }
+                if ffmpeg_bin:
+                    opts['ffmpeg_location'] = ffmpeg_bin
+                if use_sys_certs:
+                    opts['compat_opts'] = {'no-certifi'}
+                try:
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        raw_info = ydl.extract_info(url, download=True)
+                        if not isinstance(raw_info, dict):
+                            raise FetchError('could not download video from URL', status=502)
+                        info = _unwrap_and_validate_info(raw_info, url)
+                        out_path = _find_downloaded_file(stage_dir, stem, info, ydl)
+                except FetchError:
+                    raise
+                except Exception as exc:
+                    detail = '\n'.join(logger.errors) or str(exc)
+                    raise FetchError(_friendly_ytdlp_error(detail, url), status=502) from exc
+            else:
+                exe = shutil.which('yt-dlp')
+                if exe is None:
+                    raise FetchError(
+                        "yt-dlp is not installed; install it with 'pip install yt-dlp'"
+                    )
+                cmd = [
+                    exe,
+                    '--no-playlist',
+                    '--no-warnings',
+                    '--print',
+                    'after_move:filepath',
+                    '-f',
+                    fmt,
+                    '--merge-output-format',
+                    'mp4',
+                    '--max-filesize',
+                    str(MAX_VIDEO_DOWNLOAD_BYTES),
+                    '--match-filter',
+                    f'!is_live & duration<={MAX_DURATION_SECONDS}',
+                    '-o',
+                    str(stage_dir / f'{stem}.%(ext)s'),
+                ]
+                if ffmpeg_bin:
+                    cmd += ['--ffmpeg-location', ffmpeg_bin]
+                if use_sys_certs:
+                    cmd += ['--compat-options', 'no-certifi']
+                cmd += ['--', url]
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise FetchError(f'video download failed: {exc}', status=502) from exc
+                if proc.returncode != 0:
+                    raise FetchError(_friendly_ytdlp_error(proc.stderr, url), status=502)
+                lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+                if lines and Path(lines[-1]).is_file():
+                    out_path = Path(lines[-1])
+                else:
+                    out_path = _find_downloaded_file(stage_dir, stem)
+
+        if out_path is None or not out_path.is_file():
+            raise FetchError('video download produced no file', status=502)
+        if out_path.stat().st_size == 0:
+            raise FetchError('downloaded video file is empty', status=502)
+        if out_path.stat().st_size > MAX_VIDEO_DOWNLOAD_BYTES:
+            limit_mb = MAX_VIDEO_DOWNLOAD_BYTES // (1024 * 1024)
+            raise FetchError(f'file is too large (maximum is {limit_mb} MB)')
+        if probe_video_stream(out_path) is None:
+            raise FetchError('downloaded file does not contain a video stream', status=502)
+
+        ext = out_path.suffix.lower() or '.mp4'
+        for stale in dest_dir.glob(f'{stem}.*'):
+            stale.unlink(missing_ok=True)
+        final_path = dest_dir / f'{stem}{ext}'
+        os.replace(out_path, final_path)
+        return final_path
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)

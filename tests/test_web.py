@@ -3588,10 +3588,17 @@ def test_index_inlines_initial_state_and_mode_attrs(serve, tmp_path: Path) -> No
 
 def test_revise_shift_validation_and_diff() -> None:
     from autodrum.web.revise import (
+        _infer_subdivision,
         compute_revision_diff,
         initial_bars_from_prediction,
         validate_and_normalize_bars,
     )
+
+    assert _infer_subdivision([0, 80, 160]) == 24
+    assert _infer_subdivision([0, 400]) == 24
+    assert _infer_subdivision([0, 240, 480]) == 16
+    assert _infer_subdivision([0, 160, 320]) == 12
+    assert _infer_subdivision([0, 60]) == 32
 
     raw_doc = {
         'quantized': {
@@ -3644,6 +3651,19 @@ def test_revise_shift_validation_and_diff() -> None:
     assert moved_out['origin'] == 'model'
     assert moved_out['source_time_seconds'] is None
     assert compute_revision_diff(orig_bars, cross_norm, [], None)['modified'] == 1
+
+    # 3. Sextuplet / 16th-triplet grid (subdivision=24, 80 ticks) is preserved on backend validation
+    sext_draft = json.loads(json.dumps(orig_bars))
+    sext_draft[0]['subdivision'] = 24
+    sext_draft[0]['events'].extend(
+        [
+            {'bar_tick': 80, 'labels': ['snare']},
+            {'bar_tick': 400, 'labels': ['tom_high_or_mid']},
+        ]
+    )
+    sext_norm = validate_and_normalize_bars(sext_draft, orig_bars)
+    assert sext_norm[0]['subdivision'] == 24
+    assert [e['bar_tick'] for e in sext_norm[0]['events']] == [80, 400, 480]
 
 
 def test_revise_js_keyboard_jump_range_select_and_shift() -> None:
@@ -4285,11 +4305,31 @@ const st = () => JSON.parse(JSON.stringify(ctx.__api.state()));
     s.rev.bars[1].events[0].labels,
     ['kick', 'hihat_open'],
   );
+  key('z', { metaKey: true });
+
+  // Sextuplet grid (subdivision=24, step=80): step from 0 -> 80, off-grid nudge 120 -> 160 / 80,
+  // and backward bar wrap lands on 1840 (last 80-tick slot in 1920-tick bar)
+  ctx.__api.setSubdiv(24);
+  ctx.__api.select(0, 0);
+  key('ArrowRight');
+  assert.strictEqual(st().selected.bar_tick, 80);
+  ctx.__api.select(1, 120);
+  key('ArrowRight', { altKey: true });
+  assert.strictEqual(st().selected.bar_tick, 160);
+  key('ArrowLeft', { altKey: true });
+  assert.strictEqual(st().selected.bar_tick, 80);
+  key('z', { metaKey: true });
+  key('z', { metaKey: true });
+  ctx.__api.select(1, 0);
+  key('ArrowLeft');
+  assert.deepStrictEqual([st().selected.barIndex, st().selected.bar_tick], [0, 1840]);
 })().catch((err) => {
   console.error(err);
   process.exit(1);
 });
 """
+    html_src = (revise_js_path.parent / 'revise.html').read_text(encoding='utf-8')
+    assert re.findall(r'data-subdiv="(\d+)"', html_src) == ['16', '32', '12', '24']
     subprocess.run(
         [node, '-e', driver_js, str(revise_js_path), json.dumps(rev_doc)],
         check=True,
@@ -5750,6 +5790,468 @@ def test_contrib_spool_and_hosted_async_upload(
     assert app._contrib_spool.pending_count() == 0
     assert len(delivered) == 2
     assert len(list(app._contrib_spool.uploaded_dir.glob('*.json'))) == 2
+
+
+def _make_web_test_mp4(
+    path: Path, *, width: int = 360, height: int = 640, duration: float = 2.0
+) -> Path:
+    from audioprep.decode import find_ffmpeg
+
+    ffmpeg = find_ffmpeg()
+    assert ffmpeg is not None
+    subprocess.run(
+        [
+            ffmpeg,
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-y',
+            '-f',
+            'lavfi',
+            '-i',
+            f'color=c=0x1e88e5:s={width}x{height}:r=15:d={duration}',
+            '-f',
+            'lavfi',
+            '-i',
+            f'sine=frequency=330:duration={duration}:sample_rate=44100',
+            '-c:v',
+            'libx264',
+            '-pix_fmt',
+            'yuv420p',
+            '-c:a',
+            'aac',
+            '-shortest',
+            str(path),
+        ],
+        check=True,
+        stdin=subprocess.DEVNULL,
+    )
+    return path
+
+
+def _install_fake_musescore_with_png(monkeypatch: pytest.MonkeyPatch) -> None:
+    from PIL import Image, ImageDraw
+
+    import scorecraft.engraver as engraver
+    import scorecraft.render as render_mod
+    from scorecraft.types import RenderReport
+
+    def fake_render(musicxml: Path, output_dir: Path, **kwargs: Any) -> RenderReport:
+        out_dir = Path(output_dir)
+        stem = Path(musicxml).stem
+        formats = tuple(kwargs.get('formats') or ())
+        outputs: dict[str, str] = {}
+        pages: dict[str, tuple[str, ...]] = {}
+        if 'mscz' in formats:
+            mscz = out_dir / f'{stem}.mscz'
+            mscz.write_bytes(b'fake-mscz')
+            outputs['mscz'] = str(mscz)
+        if 'pdf' in formats:
+            pdf = out_dir / f'{stem}.pdf'
+            pdf.write_bytes(b'%PDF-1.4\n')
+            outputs['pdf'] = str(pdf)
+        if 'png' in formats:
+            png1 = out_dir / f'{stem}-1.png'
+            im = Image.new('RGB', (1984, 2806), (255, 255, 255))
+            draw = ImageDraw.Draw(im)
+            for li in range(5):
+                y_line = 435 + li * 15
+                draw.line([(140, y_line), (1840, y_line)], fill=(20, 20, 20), width=2)
+            im.save(png1, format='PNG')
+            outputs['png'] = str(png1)
+            pages['png'] = (str(png1),)
+        if 'svg' in formats:
+            svg1 = out_dir / f'{stem}-1.svg'
+            svg1.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" '
+                'viewBox="0 0 9921.26 14031.5"><g id="score"/></svg>',
+                encoding='utf-8',
+            )
+            mpos = out_dir / f'{stem}.mpos'
+            mpos.write_text(
+                '<score><elements>'
+                '<element id="0" x="1680" y="5220" sx="6600" sy="720" page="0"/>'
+                '<element id="1" x="8280" y="5220" sx="6600" sy="720" page="0"/>'
+                '<element id="2" x="14880" y="5220" sx="6600" sy="720" page="0"/>'
+                '</elements><events>'
+                '<event elid="0" position="0"/>'
+                '<event elid="1" position="2000"/>'
+                '<event elid="2" position="4000"/>'
+                '</events></score>',
+                encoding='utf-8',
+            )
+            spos = out_dir / f'{stem}.spos'
+            spos.write_text(
+                '<score><elements>'
+                '<element id="0" x="2000" y="5220" sx="0" sy="720" page="0"/>'
+                '<element id="1" x="4500" y="5220" sx="0" sy="720" page="0"/>'
+                '<element id="2" x="9500" y="5220" sx="0" sy="720" page="0"/>'
+                '<element id="3" x="16000" y="5220" sx="0" sy="720" page="0"/>'
+                '</elements><events>'
+                '<event elid="0" position="0"/>'
+                '<event elid="1" position="500"/>'
+                '<event elid="2" position="2000"/>'
+                '<event elid="3" position="4000"/>'
+                '</events></score>',
+                encoding='utf-8',
+            )
+            outputs['mpos'] = str(mpos)
+            outputs['spos'] = str(spos)
+            pages['svg'] = (str(svg1),)
+        return RenderReport(available=True, outputs=outputs, pages=pages)
+
+    monkeypatch.setattr(engraver, 'render_with_musescore', fake_render)
+    monkeypatch.setattr(render_mod, 'render_with_musescore', fake_render)
+
+
+def test_revise_dynamic_video_local_upload_sse_reveal_and_engrave_preserves_mp4(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from audioprep.decode import find_ffmpeg
+    from autodrum.dynamic_video import probe_video_stream
+
+    if find_ffmpeg() is None:
+        pytest.skip('ffmpeg unavailable')
+    _install_fake_musescore_with_png(monkeypatch)
+    monkeypatch.setattr(server_mod, 'reveal', lambda _p: 'ok')
+
+    app, port = serve(lambda: _tiny_pipeline(tmp_path, monkeypatch))
+    wait_for(port, lambda s: s['warmup']['state'] == 'ready')
+
+    src_mp4 = _make_web_test_mp4(tmp_path / 'clip.mp4', width=360, height=640, duration=2.0)
+    out = tmp_path / 'out'
+    st_v, j_vid = upload(
+        port, app.token, 'clip.mp4', out, purposes='edit', data=src_mp4.read_bytes()
+    )
+    st_a, j_aud = upload(port, app.token, 'beat.wav', out, purposes='edit', data=b'audio-bytes')
+    assert st_v == 201 and st_a == 201
+
+    wait_for(port, lambda s: len(s['jobs']) == 2 and all(j['status'] == 'done' for j in s['jobs']))
+
+    vid_job = app.jobs[j_vid['id']]
+    assert vid_job.cache_dir is not None
+    assert (vid_job.cache_dir / 'source_video.mp4').is_file()
+    assert vid_job.upload is not None and not vid_job.upload.exists()
+
+    st_rv, rev_vid = call(port, 'GET', f"/api/revise/{j_vid['id']}")
+    st_ra, rev_aud = call(port, 'GET', f"/api/revise/{j_aud['id']}")
+    assert st_rv == 200 and st_ra == 200
+    assert rev_vid['video'] == {
+        'available': True,
+        'can_fetch': False,
+        'source_kind': 'local',
+        'width': 360,
+        'height': 640,
+    }
+    assert rev_aud['video']['available'] is False and rev_aud['video']['can_fetch'] is False
+
+    # Audio-only job rejects video_strip cleanly with HTTP 400
+    st_bad, err_bad = call(
+        port,
+        'POST',
+        f"/api/revise/{j_aud['id']}/video",
+        json.dumps({'modes': ['video_strip'], 'resolution': '720p', 'fps': 24}).encode('utf-8'),
+        headers={'X-Token': app.token, 'Content-Type': 'application/json'},
+    )
+    assert st_bad == 400 and 'no source video' in err_bad['error']
+
+    # SSE stream export of both dynamic video modes
+    sse_conn = http.client.HTTPConnection('127.0.0.1', port, timeout=60)
+    sse_conn.request(
+        'POST',
+        f"/api/revise/{j_vid['id']}/video",
+        body=json.dumps(
+            {
+                'modes': ['full_score', 'video_strip'],
+                'audio_track': 'drums',
+                'resolution': '720p',
+                'fps': 24,
+            }
+        ).encode('utf-8'),
+        headers={
+            'X-Token': app.token,
+            'Content-Type': 'application/json',
+            'Accept': 'text/event-stream',
+        },
+    )
+    sse_resp = sse_conn.getresponse()
+    raw_sse = sse_resp.read().decode('utf-8')
+    sse_conn.close()
+    assert sse_resp.status == 200
+    events = [json.loads(ln[6:]) for ln in raw_sse.splitlines() if ln.startswith('data: ')]
+    assert any(ev.get('type') == 'progress' for ev in events)
+    assert events[-1]['type'] == 'done'
+    videos = events[-1]['result']['videos']
+    assert [v['mode'] for v in videos] == ['full_score', 'video_strip']
+    for item in videos:
+        p = Path(item['path'])
+        assert p.is_file() and p.parent == out.resolve()
+        info = probe_video_stream(p)
+        assert info is not None and info['width'] == 1280 and info['height'] == 720
+        assert info['has_audio'] is True
+
+    # Reveal works for exported MP4s
+    st_rev, _ = call(
+        port,
+        'POST',
+        '/api/reveal',
+        json.dumps({'path': videos[0]['path']}).encode('utf-8'),
+        headers={'X-Token': app.token, 'Content-Type': 'application/json'},
+    )
+    assert st_rev == 200
+
+    # Plain JSON request also works
+    st_json, json_res = call(
+        port,
+        'POST',
+        f"/api/revise/{j_vid['id']}/video",
+        json.dumps({'modes': ['full_score'], 'resolution': '720p', 'fps': 24}).encode('utf-8'),
+        headers={'X-Token': app.token, 'Content-Type': 'application/json'},
+    )
+    assert st_json == 200 and len(json_res['videos']) == 1
+
+    # Re-engraving static score preserves previously exported MP4s in job.files
+    st_eng, _ = call(
+        port,
+        'POST',
+        f"/api/revise/{j_vid['id']}/engrave",
+        json.dumps({'purposes': ['edit']}).encode('utf-8'),
+        headers={'X-Token': app.token, 'Content-Type': 'application/json'},
+    )
+    assert st_eng == 200
+    _, state_after = call(port, 'GET', '/api/state')
+    kept_job = next(j for j in state_after['jobs'] if j['id'] == j_vid['id'])
+    assert any(p.endswith('-dynamic-score.mp4') for p in kept_job['files'])
+    assert any(p.endswith('-video-score.mp4') for p in kept_job['files'])
+    assert any(p.endswith('.musicxml') for p in kept_job['files'])
+
+
+def test_revise_dynamic_video_local_url_lazy_download(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from audioprep.decode import find_ffmpeg
+
+    if find_ffmpeg() is None:
+        pytest.skip('ffmpeg unavailable')
+    _install_fake_musescore_with_png(monkeypatch)
+
+    src_mp4 = _make_web_test_mp4(tmp_path / 'remote.mp4', width=480, height=360, duration=1.5)
+    dummy_m4a = tmp_path / 'remote.m4a'
+    dummy_m4a.write_bytes(b'm4a-audio')
+
+    monkeypatch.setattr(fetch_mod, 'check_public_host', lambda _u: None)
+    def fake_download_media(_url: str, dest: Path, stem: str) -> fetch_mod.DownloadedMedia:
+        out_m4a = dest / f'{stem}.m4a'
+        out_m4a.write_bytes(dummy_m4a.read_bytes())
+        return fetch_mod.DownloadedMedia(
+            path=out_m4a, title='URL Drum Cover', duration=6.0, source='youtube'
+        )
+
+    monkeypatch.setattr(fetch_mod, 'download_media', fake_download_media)
+
+    fetched_calls: list[tuple[str, int]] = []
+
+    def fake_download_video(url: str, dest_dir: Path, stem: str, *, max_height: int = 1080) -> Path:
+        fetched_calls.append((url, max_height))
+        dst = dest_dir / f'{stem}.mp4'
+        dst.write_bytes(src_mp4.read_bytes())
+        return dst
+
+    monkeypatch.setattr(fetch_mod, 'download_video', fake_download_video)
+
+    app, port = serve(lambda: _tiny_pipeline(tmp_path, monkeypatch))
+    wait_for(port, lambda s: s['warmup']['state'] == 'ready')
+
+    out = tmp_path / 'out'
+    st_u, created = call(
+        port,
+        'POST',
+        '/api/jobs/url',
+        json.dumps(
+            {
+                'url': 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+                'kind': 'song',
+                'purposes': ['edit'],
+                'out_dir': str(out),
+            }
+        ).encode('utf-8'),
+        headers={'X-Token': app.token, 'Content-Type': 'application/json'},
+    )
+    assert st_u == 201
+    wait_for(port, lambda s: len(s['jobs']) == 1 and s['jobs'][0]['status'] == 'done')
+
+    jid = created['id']
+    st_r, rev_state = call(port, 'GET', f'/api/revise/{jid}')
+    assert st_r == 200
+    assert rev_state['video']['available'] is False
+    assert rev_state['video']['can_fetch'] is True
+    assert rev_state['video']['source_kind'] == 'url'
+
+    st_v, vres = call(
+        port,
+        'POST',
+        f'/api/revise/{jid}/video',
+        json.dumps({'modes': ['video_strip'], 'resolution': '720p', 'fps': 24}).encode('utf-8'),
+        headers={'X-Token': app.token, 'Content-Type': 'application/json'},
+    )
+    assert st_v == 200
+    assert len(fetched_calls) == 1 and fetched_calls[0][1] == 720
+    assert Path(vres['videos'][0]['path']).is_file()
+    assert vres['video']['available'] is True and vres['video']['can_fetch'] is False
+
+
+def test_hosted_dynamic_video_export_range_download_zip_and_quota(
+    serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import zipfile
+
+    from audioprep.decode import find_ffmpeg
+
+    if find_ffmpeg() is None:
+        pytest.skip('ffmpeg unavailable')
+    _install_fake_musescore_with_png(monkeypatch)
+
+    app, port = serve(
+        lambda: _tiny_pipeline(tmp_path, monkeypatch),
+        hosted=True,
+        max_upload_bytes=5 * 1024 * 1024,
+        max_duration_seconds=None,
+        video_max_exports=2,
+    )
+    wait_for(port, lambda s: s['warmup']['state'] == 'ready')
+
+    sid_a, tok_a, _, _ = _open_hosted_session(port)
+    sid_b, tok_b, _, _ = _open_hosted_session(port)
+    src_mp4 = _make_web_test_mp4(tmp_path / 'hosted.mp4', width=360, height=640, duration=1.5)
+
+    st_up, created = _hosted_upload(
+        port, sid_a, tok_a, 'hosted_clip.mp4', data=src_mp4.read_bytes(), purposes='edit'
+    )
+    assert st_up == 201
+    jid = created['id']
+
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        _, snap_a = call(port, 'GET', '/api/state', headers={'X-Session': sid_a})
+        if snap_a['jobs'] and snap_a['jobs'][0]['status'] == 'done':
+            break
+        time.sleep(0.05)
+    assert snap_a['jobs'][0]['status'] == 'done'
+
+    # Hosted mode stores source_video.mp4 and scrubs any host path from raw_prediction.json
+    job_obj = app.jobs[jid]
+    assert job_obj.cache_dir is not None
+    assert (job_obj.cache_dir / 'source_video.mp4').is_file()
+    raw_doc = json.loads((job_obj.cache_dir / 'raw_prediction.json').read_text(encoding='utf-8'))
+    assert 'source_video_path' not in (raw_doc.get('revision_meta') or {})
+
+    # Session B / anonymous requests are rejected (403)
+    assert (
+        call(
+            port,
+            'POST',
+            f'/api/revise/{quote(jid)}/video',
+            json.dumps({'modes': ['full_score']}).encode('utf-8'),
+            headers={'X-Session': sid_b, 'X-Token': tok_b, 'Content-Type': 'application/json'},
+        )[0]
+        == 403
+    )
+
+    # First export: both modes
+    st_v1, vres = call(
+        port,
+        'POST',
+        f'/api/revise/{quote(jid)}/video',
+        json.dumps(
+            {'modes': ['full_score', 'video_strip'], 'resolution': '720p', 'fps': 24}
+        ).encode('utf-8'),
+        headers={'X-Session': sid_a, 'X-Token': tok_a, 'Content-Type': 'application/json'},
+    )
+    assert st_v1 == 200 and len(vres['videos']) == 2
+    for item in vres['videos']:
+        assert '/' not in item['path'] and '\\' not in item['path']
+        assert item['download_url'].startswith(f'/api/jobs/{quote(jid)}/download?file=')
+
+    # HEAD + Range streaming download on the MP4
+    mp4_name = vres['videos'][0]['filename']
+    mp4_size = vres['videos'][0]['size_bytes']
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn.request(
+        'HEAD',
+        f'/api/jobs/{quote(jid)}/download?file={quote(mp4_name)}',
+        headers={'X-Session': sid_a},
+    )
+    head_resp = conn.getresponse()
+    head_resp.read()
+    conn.close()
+    assert head_resp.status == 200
+    assert head_resp.getheader('Accept-Ranges') == 'bytes'
+    assert int(head_resp.getheader('Content-Length', '0')) == mp4_size
+
+    conn_r = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn_r.request(
+        'GET',
+        f'/api/jobs/{quote(jid)}/download?file={quote(mp4_name)}',
+        headers={'X-Session': sid_a, 'Range': 'bytes=0-511'},
+    )
+    r_resp = conn_r.getresponse()
+    r_bytes = r_resp.read()
+    conn_r.close()
+    assert r_resp.status == 206 and len(r_bytes) == 512
+    assert r_resp.getheader('Content-Range', '').startswith('bytes 0-511/')
+
+    # Default ZIP download excludes MP4s when non-video score files are present
+    st_zip, zip_data = call(
+        port, 'GET', f'/api/jobs/{quote(jid)}/download', headers={'X-Session': sid_a}
+    )
+    assert st_zip == 200
+    with zipfile.ZipFile(io.BytesIO(zip_data)) as zf:
+        names = zf.namelist()
+        assert any(n.endswith('.musicxml') for n in names)
+        assert not any(n.endswith('.mp4') for n in names)
+
+    # 2nd export allowed; 3rd export hits hosted rate limit (429)
+    st_v2, _ = call(
+        port,
+        'POST',
+        f'/api/revise/{quote(jid)}/video',
+        json.dumps({'modes': ['full_score'], 'resolution': '720p', 'fps': 24}).encode('utf-8'),
+        headers={'X-Session': sid_a, 'X-Token': tok_a, 'Content-Type': 'application/json'},
+    )
+    st_v3, err_v3 = call(
+        port,
+        'POST',
+        f'/api/revise/{quote(jid)}/video',
+        json.dumps({'modes': ['full_score'], 'resolution': '720p', 'fps': 24}).encode('utf-8'),
+        headers={'X-Session': sid_a, 'X-Token': tok_a, 'Content-Type': 'application/json'},
+    )
+    assert st_v2 == 200
+    assert st_v3 == 429 and 'too many video exports' in err_v3['error']
+
+
+def test_revise_frontend_exposes_dynamic_video_controls() -> None:
+    rev_html = (server_mod.STATIC_DIR / 'revise.html').read_text(encoding='utf-8')
+    rev_js = (server_mod.STATIC_DIR / 'revise.js').read_text(encoding='utf-8')
+    app_js = (server_mod.STATIC_DIR / 'app.js').read_text(encoding='utf-8')
+    err_js = (server_mod.STATIC_DIR / 'errors.js').read_text(encoding='utf-8')
+
+    for token in (
+        'id="video-full-cb"',
+        'id="video-strip-cb"',
+        'id="modal-video-opts"',
+        'id="video-track-seg"',
+        'id="video-res-seg"',
+        'id="modal-video-result"',
+    ):
+        assert token in rev_html
+
+    for token in ('/video', 'videoFullLabel', 'videoStripLabel', 'modalVideoRendering'):
+        assert token in rev_js
+
+    assert 'revActionVideo' in app_js and "mp4: 'MP4'" in app_js
+    assert 'too many video exports' in err_js and 'no source video available' in err_js
+
 
 
 

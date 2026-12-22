@@ -11,14 +11,14 @@ const EXTENSIONS = [
 const AUDIO = new RegExp(`\\.(${EXTENSIONS.join('|')})$`, 'i');
 const DEVICES = { mps: 'MPS', cuda: 'CUDA', cpu: 'CPU' };
 const FORMATS = {
-  musicxml: 'MusicXML', mid: 'MIDI', pdf: 'PDF', png: 'PNG', mscz: 'MuseScore', json: 'JSON',
+  musicxml: 'MusicXML', mid: 'MIDI', pdf: 'PDF', png: 'PNG', mscz: 'MuseScore', json: 'JSON', mp4: 'MP4',
 };
 const ON_MAC = /Mac/.test(navigator.platform);
 
 const TEXT = {
   zh: {
     drop: '拖入歌曲或文件夹', dropHosted: '拖入歌曲文件', chooseFiles: '选择文件', chooseFolder: '选择文件夹',
-    formats: '音频：MP3、WAV、FLAC、M4A、AAC、OGG、Opus、AIFF、WMA、CAF · 视频：MP4、MOV、MKV、WebM（只用声音）',
+    formats: '音频：MP3、WAV、FLAC、M4A、AAC、OGG、Opus、AIFF、WMA、CAF · 视频：MP4、MOV、MKV、WebM（支持导出视频鼓谱）',
     link: '链接', linkHint: '粘贴 B站、YouTube 链接', addLink: '添加',
     resolving: '正在解析链接…',
     skippedFiles: (names) => `已跳过不支持的文件：${names.slice(0, 3).join('、')}`
@@ -76,6 +76,7 @@ const TEXT = {
     exportedContrib: '已上传贡献包',
     revHistory: (n) => `修订历史 (${n})`,
     revActionEngrave: '重新生成乐谱',
+    revActionVideo: '导出动态鼓谱',
     revActionContrib: '上传贡献包',
     noEventChanges: '无音符改动',
     themeLightTip: '切换到浅色模式',
@@ -97,7 +98,7 @@ const TEXT = {
   en: {
     drop: 'Drop songs or folders here', dropHosted: 'Drop song files here',
     chooseFiles: 'Choose files', chooseFolder: 'Choose folder',
-    formats: 'Audio: MP3, WAV, FLAC, M4A, AAC, OGG, Opus, AIFF, WMA, CAF · Video: MP4, MOV, MKV, WebM (sound only)',
+    formats: 'Audio: MP3, WAV, FLAC, M4A, AAC, OGG, Opus, AIFF, WMA, CAF · Video: MP4, MOV, MKV, WebM (supports video score export)',
     link: 'Link', linkHint: 'Paste a Bilibili or YouTube link', addLink: 'Add',
     resolving: 'Checking link…',
     skippedFiles: (names) => `Skipped unsupported files: ${names.slice(0, 3).join(', ')}`
@@ -156,6 +157,7 @@ const TEXT = {
     exportedContrib: 'contrib uploaded',
     revHistory: (n) => `History (${n})`,
     revActionEngrave: 'Re-engraved score',
+    revActionVideo: 'Exported dynamic video',
     revActionContrib: 'Uploaded contribution',
     noEventChanges: 'no note edits',
     themeLightTip: 'Switch to light mode',
@@ -420,7 +422,9 @@ function revisionView(job) {
   const isExpanded = expandedHistory.has(job.id);
   const historyList = isExpanded && history.length
     ? el('ul', { class: 'rev-history' }, [...history].reverse().map((item) => {
-      const action = item.action === 'contrib' ? t('revActionContrib') : t('revActionEngrave');
+      const action = item.action === 'contrib'
+        ? t('revActionContrib')
+        : (item.action === 'video' ? t('revActionVideo') : t('revActionEngrave'));
       const dParts = diffParts(item.diff || {});
       const diffText = dParts.length ? dParts.join(` ${NB}· `) : t('noEventChanges');
       return el('li', { class: 'rev-item' },
@@ -514,7 +518,8 @@ function jobView(job) {
       if (job.download_url) {
         const files = Array.isArray(job.download_files) ? job.download_files : [];
         const nonThumb = files.filter((f) => !f.name.endsWith('_thumb.png'));
-        if (files.length > 1) {
+        const nonVideo = nonThumb.filter((f) => !f.name.toLowerCase().endsWith('.mp4'));
+        if (nonVideo.length > 1) {
           foot.push(el('a', {
             class: 'plain-link',
             href: job.download_url,

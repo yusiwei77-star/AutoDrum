@@ -9,6 +9,7 @@
     zh: {
       contrib: '上传贡献包失败',
       engrave: '生成乐谱失败',
+      video: '生成动态鼓谱失败',
       draft: '保存修订失败',
       resolve: '解析链接失败',
       upload: '提交任务失败',
@@ -27,6 +28,7 @@
     en: {
       contrib: 'Contribution upload failed',
       engrave: 'Score export failed',
+      video: 'Dynamic video export failed',
       draft: 'Failed to save revision',
       resolve: 'Could not check link',
       upload: 'Submission failed',
@@ -388,6 +390,24 @@
       return lang === 'zh'
         ? '乐谱重排请求过于频繁，请稍等几秒再继续编辑'
         : 'Too many score renders in a short window; wait a few seconds';
+    }
+
+    if (lower.includes('too many video exports')) {
+      return lang === 'zh'
+        ? '动态鼓谱视频导出过于频繁，请稍等几分钟后再试'
+        : 'Too many video exports recently; wait a few minutes and try again';
+    }
+
+    if (lower.includes('no source video available')) {
+      return lang === 'zh'
+        ? '当前曲目没有可用的原视频，请改选“全谱面动态鼓谱”或重新上传视频文件'
+        : 'No source video is available for this track; use Full-score video or upload a video file';
+    }
+
+    if (lower.includes('ffmpeg is required')) {
+      return lang === 'zh'
+        ? '未检测到 ffmpeg，无法合成动态鼓谱视频'
+        : 'ffmpeg is required to export dynamic score videos';
     }
 
     if (lower.includes('revision session not available')) {

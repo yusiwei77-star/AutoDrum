@@ -39,7 +39,7 @@ const TEXT = {
       {
         title: '修改音符与快捷键',
         items: [
-          { keys: ['单击'], desc: '选中拍位；顶部可切换 16分 / 三连 / 32分 细分网格' },
+          { keys: ['单击'], desc: '选中拍位；顶部可切换 16分 / 32分 / 三连 / 六连 细分网格' },
           { keys: ['框选', 'Shift + 单击', 'Shift + ← / →'], desc: '多选或连选音符，批量增删鼓件、加装饰音或清空' },
           { keys: ['← / →', ', / .'], desc: '按当前细分网格左右步进' },
           { keys: [`${MOD_KEY} + ← / →`], desc: '在已有音符间快速跳转' },
@@ -53,11 +53,10 @@ const TEXT = {
         ],
       },
       {
-        title: '排版、标题与导出',
+        title: '标题与排版',
         items: [
           { keys: ['标题与署名'], desc: '点击首页顶部的虚线框可直接修改' },
           { keys: ['每行小节数'], desc: '点击每行右侧虚线数字框修改；Enter 仅改本行并保留后续断行，Shift + Enter 将后续行按每行 4 小节重排，或点「恢复自动换行」还原' },
-          { keys: ['导出与贡献'], desc: '点右上角「导出」生成 PDF/PNG、MuseScore/MusicXML、MIDI 或 JSON；勾选上传贡献包仅提交纯鼓轨与修订数据用于改进模型，绝不公开原曲或个人数据（填写署名并经核验采纳后将列入致谢名单）' },
         ],
       },
     ],
@@ -94,6 +93,21 @@ const TEXT = {
     purposeEdit: '改谱',
     purposeDaw: '编曲',
     purposeDev: '开发',
+    modalVideoSection: '动态鼓谱视频',
+    videoFullLabel: '全谱面动态鼓谱',
+    videoFullHint: 'MP4 · 16:9 平滑滚动',
+    videoStripLabel: '视频 + 单行鼓谱',
+    videoStripHintLocal: 'MP4 · 16:9 上视频下谱',
+    videoStripHintFetch: 'MP4 · 导出时自动获取原视频',
+    videoStripHintUnavailable: '需上传视频文件',
+    videoTrackLabel: '音轨',
+    videoResLabel: '清晰度',
+    modalVideoQueued: '视频任务排队中…',
+    modalVideoFetching: '正在下载原视频…',
+    modalVideoEngraving: '正在渲染高清谱面…',
+    modalVideoRendering: (label, pct) => `正在生成${label} ${pct}%…`,
+    modalVideoFinalizing: '正在封装 MP4…',
+    modalVideoDownload: '下载 MP4',
     modalContribOpt: '同时上传贡献包以改进 AutoDrum（需联网）',
     modalPrivacy: '仅上传纯鼓轨与修订后的鼓谱数据至 AutoDrum 私有存储，用于改进 AutoDrum，绝不公开分发原曲或个人数据。',
     modalAllVerified: '我确定所有小节均修订无误',
@@ -109,16 +123,17 @@ const TEXT = {
         ? `正在上传贡献包 ${pair}（等待确认…）`
         : `正在上传贡献包 ${pair}…`;
     },
-    modalNothingSelected: '请至少选择一种乐谱用途，或勾选上传贡献包',
+    modalNothingSelected: '请至少选择一种乐谱用途、动态鼓谱视频，或勾选上传贡献包',
     modalDone: '导出完成',
     modalScoreLabel: '乐谱',
     modalContribLabel: '贡献包',
     modalContribDone: (id) => `已上传，感谢贡献（编号 ${String(id || '').slice(0, 8)}）`,
-    subdivLabels: { 16: '16分', 12: '三连', 32: '32分' },
+    subdivLabels: { 16: '16分', 32: '32分', 12: '三连', 24: '六连' },
     subdivTips: {
       16: '细分网格：16分音符（每拍4等分）',
-      12: '细分网格：三连音（每拍3等分）',
       32: '细分网格：32分音符（每拍8等分）',
+      12: '细分网格：三连音（每拍3等分）',
+      24: '细分网格：六连音 / 16分三连音（每拍6等分）',
     },
     themeLightTip: '切换到浅色模式',
     themeDarkTip: '切换到深色模式',
@@ -154,7 +169,7 @@ const TEXT = {
       {
         title: 'Note Editing & Shortcuts',
         items: [
-          { keys: ['Click'], desc: 'Select a beat; switch 16th / Triplet / 32nd grid precision above' },
+          { keys: ['Click'], desc: 'Select a beat; switch 16th / 32nd / Triplet / Sextuplet grid precision above' },
           { keys: ['Drag box', 'Shift + Click', 'Shift + ← / →'], desc: 'Multi-select or range-select hits to batch-edit drums, flam, or clear' },
           { keys: ['← / →', ', / .'], desc: 'Step left or right by the active subdivision grid' },
           { keys: [`${MOD_KEY} + ← / →`], desc: 'Jump between existing hits' },
@@ -168,11 +183,10 @@ const TEXT = {
         ],
       },
       {
-        title: 'Layout, Header & Export',
+        title: 'Header & Layout',
         items: [
           { keys: ['Title & byline'], desc: 'Click the dashed boxes at the top of page 1 to edit' },
           { keys: ['Bars per line'], desc: 'Edit the dashed number box on the right of any line: Enter updates that line only, Shift + Enter reflows following lines to 4 bars/line, or click Auto breaks to reset' },
-          { keys: ['Export & contribute'], desc: 'Click Export to generate PDF/PNG, MuseScore/MusicXML, MIDI, or JSON; optional contribution uploads send only isolated drum audio and revised notation data to improve AutoDrum (never redistributed; optional credit if verified and adopted)' },
         ],
       },
     ],
@@ -209,6 +223,21 @@ const TEXT = {
     purposeEdit: 'Editing',
     purposeDaw: 'Arranging',
     purposeDev: 'Development',
+    modalVideoSection: 'Dynamic score video',
+    videoFullLabel: 'Full-score video',
+    videoFullHint: 'MP4 · 16:9 smooth scroll',
+    videoStripLabel: 'Video + single-line score',
+    videoStripHintLocal: 'MP4 · 16:9 video + strip',
+    videoStripHintFetch: 'MP4 · fetches source video',
+    videoStripHintUnavailable: 'Requires video input',
+    videoTrackLabel: 'Audio',
+    videoResLabel: 'Quality',
+    modalVideoQueued: 'Waiting for video encoder…',
+    modalVideoFetching: 'Downloading source video…',
+    modalVideoEngraving: 'Rendering high-res score…',
+    modalVideoRendering: (label, pct) => `Rendering ${label} ${pct}%…`,
+    modalVideoFinalizing: 'Finalizing MP4…',
+    modalVideoDownload: 'Download MP4',
     modalContribOpt: 'Also upload contribution to improve AutoDrum (online)',
     modalPrivacy: 'Uploads isolated drum audio and revised notation data to AutoDrum private storage for improving AutoDrum only; never redistributed.',
     modalAllVerified: 'I confirm all bars have been reviewed and corrected',
@@ -224,16 +253,17 @@ const TEXT = {
         ? `Uploading contribution ${pair} (confirming…)`
         : `Uploading contribution ${pair}…`;
     },
-    modalNothingSelected: 'Choose at least one score output or enable contribution upload',
+    modalNothingSelected: 'Choose at least one score output, dynamic video, or contribution upload',
     modalDone: 'Exported',
     modalScoreLabel: 'Score',
     modalContribLabel: 'Contrib',
     modalContribDone: (id) => `Uploaded, thank you (#${String(id || '').slice(0, 8)})`,
-    subdivLabels: { 16: '16th', 12: 'Trip', 32: '32nd' },
+    subdivLabels: { 16: '16th', 32: '32nd', 12: 'Trip', 24: 'Sext' },
     subdivTips: {
       16: 'Subdivision grid: 16th notes (4 per beat)',
-      12: 'Subdivision grid: triplets (3 per beat)',
       32: 'Subdivision grid: 32nd notes (8 per beat)',
+      12: 'Subdivision grid: triplets (3 per beat)',
+      24: 'Subdivision grid: sextuplets / 16th triplets (6 per beat)',
     },
     themeLightTip: 'Switch to light mode',
     themeDarkTip: 'Switch to dark mode',
@@ -243,7 +273,7 @@ const TEXT = {
   },
 };
 
-const SUBDIV_STEP_TICKS = { 16: 120, 12: 160, 32: 60 };
+const SUBDIV_STEP_TICKS = { 16: 120, 32: 60, 12: 160, 24: 80 };
 
 const $ = (id) => document.getElementById(id);
 const store = {
@@ -264,6 +294,8 @@ let kitById = {};
 let kitOrder = {};
 let mutexMap = {};
 let activeTrack = 'mix';
+let videoAudioTrack = 'mix';
+let videoResolution = '1080p';
 let playbackRate = 1;
 let zoom = 1;
 let autoFollow = store.get('autoFollow') !== '0';
@@ -404,7 +436,7 @@ async function apiStream(method, path, body, headers = {}, opts = {}) {
     }
     if (!payload || typeof payload !== 'object') return;
     if (payload.type === 'error') {
-      throw new Error(formatUserError(payload.error || 'contribution upload failed', {
+      throw new Error(formatUserError(payload.error || 'request failed', {
         status: payload.status || 502,
         context,
       }));
@@ -1241,7 +1273,7 @@ function renderHudForPage(pageModel) {
       const isBeat = tk % beatTk === 0;
       const cls = isBeat
         ? 'hud-slot-guide hud-slot-beat'
-        : (activeSubdiv === 32 && tk % 120 !== 0)
+        : ((activeSubdiv === 32 && tk % 120 !== 0) || (activeSubdiv === 24 && tk % 160 !== 0))
           ? 'hud-slot-guide hud-slot-fine'
           : 'hud-slot-guide';
       guidesGroup.append(svgEl('line', {
@@ -2645,6 +2677,35 @@ function renderExportModalLabels() {
   $('purpose-edit-label').textContent = t('purposeEdit');
   $('purpose-daw-label').textContent = t('purposeDaw');
   $('purpose-dev-label').textContent = t('purposeDev');
+  $('modal-video-label').textContent = t('modalVideoSection');
+  $('video-full-label').textContent = t('videoFullLabel');
+  $('video-full-hint').textContent = t('videoFullHint');
+  $('video-strip-label').textContent = t('videoStripLabel');
+  const vCap = rev?.video || {};
+  const canStrip = Boolean(vCap.available || vCap.can_fetch);
+  $('video-strip-hint').textContent = vCap.available
+    ? t('videoStripHintLocal')
+    : (vCap.can_fetch ? t('videoStripHintFetch') : t('videoStripHintUnavailable'));
+  const hasAnyAudio = Boolean(rev?.audio?.mix || rev?.audio?.drums);
+  $('video-full-cb').disabled = !hasAnyAudio;
+  $('video-full-wrap').classList.toggle('is-disabled', !hasAnyAudio);
+  $('video-strip-cb').disabled = !canStrip;
+  $('video-strip-wrap').classList.toggle('is-disabled', !canStrip);
+  if (!canStrip) $('video-strip-cb').checked = false;
+  $('video-track-label').textContent = t('videoTrackLabel');
+  $('video-track-mix').textContent = t('mix');
+  $('video-track-drums').textContent = t('drums');
+  $('video-track-mix').disabled = !rev?.audio?.mix;
+  $('video-track-drums').disabled = !rev?.audio?.drums;
+  for (const btn of document.querySelectorAll('#video-track-seg button')) {
+    btn.classList.toggle('is-active', btn.dataset.videoTrack === videoAudioTrack);
+  }
+  $('video-res-label').textContent = t('videoResLabel');
+  for (const btn of document.querySelectorAll('#video-res-seg button')) {
+    btn.classList.toggle('is-active', btn.dataset.videoRes === videoResolution);
+  }
+  const anyVideoChecked = [...document.querySelectorAll('input[name="export-video"]:checked')].length > 0;
+  $('modal-video-opts').hidden = !anyVideoChecked;
   $('modal-contrib-label').textContent = t('modalContribOpt');
   $('modal-privacy').textContent = t('modalPrivacy');
   $('modal-all-verified-label').textContent = t('modalAllVerified');
@@ -2721,6 +2782,14 @@ function openExportModal() {
   for (const cb of document.querySelectorAll('input[name="export-purpose"]')) {
     cb.checked = active.has(cb.value);
   }
+  for (const cb of document.querySelectorAll('input[name="export-video"]')) {
+    cb.checked = false;
+  }
+  videoAudioTrack = (activeTrack === 'drums' && rev?.audio?.drums)
+    ? 'drums'
+    : (rev?.audio?.mix ? 'mix' : 'drums');
+  videoResolution = rev?.hosted ? '720p' : (store.get('videoRes') || '1080p');
+  if (videoResolution !== '720p' && videoResolution !== '1080p') videoResolution = '1080p';
   const contribCb = $('export-contrib-cb');
   contribCb.checked = false;
   $('contrib-all-verified-cb').checked = false;
@@ -2730,6 +2799,8 @@ function openExportModal() {
   $('modal-status').classList.remove('error');
   $('modal-result').hidden = true;
   $('modal-score-result').hidden = true;
+  $('modal-video-result').hidden = true;
+  $('modal-video-res-list').replaceChildren();
   $('modal-contrib-result').hidden = true;
   renderExportModalLabels();
   $('export-modal').hidden = false;
@@ -2750,10 +2821,12 @@ async function runUnifiedExport() {
   const statusEl = $('modal-status');
   const purposes = [...document.querySelectorAll('input[name="export-purpose"]:checked')]
     .map((el) => el.value);
+  const videoModes = [...document.querySelectorAll('input[name="export-video"]:checked')]
+    .map((el) => el.value);
   const includeContrib = $('export-contrib-cb').checked;
 
   statusEl.classList.remove('error');
-  if (!purposes.length && !includeContrib) {
+  if (!purposes.length && !videoModes.length && !includeContrib) {
     statusEl.textContent = t('modalNothingSelected');
     statusEl.classList.add('error');
     return;
@@ -2762,6 +2835,8 @@ async function runUnifiedExport() {
   btn.disabled = true;
   $('modal-result').hidden = true;
   $('modal-score-result').hidden = true;
+  $('modal-video-result').hidden = true;
+  $('modal-video-res-list').replaceChildren();
   $('modal-contrib-result').hidden = true;
 
   let activeContext = 'draft';
@@ -2807,8 +2882,93 @@ async function runUnifiedExport() {
       $('modal-score-warn').textContent = warnText;
       $('modal-score-warn').hidden = !warnText;
       $('modal-score-result').hidden = false;
-      // Show already-completed score output immediately so a subsequent contrib failure won't hide it.
+      // Show already-completed score output immediately so a subsequent failure won't hide it.
       $('modal-result').hidden = false;
+    }
+
+    if (videoModes.length > 0) {
+      activeContext = 'video';
+      statusEl.textContent = t('modalVideoEngraving');
+      const vres = await apiStream(
+        'POST',
+        `/api/revise/${encodeURIComponent(JOB_ID)}/video`,
+        JSON.stringify({
+          ...payload,
+          modes: videoModes,
+          audio_track: videoAudioTrack,
+          resolution: videoResolution,
+        }),
+        { 'Content-Type': 'application/json' },
+        {
+          context: 'video',
+          onEvent: (ev) => {
+            if (!ev || ev.type !== 'progress') return;
+            if (ev.phase === 'queued') {
+              statusEl.textContent = t('modalVideoQueued');
+            } else if (ev.phase === 'fetching_video') {
+              statusEl.textContent = t('modalVideoFetching');
+            } else if (ev.phase === 'engraving_score') {
+              statusEl.textContent = t('modalVideoEngraving');
+            } else if (ev.phase === 'rendering_full_score' || ev.phase === 'rendering_video_strip') {
+              const pct = Number(ev.percent) || 0;
+              if (pct >= 99) {
+                statusEl.textContent = t('modalVideoFinalizing');
+              } else {
+                const modeLabel = ev.phase === 'rendering_video_strip'
+                  ? t('videoStripLabel')
+                  : t('videoFullLabel');
+                statusEl.textContent = t('modalVideoRendering', modeLabel, pct);
+              }
+            }
+          },
+        },
+      );
+      if (rev && vres.video) {
+        rev.video = vres.video;
+        renderExportModalLabels();
+      }
+      const listEl = $('modal-video-res-list');
+      const rowNodes = [];
+      const items = Array.isArray(vres.videos) ? vres.videos : [];
+      for (const item of items) {
+        const line = document.createElement('div');
+        line.className = 'modal-result-line';
+        const lbl = document.createElement('span');
+        lbl.className = 'modal-label';
+        lbl.textContent = item.mode === 'video_strip' ? t('videoStripLabel') : t('videoFullLabel');
+        const pathEl = document.createElement('span');
+        pathEl.className = 'path';
+        pathEl.textContent = item.path || item.filename || '';
+        const sizeEl = document.createElement('span');
+        sizeEl.className = 'note';
+        sizeEl.textContent = item.size_bytes ? `(${megabytes(item.size_bytes)})` : '';
+        line.append(lbl, pathEl, sizeEl);
+        if (rev?.hosted && item.download_url) {
+          const link = document.createElement('a');
+          link.className = 'plain-link';
+          link.href = item.download_url;
+          link.setAttribute('download', '');
+          link.textContent = t('modalVideoDownload');
+          line.append(link);
+        } else if (!rev?.hosted && item.path) {
+          const revBtn = document.createElement('button');
+          revBtn.type = 'button';
+          revBtn.className = 'plain';
+          revBtn.textContent = t('reveal');
+          revBtn.addEventListener('click', () => revealPathInHost(item.path, (msg, isError) => {
+            statusEl.textContent = isError ? formatUserError(msg, { context: 'reveal' }) : msg;
+            statusEl.classList.toggle('error', isError);
+          }));
+          line.append(revBtn);
+        }
+        rowNodes.push(line);
+      }
+      listEl.replaceChildren(...rowNodes);
+      $('modal-video-result').hidden = rowNodes.length === 0;
+      $('modal-result').hidden = false;
+      if (rev?.hosted && items.length === 1 && !purposes.length && items[0].download_url) {
+        triggerBrowserDownload(items[0].download_url);
+      }
     }
 
     if (includeContrib) {
@@ -3120,6 +3280,26 @@ function bindEvents() {
     refreshDiffAndSave();
   });
 
+  for (const cb of document.querySelectorAll('input[name="export-video"]')) {
+    cb.addEventListener('change', () => {
+      const anyChecked = [...document.querySelectorAll('input[name="export-video"]:checked')].length > 0;
+      $('modal-video-opts').hidden = !anyChecked;
+    });
+  }
+  for (const btn of document.querySelectorAll('#video-track-seg button')) {
+    btn.addEventListener('click', () => {
+      if (btn.disabled) return;
+      videoAudioTrack = btn.dataset.videoTrack;
+      renderExportModalLabels();
+    });
+  }
+  for (const btn of document.querySelectorAll('#video-res-seg button')) {
+    btn.addEventListener('click', () => {
+      videoResolution = btn.dataset.videoRes;
+      if (!rev?.hosted) store.set('videoRes', videoResolution);
+      renderExportModalLabels();
+    });
+  }
   $('export-contrib-cb').addEventListener('change', (e) => {
     $('modal-contrib-fields').hidden = !e.target.checked;
   });

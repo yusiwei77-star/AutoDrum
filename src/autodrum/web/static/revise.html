@@ -74,8 +74,9 @@
       <span class="ctrl-sep" aria-hidden="true">|</span>
       <div class="text-seg" role="group" id="subdiv-seg">
         <button type="button" data-subdiv="16">16分</button>
-        <button type="button" data-subdiv="12">三连</button>
         <button type="button" data-subdiv="32">32分</button>
+        <button type="button" data-subdiv="12">三连</button>
+        <button type="button" data-subdiv="24">六连</button>
       </div>
     </div>
 
@@ -146,6 +147,40 @@
       </div>
     </div>
 
+    <div class="modal-section modal-video-section">
+      <div id="modal-video-label" class="modal-section-title"></div>
+      <div class="modal-video-grid">
+        <label class="modal-check" id="video-full-wrap">
+          <input id="video-full-cb" type="checkbox" name="export-video" value="full_score">
+          <span id="video-full-label"></span>
+          <span id="video-full-hint" class="modal-hint"></span>
+        </label>
+        <label class="modal-check" id="video-strip-wrap">
+          <input id="video-strip-cb" type="checkbox" name="export-video" value="video_strip">
+          <span id="video-strip-label"></span>
+          <span id="video-strip-hint" class="modal-hint"></span>
+        </label>
+      </div>
+      <div id="modal-video-opts" class="modal-video-opts" hidden>
+        <div class="modal-opt-row">
+          <span id="video-track-label" class="modal-label"></span>
+          <span class="ctrl-sep" aria-hidden="true">|</span>
+          <div class="text-seg modal-seg" role="group" id="video-track-seg">
+            <button type="button" data-video-track="mix" id="video-track-mix"></button>
+            <button type="button" data-video-track="drums" id="video-track-drums"></button>
+          </div>
+        </div>
+        <div class="modal-opt-row">
+          <span id="video-res-label" class="modal-label"></span>
+          <span class="ctrl-sep" aria-hidden="true">|</span>
+          <div class="text-seg modal-seg" role="group" id="video-res-seg">
+            <button type="button" data-video-res="720p">720p</button>
+            <button type="button" data-video-res="1080p">1080p</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="modal-contrib-section">
       <label class="modal-check">
         <input id="export-contrib-cb" type="checkbox">
@@ -178,6 +213,9 @@
           <a id="modal-score-download" class="plain-link" hidden></a>
         </div>
         <div id="modal-score-warn" class="note" hidden></div>
+      </div>
+      <div id="modal-video-result" class="modal-result-block" hidden>
+        <div id="modal-video-res-list"></div>
       </div>
       <div id="modal-contrib-result" class="modal-result-block" hidden>
         <div class="modal-result-line">

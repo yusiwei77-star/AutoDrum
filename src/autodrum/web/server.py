@@ -29,6 +29,14 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+from ..dynamic_video import (
+    AUDIO_TRACKS,
+    DEFAULT_VIDEO_FPS,
+    VIDEO_MODES,
+    VIDEO_RESOLUTIONS,
+    export_dynamic_videos,
+    resolve_video_capabilities,
+)
 from ..pipeline import MUSESCORE_FORMATS, STAGES, WARMUP_STEPS, Pipeline, RunOptions
 from . import fetch
 from .fetch import AUDIO_EXTENSIONS, FetchError
@@ -75,6 +83,8 @@ HOSTED_RATE_WINDOW_SECONDS = 600.0
 HOSTED_RATE_MAX_UPLOADS = 6
 HOSTED_REVISE_WINDOW_SECONDS = 60.0
 HOSTED_REVISE_MAX_RENDERS = 30
+HOSTED_VIDEO_WINDOW_SECONDS = 600.0
+HOSTED_VIDEO_MAX_EXPORTS = 6
 MAX_HOSTED_SESSIONS = 4096
 _FFMPEG_DURATION_RE = re.compile(r'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)')
 _FFMPEG_AUDIO_STREAM_RE = re.compile(r'Stream\s+#\d+:\d+[^\n]*Audio:')
@@ -86,6 +96,7 @@ DOWNLOAD_MIME_TYPES: dict[str, str] = {
     '.musicxml': 'application/vnd.recordare.musicxml+xml; charset=utf-8',
     '.mid': 'audio/midi',
     '.json': 'application/json; charset=utf-8',
+    '.mp4': 'video/mp4',
     '.zip': 'application/zip',
 }
 DONATE_KEYS: tuple[str, ...] = ('wechat', 'alipay')
@@ -342,6 +353,7 @@ def _default_revision() -> dict[str, Any]:
         'meta_changed': False,
         'updated_at': None,
         'exported_score': False,
+        'exported_video': False,
         'exported_contrib': False,
         'latest_contrib_id': None,
         'history': [],
@@ -549,6 +561,8 @@ class App:
         max_queue_jobs: int = HOSTED_MAX_QUEUE_JOBS,
         revise_max_renders: int = HOSTED_REVISE_MAX_RENDERS,
         revise_window_seconds: float = HOSTED_REVISE_WINDOW_SECONDS,
+        video_max_exports: int = HOSTED_VIDEO_MAX_EXPORTS,
+        video_window_seconds: float = HOSTED_VIDEO_WINDOW_SECONDS,
         log_file: Path | str | None = None,
         event_log: Callable[[str], None] | None = None,
         donate_dir: Path | str | None = None,
@@ -585,6 +599,8 @@ class App:
         self.max_queue_jobs = max_queue_jobs
         self.revise_max_renders = revise_max_renders
         self.revise_window_seconds = revise_window_seconds
+        self.video_max_exports = video_max_exports
+        self.video_window_seconds = video_window_seconds
         self.configured_allowed_hosts = tuple(
             item.strip().lower() for item in allowed_hosts if item.strip()
         )
@@ -620,6 +636,8 @@ class App:
         self._sessions: dict[str, str] = {}
         self._ip_uploads: dict[str, list[float]] = {}
         self._session_renders: dict[str, list[float]] = {}
+        self._session_videos: dict[str, list[float]] = {}
+        self._video_export_sem = threading.Semaphore(1 if hosted else 2)
         self._queue: queue.Queue[str] = queue.Queue()
         self._download_queue: queue.Queue[str] = queue.Queue()
         self._closed = False
@@ -689,6 +707,7 @@ class App:
                 )
                 self._sessions.pop(evict, None)
                 self._session_renders.pop(evict, None)
+                self._session_videos.pop(evict, None)
             self._sessions[sid] = token
             created = True
             sessions_count = len(self._sessions)
@@ -800,6 +819,23 @@ class App:
                 )
             recent.append(now)
             self._session_renders[sid] = recent
+        return None
+
+    def check_hosted_video_quota(self, sid: str | None) -> tuple[HTTPStatus, str] | None:
+        if not self.hosted or not sid or self.video_max_exports <= 0:
+            return None
+        now = time.time()
+        cutoff = now - self.video_window_seconds
+        with self._lock:
+            recent = [ts for ts in self._session_videos.get(sid, ()) if ts > cutoff]
+            if len(recent) >= self.video_max_exports:
+                self._session_videos[sid] = recent
+                return (
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    'too many video exports; please wait a few minutes and try again',
+                )
+            recent.append(now)
+            self._session_videos[sid] = recent
         return None
 
     def record_hosted_upload(self, client_ip: str) -> None:
@@ -1068,6 +1104,7 @@ class App:
                 'stages': job.stages,
                 'revision': {
                     'exported_score': bool(job.revision.get('exported_score', False)),
+                    'exported_video': bool(job.revision.get('exported_video', False)),
                     'exported_contrib': bool(job.revision.get('exported_contrib', False)),
                     'latest_contrib_id': job.revision.get('latest_contrib_id'),
                     'updated_at': job.revision.get('updated_at'),
@@ -1198,6 +1235,7 @@ class App:
                     'meta_changed': bool(diff.get('meta_changed')),
                     'updated_at': max(ts_candidates) if ts_candidates else None,
                     'exported_score': bool(meta_rev.get('exported_score', False)),
+                    'exported_video': bool(meta_rev.get('exported_video', False)),
                     'exported_contrib': bool(meta_rev.get('exported_contrib', False)),
                     'latest_contrib_id': meta_rev.get('latest_contrib_id'),
                     'history': history,
@@ -1749,6 +1787,7 @@ class App:
             byline=job.byline,
             cache_dir=job_cache,
             scrub_paths=self.hosted,
+            copy_source_video=True,
             max_duration_seconds=self.max_duration_seconds if self.hosted else None,
         )
         try:
@@ -2229,6 +2268,8 @@ class Handler(BaseHTTPRequestHandler):
         parts = [p for p in urlsplit(self.path).path.split('/') if p]
         if len(parts) == 5 and parts[:2] == ['api', 'revise'] and parts[3] == 'audio':
             self._serve_revise_audio(parts[2], parts[4], head_only=True)
+        elif len(parts) == 4 and parts[:2] == ['api', 'jobs'] and parts[3] == 'download':
+            self._serve_job_download(parts[2], head_only=True)
         else:
             self.send_response(HTTPStatus.NOT_FOUND)
             self.end_headers()
@@ -2364,6 +2405,8 @@ class Handler(BaseHTTPRequestHandler):
             self._post_revise_approve(parts[2])
         elif len(parts) == 4 and parts[:2] == ['api', 'revise'] and parts[3] == 'engrave':
             self._post_revise_engrave(parts[2])
+        elif len(parts) == 4 and parts[:2] == ['api', 'revise'] and parts[3] == 'video':
+            self._post_revise_video(parts[2])
         elif len(parts) == 4 and parts[:2] == ['api', 'revise'] and parts[3] == 'contrib':
             self._post_revise_contrib(parts[2])
         else:
@@ -2380,7 +2423,7 @@ class Handler(BaseHTTPRequestHandler):
         body, content_type = asset
         self._send(HTTPStatus.OK, body, content_type)
 
-    def _serve_job_download(self, job_id: str) -> None:
+    def _serve_job_download(self, job_id: str, *, head_only: bool = False) -> None:
         self.app.prune_expired_jobs()
         with self.app._lock:
             job = self.app.jobs.get(job_id)
@@ -2413,6 +2456,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.NOT_FOUND, {'error': 'no result files available'})
             return
 
+        non_video = {k: v for k, v in by_name.items() if v.suffix.lower() != '.mp4'}
+        videos = {k: v for k, v in by_name.items() if v.suffix.lower() == '.mp4'}
+
         req_file = self._query_param('file')
         if req_file is not None:
             if '/' in req_file or '\\' in req_file or req_file != Path(req_file).name:
@@ -2423,7 +2469,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.NOT_FOUND, {'error': 'file not found'})
                 return
             mime = DOWNLOAD_MIME_TYPES.get(file_path.suffix.lower(), 'application/octet-stream')
-            data = file_path.read_bytes()
             self._log_hosted(
                 'job.download',
                 job=_short_id(job_id),
@@ -2432,16 +2477,16 @@ class Handler(BaseHTTPRequestHandler):
                 mode='single',
                 ext=file_path.suffix.lower() or None,
             )
-            self._send(
-                HTTPStatus.OK,
-                data,
+            self._stream_file_with_range(
+                file_path,
                 mime,
+                head_only=head_only,
                 extra_headers={'Content-Disposition': _content_disposition(file_path.name)},
             )
             return
 
-        if len(by_name) == 1:
-            only_name, only_path = next(iter(by_name.items()))
+        if len(by_name) == 1 or (not non_video and len(videos) == 1):
+            only_name, only_path = next(iter((videos if not non_video else by_name).items()))
             mime = DOWNLOAD_MIME_TYPES.get(only_path.suffix.lower(), 'application/octet-stream')
             self._log_hosted(
                 'job.download',
@@ -2451,33 +2496,61 @@ class Handler(BaseHTTPRequestHandler):
                 mode='single',
                 ext=only_path.suffix.lower() or None,
             )
-            self._send(
-                HTTPStatus.OK,
-                only_path.read_bytes(),
+            self._stream_file_with_range(
+                only_path,
                 mime,
+                head_only=head_only,
                 extra_headers={'Content-Disposition': _content_disposition(only_name)},
             )
             return
 
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-            for fname, fpath in by_name.items():
-                zf.write(fpath, arcname=fname)
-        zip_name = f'{job_name}.zip'
-        self._log_hosted(
-            'job.download',
-            job=_short_id(job_id),
-            sid=_short_id(owner_sid),
-            ip=self._client_ip(),
-            mode='zip',
-            files=len(by_name),
-        )
-        self._send(
-            HTTPStatus.OK,
-            buf.getvalue(),
-            DOWNLOAD_MIME_TYPES['.zip'],
-            extra_headers={'Content-Disposition': _content_disposition(zip_name)},
-        )
+        if non_video:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+                for fname, fpath in non_video.items():
+                    zf.write(fpath, arcname=fname)
+            zip_name = f'{job_name}.zip'
+            self._log_hosted(
+                'job.download',
+                job=_short_id(job_id),
+                sid=_short_id(owner_sid),
+                ip=self._client_ip(),
+                mode='zip',
+                files=len(non_video),
+            )
+            self._send(
+                HTTPStatus.OK,
+                buf.getvalue(),
+                DOWNLOAD_MIME_TYPES['.zip'],
+                extra_headers={'Content-Disposition': _content_disposition(zip_name)},
+            )
+            return
+
+        # Multiple MP4s only: pack with ZIP_STORED in a temporary disk file and stream.
+        zip_name = f'{job_name}-videos.zip'
+        fd_zip, tmp_zip_name = tempfile.mkstemp(prefix='autodrum-vidzip-', suffix='.zip')
+        os.close(fd_zip)
+        tmp_zip = Path(tmp_zip_name)
+        try:
+            with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_STORED) as zf:
+                for fname, fpath in videos.items():
+                    zf.write(fpath, arcname=fname)
+            self._log_hosted(
+                'job.download',
+                job=_short_id(job_id),
+                sid=_short_id(owner_sid),
+                ip=self._client_ip(),
+                mode='zip',
+                files=len(videos),
+            )
+            self._stream_file_with_range(
+                tmp_zip,
+                DOWNLOAD_MIME_TYPES['.zip'],
+                head_only=head_only,
+                extra_headers={'Content-Disposition': _content_disposition(zip_name)},
+            )
+        finally:
+            tmp_zip.unlink(missing_ok=True)
 
     # Revision handlers -------------------------------------------------------------------------
 
@@ -2525,7 +2598,13 @@ class Handler(BaseHTTPRequestHandler):
             job_meta = job.public(hosted=self.app.hosted)
         try:
             with lock:
-                state = load_revision_state(cache_dir, job_meta, offline=self.app.offline)
+                state = load_revision_state(
+                    cache_dir,
+                    job_meta,
+                    offline=self.app.offline,
+                    allow_url_downloads=(self.app.allow_url_downloads and not self.app.offline),
+                    hosted=self.app.hosted,
+                )
         except RuntimeError as exc:
             self._json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
@@ -2569,20 +2648,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != 'HEAD':
             self.wfile.write(body)
 
-    def _serve_revise_audio(self, job_id: str, track: str, *, head_only: bool) -> None:
-        if track not in ('mix', 'drums'):
-            self._json(HTTPStatus.NOT_FOUND, {'error': 'unknown track'})
-            return
-        target = self._revise_owned_target(job_id)
-        if target is None:
-            return
-        _job, cache_dir, _lock = target
-        audio_path = cache_dir / f'{track}.mp3'
-        if not audio_path.is_file():
-            self._json(HTTPStatus.NOT_FOUND, {'error': 'audio track not cached'})
-            return
-
-        total = audio_path.stat().st_size
+    def _stream_file_with_range(
+        self,
+        file_path: Path,
+        content_type: str,
+        *,
+        head_only: bool,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        total = file_path.stat().st_size
         range_hdr = self.headers.get('Range')
         start = 0
         end = total - 1
@@ -2611,17 +2685,20 @@ class Handler(BaseHTTPRequestHandler):
 
         length = max(0, end - start + 1)
         self.send_response(status)
-        self.send_header('Content-Type', 'audio/mpeg')
+        self.send_header('Content-Type', content_type)
         self.send_header('Accept-Ranges', 'bytes')
         self.send_header('Cache-Control', 'no-store')
         if status == HTTPStatus.PARTIAL_CONTENT:
             self.send_header('Content-Range', f'bytes {start}-{end}/{total}')
         self.send_header('Content-Length', str(length))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         if head_only or length == 0:
             return
         try:
-            with audio_path.open('rb') as fp:
+            with file_path.open('rb') as fp:
                 fp.seek(start)
                 remaining = length
                 while remaining > 0:
@@ -2633,6 +2710,20 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
+    def _serve_revise_audio(self, job_id: str, track: str, *, head_only: bool) -> None:
+        if track not in ('mix', 'drums'):
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'unknown track'})
+            return
+        target = self._revise_owned_target(job_id)
+        if target is None:
+            return
+        _job, cache_dir, _lock = target
+        audio_path = cache_dir / f'{track}.mp3'
+        if not audio_path.is_file():
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'audio track not cached'})
+            return
+        self._stream_file_with_range(audio_path, 'audio/mpeg', head_only=head_only)
+
     def _update_job_revision(
         self,
         job: Job,
@@ -2643,6 +2734,7 @@ class Handler(BaseHTTPRequestHandler):
         history_entry: dict[str, Any] | None = None,
         written_files: list[Path] | None = None,
         replace_files: bool = False,
+        merge_files: bool = False,
         contrib_id: str | None = None,
     ) -> dict[str, Any]:
         with self.app._lock:
@@ -2663,12 +2755,23 @@ class Handler(BaseHTTPRequestHandler):
                 rev['updated_at'] = history_entry['timestamp']
                 if history_entry['action'] == 'engrave':
                     rev['exported_score'] = True
+                elif history_entry['action'] == 'video':
+                    rev['exported_video'] = True
                 elif history_entry['action'] == 'contrib':
                     rev['exported_contrib'] = True
             if written_files:
-                self.app.written.update(p.resolve() for p in written_files)
+                resolved_new = [p.resolve() for p in written_files]
+                self.app.written.update(resolved_new)
                 if replace_files:
                     job.files = [str(p) for p in written_files]
+                elif merge_files:
+                    merged: list[str] = list(job.files)
+                    seen = {Path(p).resolve() for p in merged}
+                    for raw_p, res_p in zip(written_files, resolved_new, strict=True):
+                        if res_p not in seen:
+                            seen.add(res_p)
+                            merged.append(str(raw_p))
+                    job.files = merged
             if contrib_id is not None:
                 rev['latest_contrib_id'] = contrib_id
             if self.app.hosted:
@@ -2901,6 +3004,15 @@ class Handler(BaseHTTPRequestHandler):
 
         with self.app._lock:
             job.purposes = chosen_purposes
+            new_resolved = {p.resolve() for p in files}
+            preserved_mp4s = [
+                Path(p)
+                for p in job.files
+                if Path(p).suffix.lower() == '.mp4'
+                and Path(p).is_file()
+                and Path(p).resolve() not in new_resolved
+            ]
+        merged_files = [*files, *preserved_mp4s]
         primary = next((p for p in files if p.suffix == '.pdf'), None) or (
             next((p for p in files if p.suffix != '.json'), files[0]) if files else None
         )
@@ -2917,7 +3029,7 @@ class Handler(BaseHTTPRequestHandler):
             diff=diff,
             updated_at=updated_at,
             history_entry=entry,
-            written_files=files,
+            written_files=merged_files,
             replace_files=True,
         )
         payload: dict[str, Any] = {
@@ -2946,6 +3058,224 @@ class Handler(BaseHTTPRequestHandler):
             files=len(files),
         )
         self._json(HTTPStatus.OK, payload)
+
+    def _post_revise_video(self, job_id: str) -> None:
+        target = self._revise_owned_target(job_id)
+        if target is None:
+            return
+        job, cache_dir, lock = target
+        want_stream = 'text/event-stream' in (self.headers.get('Accept') or '').lower()
+        if quota_err := self.app.check_hosted_video_quota(job.owner_sid):
+            length = int(self.headers.get('Content-Length') or 0)
+            if 0 < length <= (1 << 20):
+                self._drain(length)
+            self._log_hosted(
+                'reject.quota',
+                sid=_short_id(job.owner_sid),
+                ip=self._client_ip(),
+                status=quota_err[0].value,
+                reason='video rate limit',
+            )
+            self._json(quota_err[0], {'error': quota_err[1]})
+            return
+        try:
+            data = self._read_json()
+            raw_modes = data.get('modes')
+            if not isinstance(raw_modes, list) or not raw_modes:
+                raise ValueError('choose at least one dynamic video mode')
+            modes = tuple(dict.fromkeys(str(m).strip() for m in raw_modes if str(m).strip()))
+            if not modes:
+                raise ValueError('choose at least one dynamic video mode')
+            if unknown := [m for m in modes if m not in VIDEO_MODES]:
+                raise ValueError(f'unknown video mode: {", ".join(unknown)}')
+            audio_track = str(data.get('audio_track') or 'mix').strip()
+            if audio_track not in AUDIO_TRACKS:
+                raise ValueError(f'unknown audio track: {audio_track!r}')
+            default_res = '720p' if self.app.hosted else '1080p'
+            resolution = str(data.get('resolution') or default_res).strip()
+            if resolution not in VIDEO_RESOLUTIONS:
+                raise ValueError(f'unsupported video resolution: {resolution!r}')
+            raw_fps = data.get('fps', DEFAULT_VIDEO_FPS)
+            if isinstance(raw_fps, bool):
+                raise ValueError('invalid fps')
+            try:
+                fps = int(raw_fps)
+            except (TypeError, ValueError) as exc:
+                raise ValueError('invalid fps') from exc
+            if not (24 <= fps <= 30):
+                raise ValueError('fps must be between 24 and 30')
+            allow_urls = self.app.allow_url_downloads and not self.app.offline
+            if 'video_strip' in modes:
+                caps = resolve_video_capabilities(
+                    cache_dir,
+                    source_url=job.source_url,
+                    allow_url_downloads=allow_urls,
+                    offline=self.app.offline,
+                    allow_external_path=not self.app.hosted,
+                )
+                if not caps['available'] and not caps['can_fetch']:
+                    raise ValueError('no source video available for video_strip export')
+        except (FetchError, ValueError) as exc:
+            self._json(HTTPStatus.BAD_REQUEST, {'error': str(exc)})
+            return
+
+        stream_broken = False
+
+        def _send_sse(payload: dict[str, Any]) -> None:
+            nonlocal stream_broken
+            if not want_stream or stream_broken:
+                return
+            frame = f'data: {json.dumps(payload, ensure_ascii=False)}\n\n'.encode()
+            try:
+                self.wfile.write(frame)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                stream_broken = True
+
+        def _send_error(status: int, err_msg: str) -> None:
+            if want_stream:
+                _send_sse({'type': 'error', 'status': int(status), 'error': err_msg})
+            else:
+                self._json(status, {'error': err_msg})
+
+        if want_stream:
+            self.send_response(HTTPStatus.OK)
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Accel-Buffering', 'no')
+            self.end_headers()
+
+        acquired = self.app._video_export_sem.acquire(blocking=False)
+        if not acquired:
+            _send_sse({'type': 'progress', 'phase': 'queued', 'percent': 0})
+            self.app._video_export_sem.acquire()
+
+        try:
+            max_threads = min(4, max(1, (os.cpu_count() or 2) // 2)) if self.app.hosted else None
+            with lock:
+                updated_at: float | None = None
+                if 'bars' in data or 'title' in data or 'byline' in data:
+                    _diff, updated_at = save_revision_draft(
+                        cache_dir,
+                        data,
+                        fallback_title=job.title or job.name,
+                        fallback_byline=job.byline,
+                    )
+                raw_doc, draft, original_bars, bars, auto_breaks, system_breaks, _swing = (
+                    _load_active_revision(cache_dir)
+                )
+                orig_title, orig_byline, active_title, active_byline = _resolve_header_meta(
+                    raw_doc,
+                    draft,
+                    fallback_title=job.title or job.name,
+                    fallback_byline=job.byline,
+                )
+                meta_changed = (active_title != orig_title) or (active_byline != orig_byline)
+                diff = compute_revision_diff(
+                    original_bars,
+                    bars,
+                    auto_breaks,
+                    system_breaks,
+                    meta_changed=meta_changed,
+                )
+                videos = export_dynamic_videos(
+                    cache_dir,
+                    job.out_dir,
+                    name=job.name,
+                    modes=modes,
+                    audio_track=audio_track,
+                    resolution=resolution,
+                    fps=fps,
+                    title=active_title,
+                    byline=active_byline,
+                    source_url=job.source_url,
+                    allow_url_downloads=allow_urls,
+                    allow_external_video_path=not self.app.hosted,
+                    offline=self.app.offline,
+                    max_threads=max_threads,
+                    on_progress=(
+                        lambda ev: _send_sse({'type': 'progress', **ev})
+                        if want_stream
+                        else None
+                    ),
+                )
+                video_caps = resolve_video_capabilities(
+                    cache_dir,
+                    source_url=job.source_url,
+                    allow_url_downloads=allow_urls,
+                    offline=self.app.offline,
+                    allow_external_path=not self.app.hosted,
+                )
+        except (FetchError, ValueError) as exc:
+            _send_error(int(getattr(exc, 'status', HTTPStatus.BAD_REQUEST)), str(exc))
+            return
+        except FileNotFoundError as exc:
+            _send_error(int(HTTPStatus.BAD_REQUEST), str(exc))
+            return
+        except Exception as exc:
+            err_msg = self.app.public_error(exc, fallback='dynamic video export failed')
+            self._log_hosted(
+                'revise.video_error',
+                job=_short_id(job_id),
+                sid=_short_id(job.owner_sid),
+                ip=self._client_ip(),
+                error=err_msg,
+            )
+            _send_error(int(HTTPStatus.INTERNAL_SERVER_ERROR), err_msg)
+            return
+        finally:
+            self.app._video_export_sem.release()
+
+        written_paths = [Path(item['path']) for item in videos]
+        primary_video = written_paths[0] if written_paths else None
+        entry = {
+            'action': 'video',
+            'timestamp': time.time(),
+            'modes': list(modes),
+            'audio_track': audio_track,
+            'resolution': resolution,
+            'diff': diff,
+            'path': str(primary_video) if primary_video else None,
+        }
+        rev = self._update_job_revision(
+            job,
+            diff=diff,
+            updated_at=updated_at,
+            history_entry=entry,
+            written_files=written_paths,
+            merge_files=True,
+        )
+
+        public_videos: list[dict[str, Any]] = []
+        for item in videos:
+            rec = dict(item)
+            if self.app.hosted:
+                rec['path'] = item['filename']
+                rec['download_url'] = (
+                    f'/api/jobs/{quote(job.id)}/download?file={quote(item["filename"])}'
+                )
+            public_videos.append(rec)
+
+        self._log_hosted(
+            'revise.video',
+            job=_short_id(job_id),
+            sid=_short_id(job.owner_sid),
+            ip=self._client_ip(),
+            modes=','.join(modes),
+            track=audio_track,
+            res=resolution,
+            files=len(public_videos),
+        )
+        result_payload: dict[str, Any] = {
+            'videos': public_videos,
+            'diff': diff,
+            'revision': rev,
+            'video': video_caps,
+        }
+        if want_stream:
+            _send_sse({'type': 'done', 'result': result_payload})
+        else:
+            self._json(HTTPStatus.OK, result_payload)
 
     def _post_revise_contrib(self, job_id: str) -> None:
         if self.app.offline:
