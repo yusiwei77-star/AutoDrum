@@ -1,4 +1,11 @@
-# 🥁 AutoDrum
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="images/icon-light.svg">
+    <img src="images/icon-light.svg" alt="" width="34" height="34" align="absmiddle">
+  </picture>
+  AutoDrum
+</h1>
 
 🌐 [简体中文](README.md) | English
 

@@ -6253,6 +6253,28 @@ def test_revise_frontend_exposes_dynamic_video_controls() -> None:
     assert 'too many video exports' in err_js and 'no source video available' in err_js
 
 
+def test_web_serves_adaptive_svg_favicon(serve) -> None:
+    import xml.etree.ElementTree as ET
+
+    _app, port = serve(FakePipeline)
+    for icon_path in ('/favicon.svg', '/favicon.ico'):
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        conn.request('GET', icon_path)
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        assert resp.status == 200
+        assert resp.getheader('Content-Type') == 'image/svg+xml'
+        root = ET.fromstring(body)
+        assert root.tag.endswith('svg')
+
+    link_tag = '<link rel="icon" type="image/svg+xml" href="/favicon.svg">'
+    for page_name in ('index.html', 'revise.html'):
+        assert link_tag in (server_mod.STATIC_DIR / page_name).read_text(encoding='utf-8')
+    status, page = call(port, 'GET', '/')
+    assert status == 200 and link_tag.encode('utf-8') in page
+
+
 
 
 

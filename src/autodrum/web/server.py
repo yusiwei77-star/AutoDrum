@@ -67,6 +67,8 @@ STATIC_TYPES = {
     '/errors.js': ('errors.js', 'text/javascript; charset=utf-8'),
     '/revise.css': ('revise.css', 'text/css; charset=utf-8'),
     '/revise.js': ('revise.js', 'text/javascript; charset=utf-8'),
+    '/favicon.svg': ('favicon.svg', 'image/svg+xml'),
+    '/favicon.ico': ('favicon.svg', 'image/svg+xml'),
 }
 _RANGE_RE = re.compile(r'^bytes=(\d*)-(\d*)$')
 _UNSET: Any = object()

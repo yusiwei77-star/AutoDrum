@@ -1,0 +1,26 @@
+<svg width="48" height="48" viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="AutoDrum">
+  <style>
+    .s { stroke: #aba59b; }
+    .i { fill: #1c1b19; }
+    .a { fill: #8a6343; }
+    @media (prefers-color-scheme: dark) {
+      .s { stroke: #5c5a54; }
+      .i { fill: #e7e5e0; }
+      .a { fill: #c8a27a; }
+    }
+  </style>
+  <g class="s" stroke-width="1.15" stroke-linecap="butt">
+    <line x1="4" y1="10" x2="44" y2="10"/>
+    <line x1="4" y1="17" x2="44" y2="17"/>
+    <line x1="4" y1="24" x2="44" y2="24"/>
+    <line x1="4" y1="31" x2="44" y2="31"/>
+    <line x1="4" y1="38" x2="44" y2="38"/>
+  </g>
+  <g class="i">
+    <rect x="4" y="9.4" width="1.5" height="29.2"/>
+    <rect x="16.2" y="17" width="4.4" height="14"/>
+    <rect x="39.2" y="9.4" width="1.2" height="29.2"/>
+    <rect x="41.8" y="9.4" width="2.4" height="29.2"/>
+  </g>
+  <rect class="a" x="23.6" y="17" width="4.4" height="14"/>
+</svg>
