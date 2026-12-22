@@ -2833,6 +2833,7 @@ function openExportModal() {
   $('modal-video-result').hidden = true;
   $('modal-video-res-list').replaceChildren();
   $('modal-contrib-result').hidden = true;
+  $('modal-reveal-block').hidden = true;
   renderExportModalLabels();
   $('export-modal').hidden = false;
 }
@@ -2879,6 +2880,21 @@ function hostedScoreDownloadLinks(res) {
   return { showAllZip: nonVideo.length > 1, items };
 }
 
+function scoreFormatLabels(files) {
+  const seen = new Set();
+  const labels = [];
+  for (const raw of Array.isArray(files) ? files : []) {
+    const name = String(raw || '');
+    const dot = name.lastIndexOf('.');
+    if (dot < 0) continue;
+    const ext = name.slice(dot + 1).toLowerCase();
+    if (!ext || ext === 'mp4' || seen.has(ext)) continue;
+    seen.add(ext);
+    labels.push(FORMATS[ext] || ext.toUpperCase());
+  }
+  return labels;
+}
+
 async function runUnifiedExport() {
   const btn = $('modal-export');
   const statusEl = $('modal-status');
@@ -2903,9 +2919,22 @@ async function runUnifiedExport() {
   $('modal-video-result').hidden = true;
   $('modal-video-res-list').replaceChildren();
   $('modal-contrib-result').hidden = true;
+  $('modal-reveal-block').hidden = true;
 
   let activeContext = 'draft';
   let pendingAutoDownloadUrl = '';
+  let localRevealPath = '';
+  const updateLocalReveal = (path) => {
+    if (rev?.hosted || !path || localRevealPath) return;
+    localRevealPath = path;
+    const revealBtn = $('modal-score-reveal');
+    revealBtn.hidden = false;
+    revealBtn.onclick = () => revealPathInHost(localRevealPath, (msg, isError) => {
+      statusEl.textContent = isError ? formatUserError(msg, { context: 'reveal' }) : msg;
+      statusEl.classList.toggle('error', isError);
+    });
+    $('modal-reveal-block').hidden = false;
+  };
   try {
     await syncPendingDraft();
     const payload = buildDraftPayload();
@@ -2933,6 +2962,7 @@ async function runUnifiedExport() {
         pathEl.textContent = '';
         pathEl.hidden = true;
         $('modal-score-reveal').hidden = true;
+        $('modal-reveal-block').hidden = true;
         if (showAllZip) {
           const dlUrl = withSessionQuery(res.download_url || res.primary_download_url || '');
           dlEl.href = dlUrl || '#';
@@ -2964,13 +2994,11 @@ async function runUnifiedExport() {
           if (singleUrl && !videoModes.length) pendingAutoDownloadUrl = singleUrl;
         }
       } else {
-        pathEl.textContent = res.path || rev?.out_dir || '';
-        pathEl.hidden = false;
-        $('modal-score-reveal').hidden = !res.path;
-        $('modal-score-reveal').onclick = () => revealPathInHost(res.path, (msg, isError) => {
-          statusEl.textContent = isError ? formatUserError(msg, { context: 'reveal' }) : msg;
-          statusEl.classList.toggle('error', isError);
-        });
+        const labels = scoreFormatLabels(res.files);
+        const text = labels.length ? labels.join(' · ') : (res.path || rev?.out_dir || '');
+        pathEl.textContent = text;
+        pathEl.hidden = !text;
+        updateLocalReveal(res.path || '');
         linksEl.replaceChildren();
         linksEl.hidden = true;
         dlEl.hidden = true;
@@ -3033,12 +3061,8 @@ async function runUnifiedExport() {
         const lbl = document.createElement('span');
         lbl.className = 'modal-label';
         lbl.textContent = item.mode === 'video_strip' ? t('videoStripLabel') : t('videoFullLabel');
-        const sizeEl = document.createElement('span');
-        sizeEl.className = 'note';
-        sizeEl.textContent = item.size_bytes ? `(${megabytes(item.size_bytes)})` : '';
         if (rev?.hosted) {
           line.append(lbl);
-          if (sizeEl.textContent) line.append(sizeEl);
           if (item.download_url) {
             const itemDlUrl = withSessionQuery(item.download_url);
             const link = document.createElement('a');
@@ -3048,22 +3072,17 @@ async function runUnifiedExport() {
             link.textContent = t('modalVideoDownload');
             line.append(link);
           }
-        } else {
-          const pathEl = document.createElement('span');
-          pathEl.className = 'path';
-          pathEl.textContent = item.path || item.filename || '';
-          line.append(lbl, pathEl, sizeEl);
-          if (item.path) {
-            const revBtn = document.createElement('button');
-            revBtn.type = 'button';
-            revBtn.className = 'plain';
-            revBtn.textContent = t('reveal');
-            revBtn.addEventListener('click', () => revealPathInHost(item.path, (msg, isError) => {
-              statusEl.textContent = isError ? formatUserError(msg, { context: 'reveal' }) : msg;
-              statusEl.classList.toggle('error', isError);
-            }));
-            line.append(revBtn);
+          if (item.size_bytes) {
+            const sizeEl = document.createElement('span');
+            sizeEl.className = 'note';
+            sizeEl.textContent = `(${megabytes(item.size_bytes)})`;
+            line.append(sizeEl);
           }
+        } else {
+          const metaEl = document.createElement('span');
+          metaEl.textContent = item.size_bytes ? `MP4 (${megabytes(item.size_bytes)})` : 'MP4';
+          line.append(lbl, metaEl);
+          updateLocalReveal(item.path || '');
         }
         rowNodes.push(line);
       }

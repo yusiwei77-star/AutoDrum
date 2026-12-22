@@ -4928,6 +4928,71 @@ vm.runInContext(
   assert.strictEqual(getEl('modal-status').classList.contains('error'), false);
   assert.strictEqual(getEl('modal-contrib-result').hidden, false);
   assert.strictEqual(getEl('modal-contrib-size').textContent, '(14.5 MB)');
+  assert.strictEqual(getEl('modal-reveal-block').hidden, true);
+
+  // 3b. Local score + video shows all score formats, inline MP4 (7.8 MB), and a single bottom reveal button
+  const vFullCb = getEl('video-full-cb');
+  vFullCb.name = 'export-video';
+  vFullCb.value = 'full_score';
+  vFullCb.checked = true;
+  const vStripCb = getEl('video-strip-cb');
+  vStripCb.name = 'export-video';
+  vStripCb.value = 'video_strip';
+  vStripCb.checked = false;
+  readCb.checked = true;
+  getEl('export-contrib-cb').checked = false;
+  const origQsa = fakeDoc.querySelectorAll;
+  fakeDoc.querySelectorAll = (sel) => {
+    if (sel === 'input[name="export-video"]:checked') return [vStripCb].filter((c) => c.checked);
+    return origQsa(sel);
+  };
+  vFullCb.checked = false;
+  vStripCb.checked = true;
+  ctx.fetch = async (path) => {
+    const u = String(path);
+    if (u.endsWith('/batch')) return { ok: true, status: 200, json: async () => ({}) };
+    if (u.endsWith('/engrave')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          purposes: ['read', 'edit'],
+          path: '/tmp/out/Flim.pdf',
+          files: [
+            '/tmp/out/Flim.pdf',
+            '/tmp/out/Flim-thumbnail.png',
+            '/tmp/out/Flim-1.png',
+            '/tmp/out/Flim.mscz',
+            '/tmp/out/Flim.musicxml',
+          ],
+          warning: '',
+        }),
+      };
+    }
+    if (u.endsWith('/video')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+          videos: [{ mode: 'video_strip', path: '/tmp/out/Flim-video-score.mp4', size_bytes: 7800000 }],
+          video: { available: true, can_fetch: false },
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(revDoc)) };
+  };
+  await ctx.__runExport();
+  assert.strictEqual(getEl('modal-score-path').textContent, 'PDF · PNG · MuseScore · MusicXML');
+  assert.strictEqual(getEl('modal-video-result').hidden, false);
+  assert.strictEqual(getEl('modal-video-res-list').children.length, 1);
+  assert.deepStrictEqual(
+    getEl('modal-video-res-list').children[0].children.map((c) => c.textContent),
+    ['视频 + 单行鼓谱', 'MP4 (7.8 MB)'],
+  );
+  assert.strictEqual(getEl('modal-reveal-block').hidden, false);
+  assert.strictEqual(getEl('modal-score-reveal').hidden, false);
+  fakeDoc.querySelectorAll = origQsa;
 
   // 4. Test bilingual Editing Guide button + modal rendering and open/close transitions
   assert.strictEqual(getEl('guide-btn').textContent, '操作说明');
@@ -6619,7 +6684,8 @@ vm.runInContext(
   assert.strictEqual(getEl('modal-video-res-list').children.length, 1);
   const videoRowTexts = getEl('modal-video-res-list').children[0].children.map((c) => c.textContent);
   assert.ok(!videoRowTexts.some((txt) => txt.includes('song-dynamic-score.mp4')), videoRowTexts);
-  assert.deepStrictEqual(videoRowTexts, ['全谱面动态鼓谱', '(1.2 MB)', '下载 MP4']);
+  assert.deepStrictEqual(videoRowTexts, ['全谱面动态鼓谱', '下载 MP4', '(1.2 MB)']);
+  assert.strictEqual(getEl('modal-reveal-block').hidden, true);
   assert.strictEqual(getEl('modal-status').textContent, '导出完成');
   assert.strictEqual(getEl('modal-status').classList.contains('error'), false);
 
