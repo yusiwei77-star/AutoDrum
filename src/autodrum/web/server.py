@@ -772,6 +772,26 @@ class App:
         with self._lock:
             return secrets.compare_digest(req_sid, owner_sid) and req_sid in self._sessions
 
+    def can_reveal(self, target: Path) -> bool:
+        """Return True if `target` matches a known result file or finished job output directory."""
+        norm_target = os.path.normcase(str(target))
+        with self._lock:
+            if any(os.path.normcase(str(p)) == norm_target for p in self.written):
+                return True
+            if self.hosted:
+                return False
+            jobs = [j for j in self.jobs.values() if j.status == 'done']
+        for job in jobs:
+            try:
+                if os.path.normcase(str(job.out_dir.resolve())) == norm_target:
+                    return True
+                for fp in job.files:
+                    if os.path.normcase(str(Path(fp).resolve())) == norm_target:
+                        return True
+            except OSError:
+                continue
+        return False
+
     def public_text(self, text: str | None) -> str | None:
         if not self.hosted or text is None:
             return text
@@ -2034,44 +2054,99 @@ def _reveal_wsl(path: Path) -> bool:
         return False
 
 
+def _win_shell_path(path: Path | str) -> str:
+    """Normalize `path` for Win32 Shell / Explorer (strip `\\\\?\\` extended prefixes)."""
+    raw = os.path.normpath(str(path))
+    if raw.startswith('\\\\?\\UNC\\'):
+        return '\\\\' + raw[8:]
+    if raw.startswith('\\\\?\\'):
+        return raw[4:]
+    return raw
+
+
+def _allow_windows_foreground() -> None:
+    """Permit newly spawned Explorer windows to take foreground focus on Windows."""
+    windll = getattr(ctypes, 'windll', None)
+    if windll is None:
+        return
+    try:
+        user32 = windll.user32
+        user32.AllowSetForegroundWindow.argtypes = [ctypes.c_uint32]
+        user32.AllowSetForegroundWindow.restype = ctypes.c_bool
+        user32.AllowSetForegroundWindow(0xFFFFFFFF)
+    except (AttributeError, OSError):
+        pass
+
+
+def _popen_explorer(args: str | list[str]) -> bool:
+    """Spawn Windows `explorer.exe`, falling back to `%SystemRoot%\\explorer.exe`."""
+    try:
+        subprocess.Popen(args)
+        return True
+    except FileNotFoundError:
+        win_root = os.environ.get('SystemRoot') or os.environ.get('WINDIR') or r'C:\Windows'
+        explorer_path = f'{win_root.rstrip("/\\")}\\explorer.exe'
+        if isinstance(args, str):
+            if not args.startswith('explorer.exe'):
+                return False
+            exe_cmd = f'"{explorer_path}"' if any(c in explorer_path for c in ' \t') else explorer_path
+            fallback: str | list[str] = f'{exe_cmd}{args[len("explorer.exe"):]}'
+        elif args and args[0] == 'explorer.exe':
+            fallback = [explorer_path, *args[1:]]
+        else:
+            return False
+        try:
+            subprocess.Popen(fallback)
+            return True
+        except OSError:
+            return False
+    except OSError:
+        return False
+
+
 def _reveal_windows(path: Path) -> bool:
     """Select `path` in Explorer via Win32 Shell API (handles spaces, commas, Unicode)."""
     windll = getattr(ctypes, 'windll', None)
     if windll is None:
         return False
-    ole32 = windll.ole32
-    shell32 = windll.shell32
-    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-    ole32.CoInitializeEx.restype = ctypes.c_long
-    ole32.CoUninitialize.argtypes = []
-    ole32.CoUninitialize.restype = None
-    shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
-    shell32.ILCreateFromPathW.restype = ctypes.c_void_p
-    shell32.SHOpenFolderAndSelectItems.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-    ]
-    shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
-    shell32.ILFree.argtypes = [ctypes.c_void_p]
-    shell32.ILFree.restype = None
-
-    coinit_apartmentthreaded = 0x2
-    hr_init = int(ole32.CoInitializeEx(None, coinit_apartmentthreaded))
-    com_init = hr_init in (0, 1)
-    pidl = None
     try:
-        pidl = shell32.ILCreateFromPathW(os.path.normpath(str(path)))
-        if not pidl:
+        ole32 = windll.ole32
+        shell32 = windll.shell32
+        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        ole32.CoInitializeEx.restype = ctypes.c_long
+        ole32.CoUninitialize.argtypes = []
+        ole32.CoUninitialize.restype = None
+        shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
+        shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+        shell32.SHOpenFolderAndSelectItems.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+        shell32.ILFree.argtypes = [ctypes.c_void_p]
+        shell32.ILFree.restype = None
+
+        coinit_apartmentthreaded = 0x2
+        hr_init = int(ole32.CoInitializeEx(None, coinit_apartmentthreaded))
+        com_init = hr_init in (0, 1)
+        if hr_init < 0:
             return False
-        hr_open = int(shell32.SHOpenFolderAndSelectItems(ctypes.c_void_p(pidl), 0, None, 0))
-        return hr_open >= 0
-    finally:
-        if pidl:
-            shell32.ILFree(ctypes.c_void_p(pidl))
-        if com_init:
-            ole32.CoUninitialize()
+        pidl = None
+        try:
+            pidl = shell32.ILCreateFromPathW(_win_shell_path(path))
+            if not pidl:
+                return False
+            hr_open = int(shell32.SHOpenFolderAndSelectItems(ctypes.c_void_p(pidl), 0, None, 0))
+            return hr_open >= 0
+        finally:
+            if pidl:
+                shell32.ILFree(ctypes.c_void_p(pidl))
+            if com_init:
+                ole32.CoUninitialize()
+    except (AttributeError, OSError):
+        return False
 
 
 def reveal(path: Path) -> str:
@@ -2111,28 +2186,27 @@ def reveal(path: Path) -> str:
     if sys.platform == 'win32':
         if not _is_windows_interactive_desktop():
             return 'unsupported'
-        if path.exists():
+        _allow_windows_foreground()
+        if path.is_file():
             if _reveal_windows(path):
                 return 'ok'
-            target = os.path.normpath(str(path))
+            target = _win_shell_path(path)
             if ',' not in target and '"' not in target:
-                try:
-                    subprocess.Popen(f'explorer.exe /select,"{target}"')
+                if _popen_explorer(f'explorer.exe /select,"{target}"'):
                     return 'ok'
-                except OSError:
-                    pass
         folder = path if path.is_dir() else path.parent
         if not folder.is_dir():
             return 'unsupported'
-        folder_str = os.path.normpath(str(folder))
-        try:
-            if hasattr(os, 'startfile'):
+        folder_str = _win_shell_path(folder)
+        if hasattr(os, 'startfile'):
+            try:
                 os.startfile(folder_str)
-            else:
-                subprocess.Popen(['explorer.exe', folder_str])
-        except OSError:
-            return 'unsupported'
-        return 'ok'
+                return 'ok'
+            except OSError:
+                pass
+        if _popen_explorer(['explorer.exe', folder_str]):
+            return 'ok'
+        return 'unsupported'
     if _is_wsl() and _reveal_wsl(path):
         return 'ok'
     if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
@@ -2450,14 +2524,19 @@ class Handler(BaseHTTPRequestHandler):
                     HTTPStatus.FORBIDDEN, {'error': 'local file reveal is disabled in hosted mode'}
                 )
                 return
-            target = Path(str(self._read_json().get('path', ''))).resolve()
-            if target not in self.app.written:
+            raw_path = str(self._read_json().get('path', '')).strip()
+            if not raw_path:
+                self._json(HTTPStatus.FORBIDDEN, {'error': 'not a result file'})
+                return
+            target = Path(raw_path).resolve()
+            if not self.app.can_reveal(target):
                 self._json(HTTPStatus.FORBIDDEN, {'error': 'not a result file'})
                 return
             status = reveal(target)
             if status is None:
                 status = 'ok'
-            self._json(HTTPStatus.OK, {'status': status, 'path': str(target.parent)})
+            parent_or_dir = target if target.is_dir() else target.parent
+            self._json(HTTPStatus.OK, {'status': status, 'path': str(parent_or_dir)})
         elif len(parts) == 4 and parts[:2] == ['api', 'revise'] and parts[3] == 'draft':
             self._post_revise_draft(parts[2])
         elif len(parts) == 4 and parts[:2] == ['api', 'revise'] and parts[3] == 'approve':

@@ -381,7 +381,13 @@ async function copyText(text) {
 
 async function revealFile(filePath, fallbackDir) {
   try {
-    const res = await api('POST', '/api/reveal', JSON.stringify({ path: filePath }), {}, { context: 'reveal' });
+    const res = await api(
+      'POST',
+      '/api/reveal',
+      JSON.stringify({ path: filePath }),
+      { 'Content-Type': 'application/json' },
+      { context: 'reveal' },
+    );
     if (res && res.status === 'unsupported') {
       const target = res.path || fallbackDir || filePath;
       const copied = await copyText(target);

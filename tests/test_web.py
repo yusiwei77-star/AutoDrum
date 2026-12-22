@@ -2214,6 +2214,65 @@ def test_reveal_handles_windows_shell_api_and_quoting_fallbacks(
     assert run_calls == [['open', '-R', str(spaced)]]
     assert popen_calls == [['open', '-a', 'Finder'], ['xdg-open', str(tmp_path)]]
 
+    # 6. Windows extended prefixes, COM errors, foreground grant, dir reveal & SystemRoot fallback
+    monkeypatch.undo()
+    assert server_mod._win_shell_path(r'\\?\E:\Music\song.pdf') == r'E:\Music\song.pdf'
+    assert server_mod._win_shell_path(r'\\?\UNC\srv\share\song.pdf') == r'\\srv\share\song.pdf'
+
+    fg_calls: list[int] = []
+    monkeypatch.setattr(
+        server_mod.ctypes,
+        'windll',
+        SimpleNamespace(
+            ole32=SimpleNamespace(
+                CoInitializeEx=lambda *_a: -2147417850,
+                CoUninitialize=lambda: None,
+            ),
+            shell32=SimpleNamespace(
+                ILCreateFromPathW=lambda _p: 1,
+                SHOpenFolderAndSelectItems=lambda *_a: 0,
+                ILFree=lambda _p: None,
+            ),
+            user32=SimpleNamespace(
+                AllowSetForegroundWindow=lambda pid: fg_calls.append(pid) or True,
+            ),
+        ),
+        raising=False,
+    )
+    assert server_mod._reveal_windows(spaced) is False
+
+    # Passing a directory skips _reveal_windows, grants foreground, and falls back from broken startfile to SystemRoot explorer.exe
+    monkeypatch.setattr(server_mod.sys, 'platform', 'win32')
+    monkeypatch.setattr(server_mod, '_is_windows_interactive_desktop', lambda: True)
+    monkeypatch.setenv('SystemRoot', r'C:\Windows')
+    win_popen_cmds: list[Any] = []
+
+    def fake_popen(cmd: Any, **_kw: Any) -> Any:
+        win_popen_cmds.append(cmd)
+        if cmd == 'explorer.exe' or (isinstance(cmd, list) and cmd[0] == 'explorer.exe') or (
+            isinstance(cmd, str) and cmd.startswith('explorer.exe ')
+        ):
+            raise FileNotFoundError('explorer.exe not in PATH')
+        return SimpleNamespace()
+
+    def broken_startfile(_target: str) -> None:
+        raise OSError('No application associated with folder')
+
+    monkeypatch.setattr(server_mod.subprocess, 'Popen', fake_popen)
+    monkeypatch.setattr(server_mod.os, 'startfile', broken_startfile, raising=False)
+    shell_calls_dir: list[Path] = []
+    monkeypatch.setattr(server_mod, '_reveal_windows', lambda p: shell_calls_dir.append(p) or True)
+    assert reveal(tmp_path) == 'ok'
+    assert shell_calls_dir == []
+    assert fg_calls[-1] == 0xFFFFFFFF
+    assert win_popen_cmds[-1] == [r'C:\Windows\explorer.exe', os.path.normpath(str(tmp_path))]
+
+    # Selecting a file falls back through SystemRoot\explorer.exe when Shell API returns False
+    monkeypatch.setattr(server_mod, '_reveal_windows', lambda _p: False)
+    win_popen_cmds.clear()
+    assert reveal(spaced) == 'ok'
+    assert win_popen_cmds[-1] == f'C:\\Windows\\explorer.exe /select,"{os.path.normpath(str(spaced))}"'
+
 
 def test_reveal_handles_non_interactive_missing_file_wsl_and_api_status(
     serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2304,7 +2363,7 @@ def test_reveal_handles_non_interactive_missing_file_wsl_and_api_status(
     assert reveal(spaced) == 'ok'
     assert popen_calls[-1] == ['/mnt/c/Windows/explorer.exe', f'E:\\{tmp_path.name}']
 
-    # 7. End-to-end /api/reveal returns status + parent folder path
+    # 7. End-to-end /api/reveal returns status + parent/dir path, rejects empty/foreign paths
     app, port = serve(FakePipeline)
     out = tmp_path / 'out'
     assert upload(port, app.token, 'a.mp3', out)[0] == 201
@@ -2313,6 +2372,22 @@ def test_reveal_handles_non_interactive_missing_file_wsl_and_api_status(
     body = json.dumps({'path': str(out / 'a.musicxml')}).encode()
     st, data = call(port, 'POST', '/api/reveal', body, {'X-Token': app.token})
     assert st == 200 and data == {'status': 'unsupported', 'path': str(out.resolve())}
+
+    # Output directory itself is revealable; deleted job file in job.files stays revealable
+    st_dir, data_dir = call(
+        port, 'POST', '/api/reveal', json.dumps({'path': str(out)}).encode(), {'X-Token': app.token}
+    )
+    assert st_dir == 200 and data_dir == {'status': 'unsupported', 'path': str(out.resolve())}
+    (out / 'a.musicxml').unlink(missing_ok=True)
+    app.written.discard((out / 'a.musicxml').resolve())
+    st_moved, data_moved = call(
+        port, 'POST', '/api/reveal', body, {'X-Token': app.token}
+    )
+    assert st_moved == 200 and data_moved == {'status': 'unsupported', 'path': str(out.resolve())}
+
+    # Empty and unrelated paths remain blocked (403)
+    assert call(port, 'POST', '/api/reveal', json.dumps({'path': ''}).encode(), {'X-Token': app.token})[0] == 403
+    assert call(port, 'POST', '/api/reveal', json.dumps({'path': str(tmp_path / 'other')}).encode(), {'X-Token': app.token})[0] == 403
 
 
 def test_cli_setup_downloads_models_and_musescore_with_progress(
