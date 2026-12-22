@@ -2098,6 +2098,10 @@ def test_hosted_rate_limit_revise_and_cli_parser(
     )
     assert st_eng == 200
     assert eng_res['download_url'] == f'/api/jobs/{quote(job_id)}/download'
+    assert eng_res['download_files'] and all(
+        '/' not in f['name'] and f['url'].startswith(f'/api/jobs/{quote(job_id)}/download?file=')
+        for f in eng_res['download_files']
+    )
     assert all('/' not in f and '\\' not in f for f in eng_res['files'])
     assert '/' not in (eng_res['path'] or '')
     _, state_after = call(port, 'GET', '/api/state', headers={'X-Session': sid})
@@ -6489,12 +6493,34 @@ const ctx = vm.createContext({
     if (url.endsWith('/batch')) return { ok: true, status: 200, json: async () => ({}) };
     if (url.endsWith('/engrave')) {
       events.push('fetch:engrave');
+      if (ctx.__singleScoreOnly) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            purposes: ['daw'],
+            files: ['song.mid'],
+            download_files: [
+              { name: 'song.mid', url: '/api/jobs/job1/download?file=song.mid' },
+            ],
+            download_url: '/api/jobs/job1/download',
+            primary_download_url: '/api/jobs/job1/download?file=song.mid',
+            warning: '',
+          }),
+        };
+      }
       return {
         ok: true,
         status: 200,
         json: async () => ({
           purposes: ['read'],
-          files: ['song.pdf', 'song-1.png'],
+          files: ['song.pdf', 'song-thumbnail.png', 'song-1.png', 'song-2.png'],
+          download_files: [
+            { name: 'song.pdf', url: '/api/jobs/job1/download?file=song.pdf' },
+            { name: 'song-thumbnail.png', url: '/api/jobs/job1/download?file=song-thumbnail.png' },
+            { name: 'song-1.png', url: '/api/jobs/job1/download?file=song-1.png' },
+            { name: 'song-2.png', url: '/api/jobs/job1/download?file=song-2.png' },
+          ],
           download_url: '/api/jobs/job1/download',
           warning: '',
         }),
@@ -6561,7 +6587,8 @@ vm.runInContext(
   assert.strictEqual(getEl('video-strip-hint').textContent, 'MP4');
   ctx.__setLang('zh');
 
-  // 2. Score + Video: do NOT call triggerBrowserDownload before/during /video
+  // 2. Score + Video: do NOT call triggerBrowserDownload before/during /video, hide raw filenames, show category links
+  ctx.__singleScoreOnly = false;
   readCb.checked = true;
   videoFullCb.checked = true;
   videoStripCb.checked = false;
@@ -6570,10 +6597,29 @@ vm.runInContext(
   await ctx.__runExport();
   assert.deepStrictEqual(events, ['fetch:engrave', 'fetch:video']);
   assert.strictEqual(getEl('modal-score-result').hidden, false);
+  assert.strictEqual(getEl('modal-score-path').hidden, true);
+  assert.strictEqual(getEl('modal-score-path').textContent, '');
   assert.strictEqual(getEl('modal-score-download').hidden, false);
+  assert.strictEqual(getEl('modal-score-download').textContent, '打包下载全部 (.zip)');
   assert.strictEqual(getEl('modal-score-download').href, '/api/jobs/job1/download?sid=sess');
+  assert.strictEqual(getEl('modal-score-links').hidden, false);
+  assert.deepStrictEqual(
+    getEl('modal-score-links').children.map((c) => c.textContent),
+    ['PDF', 'PNG'],
+  );
+  assert.strictEqual(
+    getEl('modal-score-links').children[0].href,
+    '/api/jobs/job1/download?file=song.pdf&sid=sess',
+  );
+  assert.strictEqual(
+    getEl('modal-score-links').children[1].href,
+    '/api/jobs/job1/download?ext=png&sid=sess',
+  );
   assert.strictEqual(getEl('modal-video-result').hidden, false);
   assert.strictEqual(getEl('modal-video-res-list').children.length, 1);
+  const videoRowTexts = getEl('modal-video-res-list').children[0].children.map((c) => c.textContent);
+  assert.ok(!videoRowTexts.some((txt) => txt.includes('song-dynamic-score.mp4')), videoRowTexts);
+  assert.deepStrictEqual(videoRowTexts, ['全谱面动态鼓谱', '(1.2 MB)', '下载 MP4']);
   assert.strictEqual(getEl('modal-status').textContent, '导出完成');
   assert.strictEqual(getEl('modal-status').classList.contains('error'), false);
 
@@ -6621,6 +6667,18 @@ vm.runInContext(
   events.length = 0;
   await ctx.__runExport();
   assert.deepStrictEqual(events, ['fetch:engrave', 'download:/api/jobs/job1/download?sid=sess']);
+
+  // 7. Single-file hosted score: shows 下载结果 (<类别>) and hides #modal-score-links
+  ctx.__singleScoreOnly = true;
+  events.length = 0;
+  await ctx.__runExport();
+  assert.strictEqual(getEl('modal-score-download').textContent, '下载结果 (MIDI)');
+  assert.strictEqual(getEl('modal-score-download').href, '/api/jobs/job1/download?file=song.mid&sid=sess');
+  assert.strictEqual(getEl('modal-score-links').hidden, true);
+  assert.deepStrictEqual(
+    events,
+    ['fetch:engrave', 'download:/api/jobs/job1/download?file=song.mid&sid=sess'],
+  );
 })().catch((err) => {
   console.error(err);
   process.exit(1);

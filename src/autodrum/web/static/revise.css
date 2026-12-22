@@ -756,6 +756,13 @@ body.is-marquee .row-bars-input { pointer-events: none; user-select: none; }
   gap: 4px 10px;
   margin-top: 4px;
 }
+.modal-score-links {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+.modal-score-links[hidden] { display: none; }
 .modal-card .path { font-family: var(--mono); overflow-wrap: anywhere; }
 
 /* Guide modal */

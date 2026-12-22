@@ -3245,6 +3245,13 @@ class Handler(BaseHTTPRequestHandler):
         }
         if self.app.hosted and files:
             payload['download_url'] = f'/api/jobs/{quote(job.id)}/download'
+            payload['download_files'] = [
+                {
+                    'name': p.name,
+                    'url': f'/api/jobs/{quote(job.id)}/download?file={quote(p.name)}',
+                }
+                for p in files
+            ]
             if primary is not None:
                 payload['primary_download_url'] = (
                     f'/api/jobs/{quote(job.id)}/download?file={quote(primary.name)}'

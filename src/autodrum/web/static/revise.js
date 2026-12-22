@@ -33,6 +33,9 @@ const MOD_KEY = ON_MAC ? '⌘' : 'Ctrl';
 const ALT_KEY = ON_MAC ? '⌥' : 'Alt';
 const PAGE_BASE_W = 840;
 const DEFAULT_BARS_PER_ROW = 4;
+const FORMATS = {
+  musicxml: 'MusicXML', mid: 'MIDI', pdf: 'PDF', png: 'PNG', mscz: 'MuseScore', json: 'JSON', mp4: 'MP4',
+};
 
 const TEXT = {
   zh: {
@@ -2825,6 +2828,8 @@ function openExportModal() {
   $('modal-status').classList.remove('error');
   $('modal-result').hidden = true;
   $('modal-score-result').hidden = true;
+  $('modal-score-links').replaceChildren();
+  $('modal-score-links').hidden = true;
   $('modal-video-result').hidden = true;
   $('modal-video-res-list').replaceChildren();
   $('modal-contrib-result').hidden = true;
@@ -2840,6 +2845,38 @@ function triggerBrowserDownload(url) {
   document.body.append(a);
   a.click();
   a.remove();
+}
+
+function hostedScoreDownloadLinks(res) {
+  const baseUrl = res?.download_url || '';
+  const rawList = Array.isArray(res?.download_files) && res.download_files.length
+    ? res.download_files
+    : (Array.isArray(res?.files) ? res.files : []).map((name) => ({
+      name,
+      url: baseUrl ? `${baseUrl}?file=${encodeURIComponent(String(name || ''))}` : '',
+    }));
+  const nonVideo = [];
+  for (const entry of rawList) {
+    const name = String(entry?.name || '');
+    const ext = name.split('.').pop().toLowerCase();
+    if (!name || ext === 'mp4') continue;
+    nonVideo.push({ entry, ext });
+  }
+  const byExt = new Map();
+  for (const { entry, ext } of nonVideo) {
+    if (!byExt.has(ext)) byExt.set(ext, []);
+    byExt.get(ext).push(entry);
+  }
+  const items = [];
+  for (const [ext, group] of byExt.entries()) {
+    items.push({
+      label: FORMATS[ext] || ext.toUpperCase(),
+      url: (group.length > 1 && baseUrl)
+        ? `${baseUrl}?ext=${encodeURIComponent(ext)}`
+        : String(group[0]?.url || ''),
+    });
+  }
+  return { showAllZip: nonVideo.length > 1, items };
 }
 
 async function runUnifiedExport() {
@@ -2861,6 +2898,8 @@ async function runUnifiedExport() {
   btn.disabled = true;
   $('modal-result').hidden = true;
   $('modal-score-result').hidden = true;
+  $('modal-score-links').replaceChildren();
+  $('modal-score-links').hidden = true;
   $('modal-video-result').hidden = true;
   $('modal-video-res-list').replaceChildren();
   $('modal-contrib-result').hidden = true;
@@ -2887,22 +2926,53 @@ async function runUnifiedExport() {
         applyRenderUpdate(res.render, JSON.parse(JSON.stringify(rev.bars)));
       }
       const dlEl = $('modal-score-download');
+      const linksEl = $('modal-score-links');
+      const pathEl = $('modal-score-path');
       if (rev?.hosted) {
-        const dlUrl = withSessionQuery(res.download_url || res.primary_download_url || '');
-        $('modal-score-path').textContent = (res.files || []).join(' · ') || res.path || '';
+        const { showAllZip, items } = hostedScoreDownloadLinks(res);
+        pathEl.textContent = '';
+        pathEl.hidden = true;
         $('modal-score-reveal').hidden = true;
-        dlEl.href = dlUrl || '#';
-        dlEl.setAttribute('download', '');
-        dlEl.textContent = (res.files || []).length > 1 ? t('modalDownloadZip') : t('modalDownload');
-        dlEl.hidden = !dlUrl;
-        if (dlUrl && !videoModes.length) pendingAutoDownloadUrl = dlUrl;
+        if (showAllZip) {
+          const dlUrl = withSessionQuery(res.download_url || res.primary_download_url || '');
+          dlEl.href = dlUrl || '#';
+          dlEl.setAttribute('download', '');
+          dlEl.textContent = t('modalDownloadZip');
+          dlEl.hidden = !dlUrl;
+          const linkNodes = items.map((item) => {
+            const a = document.createElement('a');
+            a.className = 'plain-link';
+            a.href = withSessionQuery(item.url || '#');
+            a.setAttribute('download', '');
+            a.textContent = item.label;
+            return a;
+          });
+          linksEl.replaceChildren(...linkNodes);
+          linksEl.hidden = linkNodes.length === 0;
+          if (dlUrl && !videoModes.length) pendingAutoDownloadUrl = dlUrl;
+        } else {
+          const singleItem = items[0] || null;
+          const singleUrl = withSessionQuery(
+            singleItem?.url || res.primary_download_url || res.download_url || '',
+          );
+          dlEl.href = singleUrl || '#';
+          dlEl.setAttribute('download', '');
+          dlEl.textContent = singleItem ? `${t('modalDownload')} (${singleItem.label})` : t('modalDownload');
+          dlEl.hidden = !singleUrl;
+          linksEl.replaceChildren();
+          linksEl.hidden = true;
+          if (singleUrl && !videoModes.length) pendingAutoDownloadUrl = singleUrl;
+        }
       } else {
-        $('modal-score-path').textContent = res.path || rev?.out_dir || '';
+        pathEl.textContent = res.path || rev?.out_dir || '';
+        pathEl.hidden = false;
         $('modal-score-reveal').hidden = !res.path;
         $('modal-score-reveal').onclick = () => revealPathInHost(res.path, (msg, isError) => {
           statusEl.textContent = isError ? formatUserError(msg, { context: 'reveal' }) : msg;
           statusEl.classList.toggle('error', isError);
         });
+        linksEl.replaceChildren();
+        linksEl.hidden = true;
         dlEl.hidden = true;
       }
       const warnText = res.warning ? formatUserError(res.warning, { context: 'engrave' }) : '';
@@ -2963,31 +3033,37 @@ async function runUnifiedExport() {
         const lbl = document.createElement('span');
         lbl.className = 'modal-label';
         lbl.textContent = item.mode === 'video_strip' ? t('videoStripLabel') : t('videoFullLabel');
-        const pathEl = document.createElement('span');
-        pathEl.className = 'path';
-        pathEl.textContent = item.path || item.filename || '';
         const sizeEl = document.createElement('span');
         sizeEl.className = 'note';
         sizeEl.textContent = item.size_bytes ? `(${megabytes(item.size_bytes)})` : '';
-        line.append(lbl, pathEl, sizeEl);
-        if (rev?.hosted && item.download_url) {
-          const itemDlUrl = withSessionQuery(item.download_url);
-          const link = document.createElement('a');
-          link.className = 'plain-link';
-          link.href = itemDlUrl;
-          link.setAttribute('download', '');
-          link.textContent = t('modalVideoDownload');
-          line.append(link);
-        } else if (!rev?.hosted && item.path) {
-          const revBtn = document.createElement('button');
-          revBtn.type = 'button';
-          revBtn.className = 'plain';
-          revBtn.textContent = t('reveal');
-          revBtn.addEventListener('click', () => revealPathInHost(item.path, (msg, isError) => {
-            statusEl.textContent = isError ? formatUserError(msg, { context: 'reveal' }) : msg;
-            statusEl.classList.toggle('error', isError);
-          }));
-          line.append(revBtn);
+        if (rev?.hosted) {
+          line.append(lbl);
+          if (sizeEl.textContent) line.append(sizeEl);
+          if (item.download_url) {
+            const itemDlUrl = withSessionQuery(item.download_url);
+            const link = document.createElement('a');
+            link.className = 'plain-link';
+            link.href = itemDlUrl;
+            link.setAttribute('download', '');
+            link.textContent = t('modalVideoDownload');
+            line.append(link);
+          }
+        } else {
+          const pathEl = document.createElement('span');
+          pathEl.className = 'path';
+          pathEl.textContent = item.path || item.filename || '';
+          line.append(lbl, pathEl, sizeEl);
+          if (item.path) {
+            const revBtn = document.createElement('button');
+            revBtn.type = 'button';
+            revBtn.className = 'plain';
+            revBtn.textContent = t('reveal');
+            revBtn.addEventListener('click', () => revealPathInHost(item.path, (msg, isError) => {
+              statusEl.textContent = isError ? formatUserError(msg, { context: 'reveal' }) : msg;
+              statusEl.classList.toggle('error', isError);
+            }));
+            line.append(revBtn);
+          }
         }
         rowNodes.push(line);
       }
