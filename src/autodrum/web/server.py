@@ -2085,11 +2085,12 @@ def _popen_explorer(args: str | list[str]) -> bool:
         return True
     except FileNotFoundError:
         win_root = os.environ.get('SystemRoot') or os.environ.get('WINDIR') or r'C:\Windows'
-        explorer_path = f'{win_root.rstrip("/\\")}\\explorer.exe'
+        explorer_path = win_root.rstrip('/\\') + '\\explorer.exe'
         if isinstance(args, str):
             if not args.startswith('explorer.exe'):
                 return False
-            exe_cmd = f'"{explorer_path}"' if any(c in explorer_path for c in ' \t') else explorer_path
+            has_ws = any(c in explorer_path for c in ' \t')
+            exe_cmd = f'"{explorer_path}"' if has_ws else explorer_path
             fallback: str | list[str] = f'{exe_cmd}{args[len("explorer.exe"):]}'
         elif args and args[0] == 'explorer.exe':
             fallback = [explorer_path, *args[1:]]
@@ -2392,10 +2393,23 @@ class Handler(BaseHTTPRequestHandler):
 
     # Routes ------------------------------------------------------------------------------------
 
+    def _send_head_ok(self, content_type: str) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+
     def do_HEAD(self) -> None:
+        path = urlsplit(self.path).path
+        if path == '/health':
+            self._send_head_ok('application/json; charset=utf-8')
+            return
         if not self._host_ok():
             return
-        parts = [p for p in urlsplit(self.path).path.split('/') if p]
+        if path in ('/', '/index.html'):
+            self._send_head_ok('text/html; charset=utf-8')
+            return
+        parts = [p for p in path.split('/') if p]
         if len(parts) == 5 and parts[:2] == ['api', 'revise'] and parts[3] == 'audio':
             self._serve_revise_audio(parts[2], parts[4], head_only=True)
         elif len(parts) == 4 and parts[:2] == ['api', 'jobs'] and parts[3] == 'download':
@@ -2618,7 +2632,11 @@ class Handler(BaseHTTPRequestHandler):
         req_ext = self._query_param('ext')
         if req_ext is not None:
             ext_clean = req_ext.lstrip('.').lower()
-            if not ext_clean or not ext_clean.isalnum() or f'.{ext_clean}' not in DOWNLOAD_MIME_TYPES:
+            if (
+                not ext_clean
+                or not ext_clean.isalnum()
+                or f'.{ext_clean}' not in DOWNLOAD_MIME_TYPES
+            ):
                 self._json(HTTPStatus.NOT_FOUND, {'error': 'file not found'})
                 return
             matched = dict(
@@ -3019,8 +3037,14 @@ class Handler(BaseHTTPRequestHandler):
         else:
             title = '鼓谱任务不存在或已过期 · AutoDrum'
             heading = '找不到对应的鼓谱修订页面'
-            zh_msg = '该在线任务可能已超过保留期限（1 小时自动清理）或链接已失效，请返回首页重新上传。'
-            en_msg = 'This revision session is unavailable or has expired. Return to AutoDrum to start again.'
+            zh_msg = (
+                '该在线任务可能已超过保留期限（1 小时自动清理）或链接已失效，'
+                '请返回首页重新上传。'
+            )
+            en_msg = (
+                'This revision session is unavailable or has expired. '
+                'Return to AutoDrum to start again.'
+            )
         body = (
             '<!doctype html>\n'
             '<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
@@ -3037,8 +3061,10 @@ class Handler(BaseHTTPRequestHandler):
             '--bg:#161615;--text:#e7e5e0;--muted:#9a978f;--rule:#2c2b28;--accent:#c8a27a;color-scheme:dark;}}\n'
             'body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;'
             'padding:24px;background:var(--bg);color:var(--text);'
-            'font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;}\n'
-            '.card{max-width:460px;width:100%;padding:28px 26px;border:1px solid var(--rule);border-radius:10px;}\n'
+            'font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",'
+            '"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;}\n'
+            '.card{max-width:460px;width:100%;padding:28px 26px;'
+            'border:1px solid var(--rule);border-radius:10px;}\n'
             'h1{margin:0 0 12px;font-size:19px;font-weight:600;}\n'
             'p{margin:0 0 10px;color:var(--muted);}\n'
             '.en{font-size:13px;margin-bottom:20px;}\n'
@@ -3051,7 +3077,7 @@ class Handler(BaseHTTPRequestHandler):
             f'<p class="en">{html.escape(en_msg)}</p>\n'
             '<a class="btn" href="/">返回 AutoDrum 首页 / Back to AutoDrum</a>\n'
             '</main>\n</body>\n</html>\n'
-        ).encode('utf-8')
+        ).encode()
         self._send(status, body, 'text/html; charset=utf-8')
 
     def _revise_owned_target(

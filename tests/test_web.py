@@ -2241,7 +2241,8 @@ def test_reveal_handles_windows_shell_api_and_quoting_fallbacks(
     )
     assert server_mod._reveal_windows(spaced) is False
 
-    # Passing a directory skips _reveal_windows, grants foreground, and falls back from broken startfile to SystemRoot explorer.exe
+    # Passing a directory skips _reveal_windows, grants foreground, and falls back
+    # from broken startfile to SystemRoot explorer.exe.
     monkeypatch.setattr(server_mod.sys, 'platform', 'win32')
     monkeypatch.setattr(server_mod, '_is_windows_interactive_desktop', lambda: True)
     monkeypatch.setenv('SystemRoot', r'C:\Windows')
@@ -2271,7 +2272,8 @@ def test_reveal_handles_windows_shell_api_and_quoting_fallbacks(
     monkeypatch.setattr(server_mod, '_reveal_windows', lambda _p: False)
     win_popen_cmds.clear()
     assert reveal(spaced) == 'ok'
-    assert win_popen_cmds[-1] == f'C:\\Windows\\explorer.exe /select,"{os.path.normpath(str(spaced))}"'
+    expected_arg = f'/select,"{os.path.normpath(str(spaced))}"'
+    assert win_popen_cmds[-1] == f'C:\\Windows\\explorer.exe {expected_arg}'
 
 
 def test_reveal_handles_non_interactive_missing_file_wsl_and_api_status(
@@ -2386,8 +2388,10 @@ def test_reveal_handles_non_interactive_missing_file_wsl_and_api_status(
     assert st_moved == 200 and data_moved == {'status': 'unsupported', 'path': str(out.resolve())}
 
     # Empty and unrelated paths remain blocked (403)
-    assert call(port, 'POST', '/api/reveal', json.dumps({'path': ''}).encode(), {'X-Token': app.token})[0] == 403
-    assert call(port, 'POST', '/api/reveal', json.dumps({'path': str(tmp_path / 'other')}).encode(), {'X-Token': app.token})[0] == 403
+    tok_hdr = {'X-Token': app.token}
+    assert call(port, 'POST', '/api/reveal', json.dumps({'path': ''}).encode(), tok_hdr)[0] == 403
+    other_body = json.dumps({'path': str(tmp_path / 'other')}).encode()
+    assert call(port, 'POST', '/api/reveal', other_body, tok_hdr)[0] == 403
 
 
 def test_cli_setup_downloads_models_and_musescore_with_progress(
@@ -5005,7 +5009,8 @@ vm.runInContext(
   assert.strictEqual(getEl('modal-contrib-size').textContent, '(14.5 MB)');
   assert.strictEqual(getEl('modal-reveal-block').hidden, true);
 
-  // 3b. Local score + video shows all score formats, inline MP4 (7.8 MB), and a single bottom reveal button
+  // 3b. Local score + video shows all score formats, inline MP4 (7.8 MB),
+  // and a single bottom reveal button.
   const vFullCb = getEl('video-full-cb');
   vFullCb.name = 'export-video';
   vFullCb.value = 'full_score';
@@ -5050,7 +5055,11 @@ vm.runInContext(
         status: 200,
         headers: { get: () => 'application/json' },
         json: async () => ({
-          videos: [{ mode: 'video_strip', path: '/tmp/out/Flim-video-score.mp4', size_bytes: 7800000 }],
+          videos: [{
+            mode: 'video_strip',
+            path: '/tmp/out/Flim-video-score.mp4',
+            size_bytes: 7800000,
+          }],
           video: { available: true, can_fetch: false },
         }),
       };
@@ -6599,7 +6608,9 @@ function makeSseResponse(chunks) {
     headers: { get: (k) => (k.toLowerCase() === 'content-type' ? ctype : null) },
     body: {
       getReader: () => ({
-        read: async () => (i < chunks.length ? { done: false, value: chunks[i++] } : { done: true }),
+        read: async () => (
+          i < chunks.length ? { done: false, value: chunks[i++] } : { done: true }
+        ),
       }),
     },
   };
@@ -6727,7 +6738,8 @@ vm.runInContext(
   assert.strictEqual(getEl('video-strip-hint').textContent, 'MP4');
   ctx.__setLang('zh');
 
-  // 2. Score + Video: do NOT call triggerBrowserDownload before/during /video, hide raw filenames, show category links
+  // 2. Score + Video: do NOT call triggerBrowserDownload before/during /video,
+  // hide raw filenames, and show category links.
   ctx.__singleScoreOnly = false;
   readCb.checked = true;
   videoFullCb.checked = true;
@@ -6757,7 +6769,10 @@ vm.runInContext(
   );
   assert.strictEqual(getEl('modal-video-result').hidden, false);
   assert.strictEqual(getEl('modal-video-res-list').children.length, 1);
-  const videoRowTexts = getEl('modal-video-res-list').children[0].children.map((c) => c.textContent);
+  const videoRowTexts = getEl('modal-video-res-list')
+    .children[0]
+    .children
+    .map((c) => c.textContent);
   assert.ok(!videoRowTexts.some((txt) => txt.includes('song-dynamic-score.mp4')), videoRowTexts);
   assert.deepStrictEqual(videoRowTexts, ['全谱面动态鼓谱', '下载 MP4', '(1.2 MB)']);
   assert.strictEqual(getEl('modal-reveal-block').hidden, true);
@@ -6814,7 +6829,10 @@ vm.runInContext(
   events.length = 0;
   await ctx.__runExport();
   assert.strictEqual(getEl('modal-score-download').textContent, '下载结果 (MIDI)');
-  assert.strictEqual(getEl('modal-score-download').href, '/api/jobs/job1/download?file=song.mid&sid=sess');
+  assert.strictEqual(
+    getEl('modal-score-download').href,
+    '/api/jobs/job1/download?file=song.mid&sid=sess',
+  );
   assert.strictEqual(getEl('modal-score-links').hidden, true);
   assert.deepStrictEqual(
     events,
@@ -6914,7 +6932,8 @@ def test_hosted_session_cookie_resync_sid_fallback_and_html_revise_errors(
         app.jobs[job_id].cache_dir = cache_dir
         app.jobs[job_id].revision['revisable'] = True
 
-    # 3. GET /revise/<id>?sid=<sid_a> works even when Cookie holds sid_b, and refreshes Cookie=<sid_a>
+    # 3. GET /revise/<id>?sid=<sid_a> works even when Cookie holds sid_b,
+    # and refreshes Cookie=<sid_a>.
     conn_rev = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
     conn_rev.request(
         'GET', f'/revise/{quote(job_id)}?sid={quote(sid_a)}', headers={'Cookie': stale_cookie}
@@ -7072,10 +7091,11 @@ def test_hosted_ext_zip_download_asset_cache_busting_and_category_links(
         assert zf.read('song-1.png') == b'\x89PNG-1'
 
     # ?ext=pdf serves single PDF directly; missing or invalid ext -> 404
-    st_pdf, pdf_data = call(port, 'GET', f'/api/jobs/{quote(jid)}/download?ext=pdf&sid={quote(sid)}')
+    dl_base = f'/api/jobs/{quote(jid)}/download'
+    st_pdf, pdf_data = call(port, 'GET', f'{dl_base}?ext=pdf&sid={quote(sid)}')
     assert st_pdf == 200 and pdf_data == b'%PDF-1.4\n'
-    assert call(port, 'GET', f'/api/jobs/{quote(jid)}/download?ext=mid&sid={quote(sid)}')[0] == 404
-    assert call(port, 'GET', f'/api/jobs/{quote(jid)}/download?ext=bad/ext&sid={quote(sid)}')[0] == 404
+    assert call(port, 'GET', f'{dl_base}?ext=mid&sid={quote(sid)}')[0] == 404
+    assert call(port, 'GET', f'{dl_base}?ext=bad/ext&sid={quote(sid)}')[0] == 404
 
     # Frontend hostedDownloadItems displays category labels only and groups multi-PNG via ?ext=png
     node = shutil.which('node')
@@ -7097,7 +7117,15 @@ const ctx = {
   Array,
   String,
   encodeURIComponent,
-  FORMATS: { musicxml: 'MusicXML', mid: 'MIDI', pdf: 'PDF', png: 'PNG', mscz: 'MuseScore', json: 'JSON', mp4: 'MP4' },
+  FORMATS: {
+    musicxml: 'MusicXML',
+    mid: 'MIDI',
+    pdf: 'PDF',
+    png: 'PNG',
+    mscz: 'MuseScore',
+    json: 'JSON',
+    mp4: 'MP4',
+  },
   t: (k) => langObj[curLang][k],
 };
 vm.runInNewContext(fnMatch[0], ctx);
@@ -7134,6 +7162,50 @@ assert.deepStrictEqual(
 );
 """
         subprocess.run([node, '-e', vm_js, str(server_mod.STATIC_DIR / 'app.js')], check=True)
+
+
+def test_web_head_probes_for_health_and_root_without_minting_sessions(serve) -> None:
+    def do_head(port: int, path: str, host: str | None = None) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        headers = {'Host': host} if host is not None else {}
+        conn.request('HEAD', path, headers=headers)
+        resp = conn.getresponse()
+        body = resp.read()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        return resp.status, hdrs, body
+
+    _local_app, local_port = serve(FakePipeline)
+    st, hdrs, body = do_head(local_port, '/health')
+    assert st == 200 and body == b''
+    assert hdrs.get('content-type', '').startswith('application/json')
+    assert hdrs.get('cache-control') == 'no-store'
+
+    for root_path in ('/', '/index.html'):
+        st_r, hdrs_r, body_r = do_head(local_port, root_path)
+        assert st_r == 200 and body_r == b''
+        assert hdrs_r.get('content-type', '').startswith('text/html')
+        assert hdrs_r.get('cache-control') == 'no-store'
+
+    assert do_head(local_port, '/nope')[0] == 404
+
+    hosted_app, hosted_port = serve(
+        FakePipeline,
+        hosted=True,
+        allowed_hosts=('autodrum.siweiyu.com',),
+    )
+    # /health probe succeeds even with an arbitrary Host header (same as do_GET).
+    st_hh, _, body_hh = do_head(hosted_port, '/health', host='probe.internal')
+    assert st_hh == 200 and body_hh == b''
+
+    # / rejects unallowed Host, accepts allowed Host, and does not mint a session.
+    assert do_head(hosted_port, '/', host='evil.example')[0] == 403
+    st_hl, hdrs_hl, body_hl = do_head(hosted_port, '/', host='autodrum.siweiyu.com')
+    assert st_hl == 200 and body_hl == b''
+    assert 'set-cookie' not in hdrs_hl
+    with hosted_app._lock:
+        assert hosted_app._sessions == {}
+
 
 
 
