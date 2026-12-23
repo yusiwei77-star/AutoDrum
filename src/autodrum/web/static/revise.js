@@ -325,6 +325,7 @@ let videoAudioTrack = 'mix';
 let videoResolution = '1080p';
 let playbackRate = 1;
 let zoom = 1;
+let userAdjustedZoom = false;
 let autoFollow = store.get('autoFollow') !== '0';
 let followPausedByScroll = false;
 let lastFollowedSystemKey = null;
@@ -830,15 +831,49 @@ function setSpeed(rate) {
   renderControls();
 }
 
-function setZoom(nextZoom) {
-  zoom = Math.max(0.3, Math.min(1.8, Math.round(nextZoom * 100) / 100));
+function viewerContentWidth() {
+  const viewer = $('viewer');
+  if (viewer && Number.isFinite(viewer.clientWidth) && viewer.clientWidth > 0) {
+    const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(viewer) : null;
+    const padL = style ? (parseFloat(style.paddingLeft) || 0) : 0;
+    const padR = style ? (parseFloat(style.paddingRight) || 0) : 0;
+    const inner = viewer.clientWidth - padL - padR;
+    if (inner > 0) return inner;
+  }
+  if (Number.isFinite(window.innerWidth) && window.innerWidth > 0) {
+    return Math.max(0, window.innerWidth - 16);
+  }
+  return PAGE_BASE_W;
+}
+
+function defaultPageZoom() {
+  const availW = viewerContentWidth();
+  if (!availW || availW >= PAGE_BASE_W) return 1;
+  return Math.max(0.25, Math.min(1, Math.floor((availW / PAGE_BASE_W) * 100) / 100));
+}
+
+function setZoom(nextZoom, { user = true } = {}) {
+  zoom = Math.max(0.25, Math.min(1.8, Math.round(nextZoom * 100) / 100));
+  if (user) userAdjustedZoom = true;
   lastFollowedSystemKey = null;
   document.documentElement.style.setProperty('--zoom', String(zoom));
   $('zoom-reset').textContent = `${Math.round(zoom * 100)}%`;
 }
 
+function resetZoomToDefault() {
+  userAdjustedZoom = false;
+  setZoom(defaultPageZoom(), { user: false });
+  const viewer = $('viewer');
+  if (viewer && Number.isFinite(viewer.scrollLeft)) viewer.scrollLeft = 0;
+}
+
 function fitOverviewZoom() {
   const count = Math.max(1, rev?.render?.layout?.pages?.length || pageModels.length || 1);
+  const availW = viewerContentWidth();
+  if (availW < PAGE_BASE_W) {
+    resetZoomToDefault();
+    return;
+  }
   const perRow = Math.min(4, Math.max(2, count));
   const viewerW = Math.max(360, $('viewer').clientWidth - 64);
   const fit = Math.min(0.85, Math.max(0.32, (viewerW - (perRow - 1) * 18) / (perRow * PAGE_BASE_W)));
@@ -3154,8 +3189,16 @@ function bindEvents() {
   }
   $('zoom-out').addEventListener('click', () => setZoom(zoom - 0.12));
   $('zoom-in').addEventListener('click', () => setZoom(zoom + 0.12));
-  $('zoom-reset').addEventListener('click', () => setZoom(1));
+  $('zoom-reset').addEventListener('click', resetZoomToDefault);
   $('zoom-overview').addEventListener('click', fitOverviewZoom);
+  let lastViewportWidth = window.innerWidth;
+  window.addEventListener('resize', () => {
+    if (window.innerWidth === lastViewportWidth) return;
+    lastViewportWidth = window.innerWidth;
+    if (!userAdjustedZoom) {
+      setZoom(defaultPageZoom(), { user: false });
+    }
+  });
   $('follow-btn')?.addEventListener('click', toggleAutoFollow);
   window.addEventListener('wheel', (event) => {
     if (event.ctrlKey || event.metaKey) return;
@@ -3194,7 +3237,7 @@ function bindEvents() {
   }, { passive: false });
 
   $('viewer').addEventListener('pointerdown', (e) => {
-    if (e.button !== 0 || e.shiftKey || !rev?.bars?.length || !$('export-modal').hidden) return;
+    if (e.pointerType === 'touch' || e.button !== 0 || e.shiftKey || !rev?.bars?.length || !$('export-modal').hidden) return;
     if (e.target.closest('input, textarea, button, a, select, label')) return;
     const viewer = $('viewer');
     const vRect = viewer.getBoundingClientRect();
@@ -3690,6 +3733,7 @@ async function toggleApproveCurrentBatchSong() {
 async function init() {
   applyTheme(themePref);
   bindEvents();
+  resetZoomToDefault();
   try {
     const [revData, batchData] = await Promise.all([
       api('GET', `/api/revise/${encodeURIComponent(JOB_ID)}`, undefined, {}, { context: 'load' }),
@@ -3718,6 +3762,7 @@ async function init() {
     renderControls();
     renderBatchBar();
     rebuildDrumStripButtons();
+    if (!userAdjustedZoom) setZoom(defaultPageZoom(), { user: false });
     renderAllPages();
     if (rev.bars?.length) {
       const m0 = measureByBar[0];

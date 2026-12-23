@@ -7492,3 +7492,330 @@ for (const [raw, lang, substr] of cases) {
     assert 'RuntimeError: genuine bug' in captured.err
 
 
+def test_revise_mobile_default_zoom_safe_center_and_touch_guard() -> None:
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node executable not available')
+
+    rev_css = (server_mod.STATIC_DIR / 'revise.css').read_text(encoding='utf-8')
+    assert 'justify-content: safe center;' in rev_css
+    assert '@media (max-width: 640px)' in rev_css
+    assert 'padding: 12px 8px 80px;' in rev_css
+
+    errors_js_path = server_mod.STATIC_DIR / 'errors.js'
+    revise_js_path = server_mod.STATIC_DIR / 'revise.js'
+    rev_doc = {
+        'title': 'Mobile Test',
+        'original_title': 'Mobile Test',
+        'byline': '',
+        'original_byline': '',
+        'name': 'mobile_test',
+        'duration_seconds': 2.0,
+        'system_breaks': None,
+        'auto_system_breaks': [],
+        'audio': {'mix': True, 'drums': True},
+        'video': {'available': False, 'can_fetch': False},
+        'kit': [
+            {
+                'id': 'kick',
+                'name_zh': '底鼓',
+                'name_en': 'Kick',
+                'key_hint': '1',
+                'group': 'core',
+                'allowFlam': False,
+                'staff_step': 'F',
+                'staff_octave': 4,
+                'notehead': 'normal',
+            },
+        ],
+        'mutex_groups': [],
+        'original_bars': [
+            {
+                'bar_index': 0,
+                'bar_number': 1,
+                'start_tick': 0,
+                'duration_ticks': 1920,
+                'start_seconds': 0.0,
+                'end_seconds': 2.0,
+                'subdivision': 16,
+                'events': [],
+            },
+        ],
+        'bars': [
+            {
+                'bar_index': 0,
+                'bar_number': 1,
+                'start_tick': 0,
+                'duration_ticks': 1920,
+                'start_seconds': 0.0,
+                'end_seconds': 2.0,
+                'subdivision': 16,
+                'events': [],
+            },
+        ],
+        'render': {
+            'version': 'v1',
+            'layout': {
+                'pages': [
+                    {'page': 1, 'width': 1000, 'height': 1414},
+                    {'page': 2, 'width': 1000, 'height': 1414},
+                ],
+                'measures': [],
+                'rows': [],
+            },
+        },
+        'out_dir': '',
+        'hosted': True,
+        'purposes': ['read'],
+    }
+
+    driver_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const errorsSrc = fs.readFileSync(process.argv[1], 'utf8');
+const reviseSrc = fs.readFileSync(process.argv[2], 'utf8');
+const revDoc = JSON.parse(process.argv[3]);
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (c) => set.add(c),
+    remove: (c) => set.delete(c),
+    toggle: (c, f) => {
+      const next = f === undefined ? !set.has(c) : Boolean(f);
+      if (next) set.add(c); else set.delete(c);
+    },
+    contains: (c) => set.has(c),
+  };
+}
+
+function attachEvents(obj) {
+  const listeners = new Map();
+  obj.addEventListener = (type, fn) => {
+    if (!listeners.has(type)) listeners.set(type, []);
+    listeners.get(type).push(fn);
+  };
+  obj.dispatch = (type, ev = {}) => {
+    for (const fn of listeners.get(type) || []) fn(ev);
+  };
+  return obj;
+}
+
+function makeEl(id = '') {
+  const el = {
+    id,
+    href: '',
+    children: [],
+    parentElement: null,
+    hidden: false,
+    disabled: false,
+    checked: false,
+    value: '',
+    textContent: '',
+    innerHTML: '',
+    scrollLeft: 0,
+    scrollTop: 0,
+    scrollWidth: 390,
+    scrollHeight: 800,
+    clientWidth: 390,
+    clientHeight: 800,
+    clientLeft: 0,
+    clientTop: 0,
+    style: { setProperty() {} },
+    dataset: {},
+    classList: makeClassList(),
+    setAttribute() {},
+    append(...nodes) { this.children.push(...nodes); },
+    appendChild(n) { this.children.push(n); return n; },
+    replaceChildren(...nodes) { this.children = [...nodes]; },
+    remove() {},
+    click() { this.dispatch('click', {}); },
+    querySelectorAll: () => [],
+    closest: () => null,
+    getBoundingClientRect: () => ({
+      left: 0,
+      top: 0,
+      right: 390,
+      bottom: 800,
+      width: 390,
+      height: 800,
+    }),
+  };
+  return attachEvents(el);
+}
+
+const byId = new Map();
+function getEl(id) {
+  if (!byId.has(id)) byId.set(id, makeEl(id));
+  return byId.get(id);
+}
+
+const viewerEl = getEl('viewer');
+const pagesEl = getEl('pages');
+pagesEl.parentElement = viewerEl;
+getEl('export-modal').hidden = true;
+getEl('guide-modal').hidden = true;
+getEl('marquee-box').hidden = true;
+
+const cssVars = {};
+const bodyEl = attachEvents({ classList: makeClassList(), appendChild() {}, append() {} });
+const fakeDoc = attachEvents({
+  documentElement: {
+    dataset: {},
+    style: { setProperty: (k, v) => { cssVars[k] = v; } },
+    clientHeight: 800,
+    scrollTop: 0,
+    scrollHeight: 1000,
+  },
+  body: bodyEl,
+  title: '',
+  getElementById: getEl,
+  createElement: (tag) => makeEl(tag),
+  createElementNS: () => makeEl(),
+  querySelector: (sel) => {
+    if (sel === 'meta[name=token]') return { content: 'tok' };
+    if (sel === 'meta[name=session]') return { content: 'sess' };
+    if (sel === 'meta[name=job-id]') return { content: 'job1' };
+    return null;
+  },
+  querySelectorAll: () => [],
+});
+
+let computedPadding = '8px';
+const ctx = vm.createContext({
+  console,
+  Math,
+  JSON,
+  Set,
+  Map,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Promise,
+  Error,
+  URLSearchParams,
+  document: fakeDoc,
+  navigator: { platform: 'iPhone', language: 'zh-CN' },
+  localStorage: { getItem: () => null, setItem: () => {} },
+  location: { pathname: '/revise/job1', search: '', hash: '' },
+  history: { replaceState() {} },
+  Image: class { set src(_v) { queueMicrotask(() => { if (this.onload) this.onload(); }); } },
+  fetch: async (path) => {
+    const url = String(path);
+    if (url.endsWith('/batch')) return { ok: true, status: 200, json: async () => ({}) };
+    return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(revDoc)) };
+  },
+  innerWidth: 390,
+  innerHeight: 844,
+  scrollY: 0,
+  pageYOffset: 0,
+  getComputedStyle: (el) => (
+    el === viewerEl
+      ? { paddingLeft: computedPadding, paddingRight: computedPadding }
+      : { paddingLeft: '0px', paddingRight: '0px' }
+  ),
+  scrollTo() {},
+  setTimeout: () => 1,
+  clearTimeout() {},
+  requestAnimationFrame: () => 1,
+  cancelAnimationFrame() {},
+  matchMedia: null,
+  TextDecoder,
+});
+attachEvents(ctx);
+ctx.window = ctx;
+ctx.globalThis = ctx;
+
+vm.runInContext(errorsSrc, ctx);
+vm.runInContext(reviseSrc, ctx);
+
+(async () => {
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // 1. Mobile viewport (390px, 8px side padding -> 374px) defaults to 44%
+  assert.strictEqual(cssVars['--zoom'], '0.44');
+  assert.strictEqual(getEl('zoom-reset').textContent, '44%');
+
+  // 2. Manual zoom-in changes percentage, zoom-reset returns to device default + scrollLeft = 0
+  getEl('zoom-in').click();
+  assert.strictEqual(getEl('zoom-reset').textContent, '56%');
+  viewerEl.scrollLeft = 120;
+  getEl('zoom-reset').click();
+  assert.strictEqual(cssVars['--zoom'], '0.44');
+  assert.strictEqual(getEl('zoom-reset').textContent, '44%');
+  assert.strictEqual(viewerEl.scrollLeft, 0);
+
+  // 3. Overview on narrow viewport stays single-page width fit (44%)
+  getEl('zoom-overview').click();
+  assert.strictEqual(cssVars['--zoom'], '0.44');
+  assert.strictEqual(getEl('zoom-reset').textContent, '44%');
+
+  // 4. Orientation/width changes auto-refit when not manually zoomed; height-only resize keeps zoom
+  ctx.innerWidth = 844;
+  viewerEl.clientWidth = 844;
+  computedPadding = '20px';
+  ctx.dispatch('resize');
+  assert.strictEqual(cssVars['--zoom'], '0.95');
+  assert.strictEqual(getEl('zoom-reset').textContent, '95%');
+
+  viewerEl.clientWidth = 500;
+  ctx.dispatch('resize');
+  assert.strictEqual(getEl('zoom-reset').textContent, '95%');
+
+  ctx.innerWidth = 1280;
+  viewerEl.clientWidth = 1280;
+  ctx.dispatch('resize');
+  assert.strictEqual(cssVars['--zoom'], '1');
+  assert.strictEqual(getEl('zoom-reset').textContent, '100%');
+
+  // Once user manually zooms, subsequent width changes respect manual zoom
+  getEl('zoom-in').click();
+  assert.strictEqual(getEl('zoom-reset').textContent, '112%');
+  ctx.innerWidth = 390;
+  viewerEl.clientWidth = 390;
+  computedPadding = '8px';
+  ctx.dispatch('resize');
+  assert.strictEqual(getEl('zoom-reset').textContent, '112%');
+
+  // 5. Touch pointerdown + move on #viewer must not trigger marquee drag selection
+  viewerEl.dispatch('pointerdown', {
+    pointerType: 'touch',
+    pointerId: 1,
+    button: 0,
+    shiftKey: false,
+    clientX: 40,
+    clientY: 120,
+    target: { closest: () => null },
+  });
+  ctx.dispatch('pointermove', {
+    pointerType: 'touch',
+    pointerId: 1,
+    clientX: 140,
+    clientY: 220,
+  });
+  assert.strictEqual(bodyEl.classList.contains('is-marquee'), false);
+  assert.strictEqual(getEl('marquee-box').hidden, true);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    subprocess.run(
+        [
+            node,
+            '-e',
+            driver_js,
+            str(errors_js_path),
+            str(revise_js_path),
+            json.dumps(rev_doc),
+        ],
+        check=True,
+    )
+
+
+

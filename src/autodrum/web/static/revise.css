@@ -413,6 +413,12 @@ body.revise-page {
   padding: 26px 20px 96px;
 }
 
+@media (max-width: 640px) {
+  #viewer {
+    padding: 12px 8px 80px;
+  }
+}
+
 #marquee-box {
   position: absolute;
   pointer-events: none;
@@ -430,6 +436,7 @@ body.is-marquee .row-bars-input { pointer-events: none; user-select: none; }
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
+  justify-content: safe center;
   align-items: flex-start;
   gap: calc(16px * var(--zoom) + 6px);
 }
