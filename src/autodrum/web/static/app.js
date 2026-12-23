@@ -9,6 +9,7 @@ const EXTENSIONS = [
   'mp4', 'mov', 'mkv', 'webm',
 ];
 const AUDIO = new RegExp(`\\.(${EXTENSIONS.join('|')})$`, 'i');
+const VIDEO_EXT = /\.(mp4|mov|mkv|webm)$/i;
 const DEVICES = { mps: 'MPS', cuda: 'CUDA', cpu: 'CPU' };
 const FORMATS = {
   musicxml: 'MusicXML', mid: 'MIDI', pdf: 'PDF', png: 'PNG', mscz: 'MuseScore', json: 'JSON', mp4: 'MP4',
@@ -86,6 +87,7 @@ const TEXT = {
     hostedSizeLimit: (max) => `单文件 ≤ ${max}`,
     hostedDurLimit: (min) => `时长 ≤ ${min} 分钟`,
     tooLarge: (size, max) => `文件过大（${size}，上限 ${max}）`,
+    tooLong: (actualMin, maxMin) => `音频时长超出限制（约 ${actualMin} 分钟，单曲上限 ${maxMin} 分钟），建议截取片段后重试`,
     downloadAll: '打包下载全部 (.zip)',
     downloadFile: '下载结果',
     videoFullMp4: '全谱面 MP4',
@@ -169,6 +171,7 @@ const TEXT = {
     hostedSizeLimit: (max) => `File ≤ ${max}`,
     hostedDurLimit: (min) => `Duration ≤ ${min} min`,
     tooLarge: (size, max) => `File too large (${size}, max ${max})`,
+    tooLong: (actualMin, maxMin) => `Audio is too long (${actualMin} min; max ${maxMin} min); trim to a shorter clip and retry`,
     downloadAll: 'Download all (.zip)',
     downloadFile: 'Download',
     videoFullMp4: 'Full-score MP4',
@@ -936,10 +939,74 @@ startEvents();
 
 // Choosing files ------------------------------------------------------------------------------
 
-function addFiles(items) {
+function probeLocalMediaDuration(file, timeoutMs = 2500) {
+  if (
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function' ||
+    typeof document === 'undefined' ||
+    typeof document.createElement !== 'function'
+  ) {
+    return Promise.resolve(null);
+  }
+  const isVideo = VIDEO_EXT.test(file?.name || '') || /^video\//i.test(file?.type || '');
+  const media = document.createElement(isVideo ? 'video' : 'audio');
+  if (!media) return Promise.resolve(null);
+  media.preload = 'metadata';
+  media.muted = true;
+  let objectUrl;
+  try {
+    objectUrl = URL.createObjectURL(file);
+  } catch {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    let timer = null;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      if (timer !== null) clearTimeout(timer);
+      media.onloadedmetadata = null;
+      media.ondurationchange = null;
+      media.onerror = null;
+      try {
+        if (typeof media.removeAttribute === 'function') media.removeAttribute('src');
+        if (typeof media.load === 'function') media.load();
+      } catch {
+        /* ignore cleanup errors */
+      }
+      try {
+        if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(objectUrl);
+      } catch {
+        /* ignore revoke errors */
+      }
+      resolve(Number.isFinite(val) && val > 0 ? val : null);
+    };
+    const readDuration = () => {
+      if (Number.isFinite(media.duration) && media.duration > 0) finish(media.duration);
+    };
+    media.onloadedmetadata = readDuration;
+    media.ondurationchange = readDuration;
+    media.onerror = () => finish(null);
+    timer = setTimeout(() => finish(null), timeoutMs);
+    media.src = objectUrl;
+    if (typeof media.load === 'function') media.load();
+  });
+}
+
+function formatExceededMinutes(durationSec, maxSec) {
+  const maxMin = Math.round((maxSec / 60) * 10) / 10;
+  const rawMin = (durationSec / 60).toFixed(1);
+  const actualMin = Number(rawMin) <= maxMin
+    ? (Math.ceil((durationSec / 60) * 10) / 10).toFixed(1)
+    : rawMin;
+  return { actualMin, maxMin };
+}
+
+async function addFiles(items) {
   const known = new Set(pending.map((item) => item.path));
   const skipped = [];
-  let oversizeErr = '';
+  let limitErr = '';
   for (const item of items) {
     const base = item.path.split('/').pop();
     if (base.startsWith('.') || known.has(item.path)) continue;
@@ -948,16 +1015,25 @@ function addFiles(items) {
       continue;
     }
     if (state.hosted && state.max_upload_bytes && item.file.size > state.max_upload_bytes) {
-      oversizeErr = t('tooLarge', megabytes(item.file.size), megabytes(state.max_upload_bytes));
+      limitErr = t('tooLarge', megabytes(item.file.size), megabytes(state.max_upload_bytes));
       continue;
     }
     known.add(item.path);
+    if (state.hosted && state.max_duration_seconds > 0) {
+      const duration = await probeLocalMediaDuration(item.file);
+      if (duration !== null && duration > state.max_duration_seconds) {
+        const { actualMin, maxMin } = formatExceededMinutes(duration, state.max_duration_seconds);
+        limitErr = t('tooLong', actualMin, maxMin);
+        continue;
+      }
+    }
+    if (pending.some((p) => p.path === item.path)) continue;
     item.type = 'file';
     item.stem = base.replace(/\.[^.]+$/, '');
     item.title = item.stem;
     pending.push(item);
   }
-  if (oversizeErr) say(oversizeErr, true);
+  if (limitErr) say(limitErr, true);
   else say(skipped.length ? t('skippedFiles', skipped) : '');
   renderPending();
 }
@@ -1029,18 +1105,20 @@ drop.addEventListener('dragover', () => drop.classList.add('over'));
 drop.addEventListener('dragleave', () => drop.classList.remove('over'));
 drop.addEventListener('drop', async (event) => {
   drop.classList.remove('over');
-  addFiles(await droppedFiles(event.dataTransfer));
+  void addFiles(await droppedFiles(event.dataTransfer));
 });
 
 $('files').accept = EXTENSIONS.map((ext) => `.${ext}`).join(',');
 $('pick-files').addEventListener('click', () => $('files').click());
 $('pick-dir').addEventListener('click', () => $('dir').click());
 $('files').addEventListener('change', (event) => {
-  addFiles([...event.target.files].map((file) => ({ file, path: file.name })));
+  void addFiles([...event.target.files].map((file) => ({ file, path: file.name })));
   event.target.value = '';
 });
 $('dir').addEventListener('change', (event) => {
-  addFiles([...event.target.files].map((file) => ({ file, path: file.webkitRelativePath || file.name })));
+  void addFiles(
+    [...event.target.files].map((file) => ({ file, path: file.webkitRelativePath || file.name })),
+  );
   event.target.value = '';
 });
 

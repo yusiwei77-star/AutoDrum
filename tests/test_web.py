@@ -7207,10 +7207,217 @@ def test_web_head_probes_for_health_and_root_without_minting_sessions(serve) -> 
         assert hosted_app._sessions == {}
 
 
+def test_hosted_client_duration_precheck_in_app_js() -> None:
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node executable not available')
 
+    vm_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const src = fs.readFileSync(process.argv[1], 'utf8');
 
+const videoReMatch = src.match(/const VIDEO_EXT = \/[^;]+;/);
+const audioReMatch = src.match(/const EXTENSIONS = \[[\s\S]*?\];\s*const AUDIO = [^;]+;/);
+const probeMatch = src.match(/function probeLocalMediaDuration[\s\S]*?^\}/m);
+const fmtMatch = src.match(/function formatExceededMinutes[\s\S]*?^\}/m);
+const addMatch = src.match(/async function addFiles\(items\)[\s\S]*?^\}/m);
+const tooLargeZh = src.match(/tooLarge:\s*\(size,\s*max\)\s*=>\s*`[^`]+`/);
+const tooLongZh = src.match(/tooLong:\s*\(actualMin,\s*maxMin\)\s*=>\s*`[^`]+`/);
+const tooLargeEn = src.match(
+  /en:\s*\{[\s\S]*?(tooLarge:\s*\(size,\s*max\)\s*=>\s*`[^`]+`)/,
+);
+const tooLongEn = src.match(
+  /en:\s*\{[\s\S]*?(tooLong:\s*\(actualMin,\s*maxMin\)\s*=>\s*`[^`]+`)/,
+);
+assert.ok(videoReMatch && audioReMatch && probeMatch && fmtMatch && addMatch);
+assert.ok(tooLargeZh && tooLongZh && tooLargeEn && tooLongEn);
 
+const urlToFile = new Map();
+const createdUrls = [];
+const revokedUrls = [];
+const createdTags = [];
+let urlSeq = 0;
 
+const LANG = {};
+vm.runInNewContext(
+  `LANG.zh = { ${tooLargeZh[0]}, ${tooLongZh[0]}, skippedFiles: (n) => 'skip:' + n.length };`
+  + `LANG.en = { ${tooLargeEn[1]}, ${tooLongEn[1]}, skippedFiles: (n) => 'skip:' + n.length };`,
+  { LANG },
+);
 
+let curLang = 'zh';
+const pending = [];
+const notices = [];
+let renderedCount = 0;
+const state = {
+  hosted: true,
+  max_upload_bytes: 30 * 1024 * 1024,
+  max_duration_seconds: 420,
+};
 
+const ctx = {
+  Promise,
+  Set,
+  Number,
+  Math,
+  RegExp,
+  setTimeout,
+  clearTimeout,
+  pending,
+  state,
+  megabytes: (b) => `${(b / (1024 * 1024)).toFixed(1)} MB`,
+  t: (k, ...a) => {
+    const v = LANG[curLang][k];
+    return typeof v === 'function' ? v(...a) : v;
+  },
+  say: (msg, isErr) => { notices.push({ msg, isErr: Boolean(isErr) }); },
+  renderPending: () => { renderedCount += 1; },
+  URL: {
+    createObjectURL: (f) => {
+      urlSeq += 1;
+      const u = `blob:mock-${urlSeq}`;
+      urlToFile.set(u, f);
+      createdUrls.push(u);
+      return u;
+    },
+    revokeObjectURL: (u) => { revokedUrls.push(u); },
+  },
+  document: {
+    createElement: (tag) => {
+      createdTags.push(tag);
+      const el = {
+        tag,
+        preload: '',
+        muted: false,
+        duration: NaN,
+        onloadedmetadata: null,
+        ondurationchange: null,
+        onerror: null,
+        _src: '',
+        removeAttribute: (name) => {
+          if (name === 'src') el._src = '';
+        },
+        load: () => {},
+      };
+      Object.defineProperty(el, 'src', {
+        get: () => el._src,
+        set: (u) => {
+          el._src = u;
+          const f = urlToFile.get(u);
+          setTimeout(() => {
+            if (!f) return;
+            if (f._err) {
+              if (el.onerror) el.onerror();
+            } else {
+              el.duration = f._dur;
+              if (el.onloadedmetadata) el.onloadedmetadata();
+            }
+          }, f?._delay || 2);
+        },
+      });
+      return el;
+    },
+  },
+};
+
+const code = [
+  audioReMatch[0],
+  videoReMatch[0],
+  probeMatch[0],
+  fmtMatch[0],
+  addMatch[0],
+].join('\n');
+vm.runInNewContext(code, ctx);
+
+async function run() {
+  // 1. Oversized file (>30 MB) fails fast without creating a blob URL
+  await ctx.addFiles([{
+    path: 'huge.mp3',
+    file: { name: 'huge.mp3', size: 31 * 1024 * 1024, _dur: 120 },
+  }]);
+  assert.strictEqual(createdUrls.length, 0);
+  assert.strictEqual(pending.length, 0);
+  assert.ok(notices.at(-1).isErr && notices.at(-1).msg.includes('31.0 MB'));
+
+  // 2. 428s MP3 uses <audio>, shows Chinese error, revokes blob URL, keeps pending empty
+  await ctx.addFiles([{
+    path: 'long.mp3',
+    file: { name: 'long.mp3', size: 16 * 1024 * 1024, _dur: 428 },
+  }]);
+  assert.strictEqual(createdTags.at(-1), 'audio');
+  assert.strictEqual(revokedUrls.length, createdUrls.length);
+  assert.strictEqual(pending.length, 0);
+  assert.strictEqual(
+    notices.at(-1).msg,
+    '音频时长超出限制（约 7.1 分钟，单曲上限 7 分钟），建议截取片段后重试',
+  );
+  assert.strictEqual(notices.at(-1).isErr, true);
+
+  // 3. 420.4s MP4 uses <video>, shows English error with 7.1 min (not 7.0)
+  curLang = 'en';
+  await ctx.addFiles([{
+    path: 'edge.mp4',
+    file: { name: 'edge.mp4', type: 'video/mp4', size: 10 * 1024 * 1024, _dur: 420.4 },
+  }]);
+  assert.strictEqual(createdTags.at(-1), 'video');
+  assert.strictEqual(revokedUrls.length, createdUrls.length);
+  assert.strictEqual(pending.length, 0);
+  assert.strictEqual(
+    notices.at(-1).msg,
+    'Audio is too long (7.1 min; max 7 min); trim to a shorter clip and retry',
+  );
+
+  // 4. Valid 210s MP3 passes pre-check
+  curLang = 'zh';
+  await ctx.addFiles([{
+    path: 'ok.mp3',
+    file: { name: 'ok.mp3', size: 5 * 1024 * 1024, _dur: 210 },
+  }]);
+  assert.strictEqual(pending.map((x) => x.path).join(','), 'ok.mp3');
+  assert.strictEqual(notices.at(-1).msg, '');
+
+  // 5. Unsupported browser format (onerror) and Infinity duration fail-open into pending
+  await ctx.addFiles([
+    { path: 'badcodec.wma', file: { name: 'badcodec.wma', size: 2 * 1024 * 1024, _err: true } },
+    { path: 'inf.ogg', file: { name: 'inf.ogg', size: 2 * 1024 * 1024, _dur: Infinity } },
+  ]);
+  assert.strictEqual(
+    pending.map((x) => x.path).join(','),
+    'ok.mp3,badcodec.wma,inf.ogg',
+  );
+  assert.strictEqual(revokedUrls.length, createdUrls.length);
+
+  // 6. Concurrent overlapping drops of the same path do not duplicate pending items
+  await Promise.all([
+    ctx.addFiles([{
+      path: 'race.mp3',
+      file: { name: 'race.mp3', size: 1024, _dur: 100, _delay: 20 },
+    }]),
+    ctx.addFiles([{
+      path: 'race.mp3',
+      file: { name: 'race.mp3', size: 1024, _dur: 100, _delay: 10 },
+    }]),
+  ]);
+  assert.strictEqual(pending.filter((x) => x.path === 'race.mp3').length, 1);
+
+  // 7. Local mode skips duration pre-check completely even for 428s files
+  const beforeUrls = createdUrls.length;
+  state.hosted = false;
+  await ctx.addFiles([{
+    path: 'local-long.mp3',
+    file: { name: 'local-long.mp3', size: 40 * 1024 * 1024, _dur: 428 },
+  }]);
+  assert.strictEqual(createdUrls.length, beforeUrls);
+  assert.ok(pending.some((x) => x.path === 'local-long.mp3'));
+  assert.ok(renderedCount >= 7);
+}
+
+run().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    subprocess.run([node, '-e', vm_js, str(server_mod.STATIC_DIR / 'app.js')], check=True)
 
