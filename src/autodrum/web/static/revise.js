@@ -3,6 +3,28 @@
 const TOKEN = document.querySelector('meta[name=token]').content;
 const SESSION = document.querySelector('meta[name=session]')?.content || '';
 const JOB_ID = document.querySelector('meta[name=job-id]').content;
+const HOSTED_SESSION_KEY = 'autodrum_hosted_session';
+if (SESSION && TOKEN) {
+  const payload = JSON.stringify({ sid: SESSION, token: TOKEN });
+  for (const st of [
+    typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+    typeof localStorage !== 'undefined' ? localStorage : null,
+  ]) {
+    if (!st) continue;
+    try {
+      st.setItem(HOSTED_SESSION_KEY, payload);
+    } catch {
+      /* ignore storage errors */
+    }
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined' && window.location?.pathname) {
+      sessionStorage.removeItem(`autodrum_revise_retry:${window.location.pathname}`);
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+}
 try {
   if (
     typeof window !== 'undefined'
@@ -3181,6 +3203,10 @@ async function runUnifiedExport() {
 // Bootstrap & Listeners ------------------------------------------------------------------------
 
 function bindEvents() {
+  const brandLink = document.querySelector('#rev-header .brand');
+  if (brandLink && SESSION) {
+    brandLink.href = withSessionQuery('/');
+  }
   $('play-btn').addEventListener('click', togglePlay);
   $('track-mix').addEventListener('click', () => switchTrack('mix'));
   $('track-drums').addEventListener('click', () => switchTrack('drums'));

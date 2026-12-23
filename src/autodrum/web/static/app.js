@@ -2,6 +2,24 @@
 
 let activeToken = document.querySelector('meta[name=token]').content;
 let activeSid = document.querySelector('meta[name=session]')?.content || '';
+try {
+  if (
+    typeof window !== 'undefined'
+    && typeof URLSearchParams === 'function'
+    && window.history?.replaceState
+    && window.location?.search
+  ) {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('sid')) {
+      params.delete('sid');
+      const qs = params.toString();
+      const nextUrl = `${window.location.pathname || '/'}${qs ? `?${qs}` : ''}${window.location.hash || ''}`;
+      window.history.replaceState(null, '', nextUrl);
+    }
+  }
+} catch {
+  /* ignore history errors */
+}
 const STAGES = ['AudioPrep', 'BarDecoder', 'DrumUNet', 'RhythmQuant', 'ScoreCraft'];
 // Kept in step with AUDIO_EXTENSIONS in server.py; videos are read for their sound.
 const EXTENSIONS = [
@@ -894,42 +912,71 @@ function apply(event) {
 
 const HOSTED_SESSION_KEY = 'autodrum_hosted_session';
 
+function readSavedHostedSessions() {
+  const out = [];
+  const seen = new Set();
+  const storages = [
+    typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+    typeof localStorage !== 'undefined' ? localStorage : null,
+  ];
+  for (const st of storages) {
+    if (!st) continue;
+    try {
+      const item = JSON.parse(st.getItem(HOSTED_SESSION_KEY) || 'null');
+      if (item && typeof item.sid === 'string' && item.sid && typeof item.token === 'string' && item.token) {
+        if (!seen.has(item.sid)) {
+          seen.add(item.sid);
+          out.push({ sid: item.sid, token: item.token });
+        }
+      }
+    } catch {
+      /* storage unavailable */
+    }
+  }
+  return out;
+}
+
+function writeSavedHostedSession(sid, token) {
+  if (!sid || !token) return;
+  const payload = JSON.stringify({ sid, token });
+  for (const st of [
+    typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+    typeof localStorage !== 'undefined' ? localStorage : null,
+  ]) {
+    if (!st) continue;
+    try {
+      st.setItem(HOSTED_SESSION_KEY, payload);
+    } catch {
+      /* storage unavailable */
+    }
+  }
+}
+
 async function startEvents() {
   if (!activeSid) {
     new EventSource('/api/events').onmessage = (m) => apply(JSON.parse(m.data));
     return;
   }
-  let saved = null;
-  try {
-    saved = JSON.parse(sessionStorage.getItem(HOSTED_SESSION_KEY) || 'null');
-  } catch {
-    saved = null;
-  }
-  let restored = false;
-  if (saved && saved.sid && saved.token && saved.sid !== activeSid) {
-    try {
-      const res = await fetch(`/api/state?sid=${encodeURIComponent(saved.sid)}`, { cache: 'no-store' });
-      const data = await res.json().catch(() => null);
-      if (res.ok && data && data.session_ok === true) {
-        activeSid = saved.sid;
-        activeToken = saved.token;
-        apply({ type: 'state', state: data });
-        restored = true;
+  const hasCurrentJobs = Array.isArray(state.jobs) && state.jobs.length > 0;
+  if (!hasCurrentJobs) {
+    const savedList = readSavedHostedSessions();
+    for (const saved of savedList) {
+      if (saved.sid === activeSid) break;
+      try {
+        const res = await fetch(`/api/state?sid=${encodeURIComponent(saved.sid)}`, { cache: 'no-store' });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data && data.session_ok === true) {
+          activeSid = saved.sid;
+          activeToken = saved.token;
+          apply({ type: 'state', state: data });
+          break;
+        }
+      } catch {
+        /* ignore network hiccup and try next candidate or current page session */
       }
-    } catch {
-      /* ignore network hiccup and use current page session */
     }
   }
-  if (!restored) {
-    try {
-      sessionStorage.setItem(
-        HOSTED_SESSION_KEY,
-        JSON.stringify({ sid: activeSid, token: activeToken }),
-      );
-    } catch {
-      /* storage unavailable */
-    }
-  }
+  writeSavedHostedSession(activeSid, activeToken);
   new EventSource(`/api/events?sid=${encodeURIComponent(activeSid)}`).onmessage = (m) => (
     apply(JSON.parse(m.data))
   );

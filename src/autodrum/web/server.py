@@ -24,7 +24,6 @@ from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from http import HTTPStatus
-from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -103,6 +102,7 @@ SESSION_COOKIE = 'autodrum_sid'
 DEFAULT_HOSTED_MAX_UPLOAD_BYTES = 30 * 1024 * 1024
 DEFAULT_HOSTED_MAX_DURATION_SECONDS = 420.0
 HOSTED_JOB_TTL_SECONDS = 3600.0
+HOSTED_SESSION_COOKIE_MAX_AGE = 7200
 HOSTED_MAX_ACTIVE_JOBS = 3
 HOSTED_MAX_QUEUE_JOBS = 10
 HOSTED_RATE_WINDOW_SECONDS = 600.0
@@ -2291,13 +2291,15 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.headers.get('Cookie', '')
         if not raw:
             return None
-        try:
-            jar = SimpleCookie()
-            jar.load(raw)
-        except Exception:
-            return None
-        morsel = jar.get(SESSION_COOKIE)
-        return morsel.value.strip() if morsel and morsel.value else None
+        for part in raw.split(';'):
+            name, sep, val = part.partition('=')
+            if not sep:
+                continue
+            if name.strip() == SESSION_COOKIE:
+                cleaned = val.strip().strip('"').strip()
+                if cleaned:
+                    return cleaned
+        return None
 
     def _request_sid(self) -> str | None:
         hdr = self.headers.get('X-Session', '').strip()
@@ -2309,18 +2311,21 @@ class Handler(BaseHTTPRequestHandler):
         return self._cookie_sid()
 
     def _session_cookie_header(self, sid: str) -> dict[str, str]:
+        max_age = max(HOSTED_SESSION_COOKIE_MAX_AGE, int(self.app.job_ttl_seconds * 2))
         proto = self.headers.get('X-Forwarded-Proto', '').split(',')[0].strip().lower()
         if proto == 'https':
             host = self.headers.get('Host', '').strip().lower()
-            hostname = host.rsplit(':', 1)[0] if (':' in host and not host.endswith(']')) else host
+            hostname = (
+                host.rsplit(':', 1)[0] if (':' in host and not host.endswith(']')) else host
+            )
             same_site = (
                 'None'
                 if any(fnmatch.fnmatch(hostname, pat) for pat in _EMBEDDED_IFRAME_HOST_PATTERNS)
                 else 'Lax'
             )
-            attrs = f'Path=/; HttpOnly; SameSite={same_site}; Secure'
+            attrs = f'Path=/; Max-Age={max_age}; HttpOnly; SameSite={same_site}; Secure'
         else:
-            attrs = 'Path=/; HttpOnly; SameSite=Lax'
+            attrs = f'Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax'
         return {'Set-Cookie': f'{SESSION_COOKIE}={sid}; {attrs}'}
 
     def _client_ip(self) -> str:
@@ -3052,6 +3057,26 @@ class Handler(BaseHTTPRequestHandler):
                 'This revision session is unavailable or has expired. '
                 'Return to AutoDrum to start again.'
             )
+        recover_script = (
+            '<script>(function(){try{'
+            "var p=new URLSearchParams(location.search);"
+            "if(p.has('sid'))return;"
+            "var sid='';"
+            'var stores=[window.sessionStorage,window.localStorage];'
+            'for(var i=0;i<stores.length&&!sid;i++){'
+            "try{var raw=stores[i]&&stores[i].getItem('autodrum_hosted_session');"
+            'var d=raw&&JSON.parse(raw);'
+            "if(d&&typeof d.sid==='string'&&d.sid)sid=d.sid;}catch(e){}}"
+            'if(!sid)return;'
+            "var key='autodrum_revise_retry:'+location.pathname;"
+            'try{if(sessionStorage.getItem(key)===sid)return;'
+            'sessionStorage.setItem(key,sid);}catch(e){}'
+            "p.set('sid',sid);"
+            "location.replace(location.pathname+'?'+p.toString()+location.hash);"
+            '}catch(e){}})();</script>\n'
+            if expired_session
+            else ''
+        )
         body = (
             '<!doctype html>\n'
             '<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
@@ -3061,6 +3086,7 @@ class Handler(BaseHTTPRequestHandler):
             "<script>(function(){try{var m=localStorage.getItem('theme');"
             "if(m==='light'||m==='dark')document.documentElement.dataset.theme=m;"
             '}catch(e){}})();</script>\n'
+            f'{recover_script}'
             '<style>\n'
             ':root{--bg:#faf9f6;--text:#1c1b19;--muted:#6d6b65;--rule:#e3e0d9;--accent:#8a6343;color-scheme:light;}\n'
             ':root[data-theme="dark"]{--bg:#161615;--text:#e7e5e0;--muted:#9a978f;--rule:#2c2b28;--accent:#c8a27a;color-scheme:dark;}\n'

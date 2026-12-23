@@ -7818,4 +7818,337 @@ vm.runInContext(reviseSrc, ctx);
     )
 
 
+def test_hosted_session_max_age_resilient_cookie_and_cross_tab_recovery(
+    serve, tmp_path: Path
+) -> None:
+    app, port = serve(
+        FakePipeline,
+        hosted=True,
+        max_upload_bytes=1024 * 1024,
+        max_duration_seconds=None,
+        allowed_hosts=['autodrum.siweiyu.com'],
+    )
+    wait_for(port, lambda s: s['warmup']['state'] == 'ready')
+
+    # 1. Persistent Max-Age=7200 on HTTPS (SameSite=Lax / SameSite=None) and HTTP
+    for headers, expected_parts in (
+        (
+            {'Host': 'autodrum.siweiyu.com', 'X-Forwarded-Proto': 'https'},
+            ('Max-Age=7200', 'SameSite=Lax; Secure'),
+        ),
+        (
+            {'Host': 'user-autodrum.hf.space', 'X-Forwarded-Proto': 'https'},
+            ('Max-Age=7200', 'SameSite=None; Secure'),
+        ),
+        (
+            {'Host': '127.0.0.1'},
+            ('Max-Age=7200', 'SameSite=Lax'),
+        ),
+    ):
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        conn.request('GET', '/', headers=headers)
+        resp = conn.getresponse()
+        resp.read()
+        sc = resp.getheader('Set-Cookie', '')
+        conn.close()
+        assert resp.status == 200
+        for part in expected_parts:
+            assert part in sc, f'{headers}: {sc}'
+
+    # 2. Resilient _cookie_sid() ignores malformed sibling cookies
+    sid, tok, _, _ = _open_hosted_session(port, host='autodrum.siweiyu.com')
+    dirty_cookie = f'bad:name=foo[bar]; broken; {server_mod.SESSION_COOKIE}={sid}; other="v"'
+    st_dirty, dirty_state = call(port, 'GET', '/api/state', headers={'Cookie': dirty_cookie})
+    assert st_dirty == 200 and dirty_state['session_ok'] is True
+
+    # 3. /revise/<id> 403 HTML includes one-shot storage recovery; 404 HTML does not
+    job_id = 'revjob1'
+    cache_dir = tmp_path / 'rev_cache_recover'
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / 'raw_prediction.json').write_text('{}', encoding='utf-8')
+    with app._lock:
+        app.jobs[job_id] = server_mod.Job(
+            id=job_id,
+            name='demo',
+            filename='demo.mp3',
+            upload=None,
+            kind='song',
+            purposes=('read',),
+            out_dir=tmp_path,
+            title='Demo',
+            byline=None,
+            status='done',
+            owner_sid=sid,
+            cache_dir=cache_dir,
+        )
+    sid_other, _tok_other, _, _ = _open_hosted_session(port, host='autodrum.siweiyu.com')
+    st_403, html_403 = call(
+        port,
+        'GET',
+        f'/revise/{job_id}',
+        headers={'Cookie': f'{server_mod.SESSION_COOKIE}={sid_other}'},
+    )
+    st_404, html_404 = call(port, 'GET', '/revise/missing_job')
+    assert st_403 == 403
+    assert b'autodrum_hosted_session' in html_403 and b'autodrum_revise_retry:' in html_403
+    assert sid.encode() not in html_403 and tok.encode() not in html_403
+    assert st_404 == 404 and b'autodrum_revise_retry:' not in html_404
+
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node executable not available')
+
+    # 4. revise.js persists session to both storages, clears retry marker, and keeps ?sid on .brand
+    rev_vm_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const errorsSrc = fs.readFileSync(process.argv[1], 'utf8');
+const reviseSrc = fs.readFileSync(process.argv[2], 'utf8');
+
+function makeStorage(seed = {}) {
+  const map = new Map(Object.entries(seed));
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => { map.set(k, String(v)); },
+    removeItem: (k) => { map.delete(k); },
+    _map: map,
+  };
+}
+function makeEl(id = '') {
+  return {
+    id,
+    href: '/',
+    children: [],
+    parentElement: null,
+    hidden: false,
+    disabled: false,
+    checked: false,
+    value: '',
+    textContent: '',
+    innerHTML: '',
+    scrollLeft: 0,
+    scrollTop: 0,
+    clientWidth: 1280,
+    clientHeight: 800,
+    style: { setProperty() {} },
+    dataset: {},
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setAttribute() {},
+    append() {},
+    appendChild(n) { return n; },
+    replaceChildren() {},
+    remove() {},
+    addEventListener() {},
+    querySelectorAll: () => [],
+  };
+}
+
+const byId = new Map();
+const getEl = (id) => {
+  if (!byId.has(id)) byId.set(id, makeEl(id));
+  return byId.get(id);
+};
+getEl('export-modal').hidden = true;
+getEl('guide-modal').hidden = true;
+const brandLink = makeEl('brand');
+const sessStore = makeStorage({ 'autodrum_revise_retry:/revise/revjob1': 'old_sid' });
+const localStore = makeStorage();
+
+const fakeDoc = {
+  documentElement: { dataset: {}, style: { setProperty() {} }, clientHeight: 800 },
+  body: { classList: { add() {}, remove() {}, toggle() {}, contains: () => false } },
+  title: '',
+  getElementById: getEl,
+  createElement: (t) => makeEl(t),
+  createElementNS: () => makeEl(),
+  querySelector: (sel) => {
+    if (sel === 'meta[name=token]') return { content: 'tok_rev' };
+    if (sel === 'meta[name=session]') return { content: 'sid_rev' };
+    if (sel === 'meta[name=job-id]') return { content: 'revjob1' };
+    if (sel === '#rev-header .brand') return brandLink;
+    return null;
+  },
+  querySelectorAll: () => [],
+  addEventListener() {},
+};
+
+const ctx = vm.createContext({
+  console, Math, JSON, Set, Map, Array, Object, Number, String, Boolean, Promise, Error,
+  URLSearchParams,
+  document: fakeDoc,
+  navigator: { platform: 'iPhone', language: 'zh-CN' },
+  sessionStorage: sessStore,
+  localStorage: localStore,
+  location: { pathname: '/revise/revjob1', search: '?sid=sid_rev', hash: '' },
+  history: { replaceState() {} },
+  Image: class { set src(_v) { if (this.onload) this.onload(); } },
+  fetch: async (path) => {
+    if (String(path).endsWith('/batch')) return { ok: true, status: 200, json: async () => ({}) };
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        title: 'T', original_title: 'T', byline: '', original_byline: '', name: 't',
+        duration_seconds: 1, system_breaks: null, auto_system_breaks: [],
+        audio: { mix: false, drums: false }, video: { available: false, can_fetch: false },
+        kit: [], mutex_groups: [], original_bars: [], bars: [],
+        render: { version: 'v1', layout: { pages: [], measures: [], rows: [] } },
+        out_dir: '', hosted: true, purposes: ['read'],
+      }),
+    };
+  },
+  innerWidth: 390,
+  innerHeight: 844,
+  scrollY: 0,
+  pageYOffset: 0,
+  addEventListener() {},
+  scrollTo() {},
+  setTimeout: () => 1,
+  clearTimeout() {},
+  requestAnimationFrame: () => 1,
+  cancelAnimationFrame() {},
+  matchMedia: null,
+  TextDecoder,
+});
+ctx.window = ctx;
+ctx.globalThis = ctx;
+vm.runInContext(errorsSrc, ctx);
+vm.runInContext(reviseSrc, ctx);
+
+(async () => {
+  await new Promise((r) => setImmediate(r));
+  const expected = JSON.stringify({ sid: 'sid_rev', token: 'tok_rev' });
+  assert.strictEqual(sessStore.getItem('autodrum_hosted_session'), expected);
+  assert.strictEqual(localStore.getItem('autodrum_hosted_session'), expected);
+  assert.strictEqual(sessStore.getItem('autodrum_revise_retry:/revise/revjob1'), null);
+  assert.strictEqual(brandLink.href, '/?sid=sid_rev');
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    subprocess.run(
+        [
+            node,
+            '-e',
+            rev_vm_js,
+            str(server_mod.STATIC_DIR / 'errors.js'),
+            str(server_mod.STATIC_DIR / 'revise.js'),
+        ],
+        check=True,
+    )
+
+    # 5. app.js strips ?sid=, recovers cross-tab localStorage session when empty, else keeps own
+    app_vm_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const appSrc = fs.readFileSync(process.argv[1], 'utf8');
+const topMatch = appSrc.match(/'use strict';[\s\S]*?(?=const STAGES =)/);
+const sessMatch = appSrc.match(
+  /const HOSTED_SESSION_KEY =[\s\S]*?async function startEvents\(\)[\s\S]*?^\}/m,
+);
+assert.ok(topMatch && sessMatch);
+
+function makeStorage(seed = {}) {
+  const map = new Map(Object.entries(seed));
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => { map.set(k, String(v)); },
+  };
+}
+
+async function runCase({ seedSession, seedLocal, initialJobs, search }) {
+  const sessStore = makeStorage(seedSession);
+  const localStore = makeStorage(seedLocal);
+  const esUrls = [];
+  const fetchedUrls = [];
+  const applied = [];
+  let replacedUrl = null;
+  const ctx = vm.createContext({
+    console, JSON, Set, Array, Object, Promise, RegExp, URLSearchParams,
+    encodeURIComponent,
+    document: {
+      querySelector: (sel) => {
+        if (sel === 'meta[name=token]') return { content: 'tok_new' };
+        if (sel === 'meta[name=session]') return { content: 'sid_new' };
+        return null;
+      },
+    },
+    location: { pathname: '/', search, hash: '#top' },
+    history: { replaceState(_s, _t, u) { replacedUrl = u; } },
+    sessionStorage: sessStore,
+    localStorage: localStore,
+    state: { jobs: initialJobs },
+    apply: (ev) => {
+      applied.push(ev);
+      if (ev.type === 'state') ctx.state = ev.state;
+    },
+    fetch: async (url) => {
+      fetchedUrls.push(String(url));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          session_ok: true,
+          jobs: [{ id: 'j_saved' }],
+        }),
+      };
+    },
+    EventSource: class {
+      constructor(url) { esUrls.push(url); }
+    },
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  vm.runInContext(`${topMatch[0]}\n${sessMatch[0]}`, ctx);
+  await ctx.startEvents();
+  return { ctx, sessStore, localStore, esUrls, fetchedUrls, applied, replacedUrl };
+}
+
+(async () => {
+  // Empty new tab recovers session from localStorage & strips ?sid= from URL bar
+  const c1 = await runCase({
+    seedSession: {},
+    seedLocal: {
+      autodrum_hosted_session: JSON.stringify({ sid: 'sid_saved', token: 'tok_saved' }),
+    },
+    initialJobs: [],
+    search: '?sid=sid_new&keep=1',
+  });
+  assert.strictEqual(c1.replacedUrl, '/?keep=1#top');
+  assert.deepStrictEqual(c1.fetchedUrls, ['/api/state?sid=sid_saved']);
+  assert.deepStrictEqual(c1.esUrls, ['/api/events?sid=sid_saved']);
+  assert.strictEqual(
+    c1.sessStore.getItem('autodrum_hosted_session'),
+    JSON.stringify({ sid: 'sid_saved', token: 'tok_saved' }),
+  );
+
+  // Tab that already has server-matched active jobs keeps its own session
+  const c2 = await runCase({
+    seedSession: {},
+    seedLocal: {
+      autodrum_hosted_session: JSON.stringify({ sid: 'sid_other', token: 'tok_other' }),
+    },
+    initialJobs: [{ id: 'j_current' }],
+    search: '',
+  });
+  assert.deepStrictEqual(c2.fetchedUrls, []);
+  assert.deepStrictEqual(c2.esUrls, ['/api/events?sid=sid_new']);
+  assert.strictEqual(
+    c2.localStore.getItem('autodrum_hosted_session'),
+    JSON.stringify({ sid: 'sid_new', token: 'tok_new' }),
+  );
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    subprocess.run([node, '-e', app_vm_js, str(server_mod.STATIC_DIR / 'app.js')], check=True)
+
+
+
 
