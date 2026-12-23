@@ -125,13 +125,32 @@ def decode_audio_stereo_44k(
         '-ac', '2',
         'pipe:1',
     ])
-    proc = subprocess.run(
-        cmd,
-        check=True,
-        capture_output=True,
-        stdin=subprocess.DEVNULL,
-        timeout=60,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=True,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f'audio decode timed out for {path.name}') from exc
+    except subprocess.CalledProcessError as exc:
+        raw_err = exc.stderr
+        if isinstance(raw_err, bytes):
+            err_text = raw_err.decode('utf-8', errors='replace')
+        elif isinstance(raw_err, str):
+            err_text = raw_err
+        else:
+            err_text = ''
+        detail = ' '.join(line.strip() for line in err_text.splitlines() if line.strip())
+        if len(detail) > 240:
+            detail = detail[:237].rstrip() + '...'
+        if detail:
+            raise RuntimeError(f'audio decode failed for {path.name}: {detail}') from exc
+        raise RuntimeError(
+            f'audio decode failed for {path.name} (exit code {exc.returncode})'
+        ) from exc
     pcm = np.frombuffer(proc.stdout, dtype='<f4')
     n_samples = (pcm.size // 2) * 2
     if n_samples == 0:

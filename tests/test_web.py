@@ -7421,3 +7421,74 @@ run().catch((err) => {
 """
     subprocess.run([node, '-e', vm_js, str(server_mod.STATIC_DIR / 'app.js')], check=True)
 
+
+def test_decode_error_formatting_and_server_disconnect_suppression(capsys) -> None:
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node executable not available')
+
+    err_js = str(server_mod.STATIC_DIR / 'errors.js')
+    vm_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const ctx = vm.createContext({ console, globalThis: {} });
+ctx.window = ctx;
+ctx.globalThis = ctx;
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), ctx);
+const fmt = ctx.AutoDrumErrors.formatError;
+
+const cases = [
+  ['audio decode failed for bad.m4a: moov atom not found', 'zh', '音频解码失败'],
+  [
+    'audio decode failed for bad.m4a: moov atom not found',
+    'en',
+    'Could not decode this audio file',
+  ],
+  [
+    "Command '['ffmpeg', '-f', 'f32le', '-acodec', 'pcm_f32le']' returned non-zero exit status 1.",
+    'zh',
+    '音频解码失败',
+  ],
+  [
+    'audio decode failed for silent.mp4: Output file does not contain any stream',
+    'zh',
+    '未检测到有效音轨',
+  ],
+  [
+    'audio decode failed for silent.mp4: Output file does not contain any stream',
+    'en',
+    'No playable audio stream',
+  ],
+  ['ffmpeg produced zero audio samples for empty.m4a', 'zh', '未检测到有效音轨'],
+  ['decoded audio truncated: 12.0s of 180.0s (bad.mp3)', 'zh', '不完整或中途损坏'],
+  ['decoded audio truncated: 12.0s of 180.0s (bad.mp3)', 'en', 'incomplete or corrupted'],
+  ['audio decode timed out for slow.m4a', 'zh', '音频解码超时'],
+  ['audio decode timed out for slow.m4a', 'en', 'Audio decoding timed out'],
+  ['audio too long (max 420s)', 'zh', '单曲上限 7 分钟'],
+  ['audio too long (max 420s)', 'en', 'max 7 min'],
+];
+for (const [raw, lang, substr] of cases) {
+  const out = fmt(raw, { lang });
+  assert.ok(out.includes(substr), `lang=${lang} raw=${raw} -> ${out}`);
+}
+"""
+    subprocess.run([node, '-e', vm_js, err_js], check=True)
+
+    srv = server_mod.Server.__new__(server_mod.Server)
+    for exc_cls in (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        try:
+            raise exc_cls('client vanished')
+        except exc_cls:
+            srv.handle_error(None, ('127.0.0.1', 12345))
+    captured = capsys.readouterr()
+    assert captured.err == ''
+
+    try:
+        raise RuntimeError('genuine bug')
+    except RuntimeError:
+        srv.handle_error(None, ('127.0.0.1', 12345))
+    captured = capsys.readouterr()
+    assert 'RuntimeError: genuine bug' in captured.err
+
+

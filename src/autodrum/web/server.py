@@ -1878,6 +1878,7 @@ class App:
         self, job: Job, *, error: str | None = None, files: list[Path] | None = None,
         warning: str | None = None, cache_dir: Path | None = None,
     ) -> None:
+        initial_cache_bytes = _dir_size_bytes(cache_dir) if cache_dir is not None else 0
         with self._lock:
             job.status = 'error' if error else 'done'
             job.error = self.public_text(error)
@@ -1888,6 +1889,7 @@ class App:
                 job.expires_at = job.finished + self.job_ttl_seconds
             job.files = [str(p) for p in files or []]
             job.cache_dir = cache_dir
+            job.cache_bytes = initial_cache_bytes
             if cache_dir is not None:
                 job.revision['revisable'] = True
             self.written.update(p.resolve() for p in files or [])
@@ -1897,14 +1899,8 @@ class App:
             n_files = len(job.files)
             elapsed_s = max(0.0, job.finished - (job.started or job.created))
             job_id = job.id
-        if cache_dir is not None:
-            if not self.hosted:
-                self._save_job_meta(job)
-            else:
-                size = _dir_size_bytes(cache_dir)
-                with self._lock:
-                    if job.cache_dir == cache_dir:
-                        job.cache_bytes = size
+        if cache_dir is not None and not self.hosted:
+            self._save_job_meta(job)
         with self._lock:
             message = self._job_message(job)
         self._publish(message, target_sid=owner_sid)
@@ -2228,6 +2224,14 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     app: App
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if isinstance(
+            sys.exc_info()[1],
+            (BrokenPipeError, ConnectionResetError, ConnectionAbortedError),
+        ):
+            return
+        super().handle_error(request, client_address)
+
 
 class Handler(BaseHTTPRequestHandler):
     server: Server
@@ -2249,16 +2253,19 @@ class Handler(BaseHTTPRequestHandler):
         content_type: str = 'application/json',
         extra_headers: dict[str, str] | None = None,
     ) -> None:
-        self.send_response(status)
-        self.send_header('Content-Type', content_type)
-        self.send_header('Content-Length', str(len(body)))
-        self.send_header('Cache-Control', 'no-store')
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
-        self.end_headers()
-        if self.command != 'HEAD':
-            self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            if self.command != 'HEAD':
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
 
     def _json(
         self,

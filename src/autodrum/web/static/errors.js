@@ -259,7 +259,10 @@
           : 'Network connection was reset or interrupted; check your network/proxy and try again');
     }
 
-    if (lower.includes('timed out') || lower.includes('timeouterror') || /\btimeout\b/.test(lower)) {
+    if (
+      !lower.includes('audio decode timed out')
+      && (lower.includes('timed out') || lower.includes('timeouterror') || /\btimeout\b/.test(lower))
+    ) {
       return isContrib
         ? (lang === 'zh'
           ? '贡献包上传超时：连接贡献服务器时间过长（请检查联网与代理状态后重试）'
@@ -463,10 +466,48 @@
         : `Audio is too long (${durMinMatch[1]} min; max ${durMinMatch[2]} min)`;
     }
 
+    const durMaxMatch = cleaned.match(/audio too long\s*\(max\s*(\d+)s\)/i);
+    if (durMaxMatch) {
+      const maxMin = Math.round(Number(durMaxMatch[1]) / 60);
+      return lang === 'zh'
+        ? `音频时长超出限制（单曲上限 ${maxMin} 分钟），建议截取片段后重试`
+        : `Audio is too long (max ${maxMin} min); trim to a shorter clip and retry`;
+    }
+
     if (lower.includes('could not read audio duration')) {
       return lang === 'zh'
         ? '无法识别音频时长或编码，文件可能已损坏或格式不支持，请更换有效音频/视频文件'
         : 'Could not read audio duration or codec; the file may be corrupt or unsupported';
+    }
+
+    if (lower.includes('audio decode timed out')) {
+      return lang === 'zh'
+        ? '音频解码超时，文件可能已损坏或编码异常，建议转为标准 MP3 / WAV 后重试'
+        : 'Audio decoding timed out; the file may be corrupt or use an unusual codec. Try converting to MP3/WAV.';
+    }
+
+    if (
+      lower.includes('ffmpeg produced zero audio samples')
+      || lower.includes('does not contain any stream')
+    ) {
+      return lang === 'zh'
+        ? '文件中未检测到有效音轨（或音频为空），请确认上传包含声音的音频/视频文件'
+        : 'No playable audio stream found in this file; upload an audio or video file with sound';
+    }
+
+    if (lower.includes('decoded audio truncated')) {
+      return lang === 'zh'
+        ? '音频文件不完整或中途损坏，解码在结束前中断，请重新导出标准 MP3 / WAV 后重试'
+        : 'Audio file appears incomplete or corrupted mid-stream; re-export as MP3/WAV and retry';
+    }
+
+    if (
+      lower.includes('audio decode failed')
+      || (lower.includes("command '") && lower.includes('pcm_f32le'))
+    ) {
+      return lang === 'zh'
+        ? '音频解码失败，文件可能已损坏、受加密/DRM 保护或编码不受支持，建议转为标准 MP3 / WAV / MP4 后重试'
+        : 'Could not decode this audio file (it may be corrupt, DRM-protected, or use an unsupported codec); convert to standard MP3/WAV/MP4 and retry';
     }
 
     if (lower.includes('upload was cut off')) {

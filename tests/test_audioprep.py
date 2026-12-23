@@ -106,6 +106,44 @@ def test_decode_audio_stereo_44k_soundfile_and_ffmpeg_fallback(
         decode_audio_stereo_44k(fake_mp3)
 
 
+def test_decode_audio_stereo_44k_wraps_ffmpeg_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import audioprep.decode as decode_mod
+
+    bad_m4a = tmp_path / 'corrupt_track.m4a'
+    bad_m4a.write_bytes(b'not-a-valid-m4a')
+    monkeypatch.setattr(decode_mod, 'find_ffmpeg', lambda: '/secret/bin/ffmpeg')
+
+    def raise_with_stderr(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        raise subprocess.CalledProcessError(
+            1, cmd, stderr=b'moov atom not found\nInvalid data found when processing input\n'
+        )
+
+    monkeypatch.setattr(decode_mod.subprocess, 'run', raise_with_stderr)
+    with pytest.raises(RuntimeError) as exc_info:
+        decode_audio_stereo_44k(bad_m4a)
+    msg = str(exc_info.value)
+    assert 'audio decode failed for corrupt_track.m4a' in msg
+    assert 'moov atom not found' in msg
+    assert '/secret/bin/ffmpeg' not in msg and str(tmp_path) not in msg
+
+    def raise_no_stderr(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        raise subprocess.CalledProcessError(23, cmd, stderr=b'')
+
+    monkeypatch.setattr(decode_mod.subprocess, 'run', raise_no_stderr)
+    err_pat = r'audio decode failed for corrupt_track\.m4a \(exit code 23\)'
+    with pytest.raises(RuntimeError, match=err_pat):
+        decode_audio_stereo_44k(bad_m4a)
+
+    def raise_timeout(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        raise subprocess.TimeoutExpired(cmd, 60)
+
+    monkeypatch.setattr(decode_mod.subprocess, 'run', raise_timeout)
+    with pytest.raises(RuntimeError, match=r'audio decode timed out for corrupt_track\.m4a'):
+        decode_audio_stereo_44k(bad_m4a)
+
+
 def test_sanitize_waveform_stereo_repairs_edge_cases_and_preserves_clean_audio() -> None:
     rng = np.random.default_rng(7)
     sr = 44100
