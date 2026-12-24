@@ -71,20 +71,63 @@ STATIC_TYPES = {
     '/favicon.svg': ('favicon.svg', 'image/svg+xml'),
     '/favicon.ico': ('favicon.svg', 'image/svg+xml'),
 }
-_GZIPPABLE_TYPES = ('text/', 'application/json', 'image/svg+xml')
+_GZIPPABLE_TYPES = (
+    'text/',
+    'application/json',
+    'image/svg+xml',
+    'application/vnd.recordare.musicxml+xml',
+)
 _GZIP_MIN_BYTES = 1024
+_STATIC_LOCK = threading.Lock()
 _STATIC_VERSION_CACHE: dict[str, tuple[int, int, str]] = {}
+_STATIC_BYTES_CACHE: dict[str, tuple[int, int, bytes]] = {}
+_STATIC_TEXT_CACHE: dict[str, tuple[int, int, str]] = {}
+
+
+def _read_static_bytes(filename: str) -> bytes:
+    """Return cached raw bytes of a static asset, refreshed when mtime or size changes."""
+    path = STATIC_DIR / filename
+    st = path.stat()
+    with _STATIC_LOCK:
+        cached = _STATIC_BYTES_CACHE.get(filename)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()[:8]
+    with _STATIC_LOCK:
+        _STATIC_BYTES_CACHE[filename] = (st.st_mtime_ns, st.st_size, data)
+        _STATIC_TEXT_CACHE.pop(filename, None)
+        _STATIC_VERSION_CACHE[filename] = (st.st_mtime_ns, st.st_size, digest)
+    return data
+
+
+def _read_static_text(filename: str) -> str:
+    """Return cached UTF-8 text of a static asset, refreshed when mtime or size changes."""
+    path = STATIC_DIR / filename
+    st = path.stat()
+    with _STATIC_LOCK:
+        cached = _STATIC_TEXT_CACHE.get(filename)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+    text = _read_static_bytes(filename).decode('utf-8')
+    st_after = path.stat()
+    with _STATIC_LOCK:
+        _STATIC_TEXT_CACHE[filename] = (st_after.st_mtime_ns, st_after.st_size, text)
+    return text
 
 
 def _static_asset_version(filename: str) -> str:
     """Return a short content hash for a static file, refreshed when mtime or size changes."""
     path = STATIC_DIR / filename
     st = path.stat()
-    cached = _STATIC_VERSION_CACHE.get(filename)
-    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-        return cached[2]
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()[:8]
-    _STATIC_VERSION_CACHE[filename] = (st.st_mtime_ns, st.st_size, digest)
+    with _STATIC_LOCK:
+        cached = _STATIC_VERSION_CACHE.get(filename)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+    data = _read_static_bytes(filename)
+    digest = hashlib.sha256(data).hexdigest()[:8]
+    with _STATIC_LOCK:
+        _STATIC_VERSION_CACHE[filename] = (st.st_mtime_ns, st.st_size, digest)
     return digest
 
 
@@ -142,6 +185,18 @@ DOWNLOAD_MIME_TYPES: dict[str, str] = {
     '.mp4': 'video/mp4',
     '.zip': 'application/zip',
 }
+_ZIP_STORED_EXTS: frozenset[str] = frozenset({
+    '.pdf',
+    '.png',
+    '.jpg',
+    '.jpeg',
+    '.webp',
+    '.mp4',
+    '.mscz',
+    '.zip',
+    '.gz',
+})
+_GZIP_DOWNLOAD_EXTS: frozenset[str] = frozenset({'.musicxml', '.json'})
 DONATE_KEYS: tuple[str, ...] = ('wechat', 'alipay')
 DONATE_IMAGE_TYPES: tuple[tuple[str, str], ...] = (
     ('.png', 'image/png'),
@@ -318,14 +373,14 @@ def _release_hosted_gpu_cache() -> None:
         torch.cuda.empty_cache()
 
 
-def _load_donate_assets(donate_dir: Path | str | None) -> dict[str, tuple[bytes, str]]:
+def _load_donate_assets(donate_dir: Path | str | None) -> dict[str, tuple[bytes, str, str]]:
     """Load allowlisted wechat/alipay QR images into memory for --hosted display."""
     if donate_dir is None:
         return {}
     root = Path(donate_dir).expanduser()
     if not root.is_dir():
         return {}
-    assets: dict[str, tuple[bytes, str]] = {}
+    assets: dict[str, tuple[bytes, str, str]] = {}
     for key in DONATE_KEYS:
         for ext, mime in DONATE_IMAGE_TYPES:
             candidate = root / f'{key}{ext}'
@@ -336,7 +391,8 @@ def _load_donate_assets(donate_dir: Path | str | None) -> dict[str, tuple[bytes,
             except OSError:
                 continue
             if data:
-                assets[key] = (data, mime)
+                etag = f'"{hashlib.sha256(data).hexdigest()[:12]}"'
+                assets[key] = (data, mime, etag)
                 break
     return assets
 
@@ -717,7 +773,7 @@ class App:
         self._donate_dir = (
             Path(donate_dir).expanduser() if (hosted and donate_dir is not None) else None
         )
-        self._donate_assets: dict[str, tuple[bytes, str]] = (
+        self._donate_assets: dict[str, tuple[bytes, str, str]] = (
             _load_donate_assets(self._donate_dir) if hosted else {}
         )
         if hosted and contrib_dir is not None and not offline:
@@ -1102,12 +1158,23 @@ class App:
                     self._session_renders.pop(sid, None)
                     self._session_videos.pop(sid, None)
                 sessions_pruned = bool(stale_sids)
-        for fp in rm_files:
-            fp.unlink(missing_ok=True)
-        for directory in rm_dirs:
-            shutil.rmtree(directory, ignore_errors=True)
-        if sessions_pruned:
-            self._save_hosted_sessions()
+        def _cleanup_expired_io() -> None:
+            for fp in rm_files:
+                try:
+                    fp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for directory in rm_dirs:
+                shutil.rmtree(directory, ignore_errors=True)
+            if sessions_pruned:
+                self._save_hosted_sessions()
+
+        if rm_files or rm_dirs or sessions_pruned:
+            threading.Thread(
+                target=_cleanup_expired_io,
+                name='autodrum-prune-io',
+                daemon=True,
+            ).start()
         for jid, owner_sid in expired_events:
             self._publish({'type': 'remove', 'id': jid}, target_sid=owner_sid)
         if expired_events:
@@ -2720,9 +2787,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         parts = [p for p in path.split('/') if p]
         if path in ('/', '/index.html'):
-            page = _with_static_asset_versions(
-                (STATIC_DIR / 'index.html').read_text(encoding='utf-8')
-            )
+            page = _with_static_asset_versions(_read_static_text('index.html'))
             attrs: list[str] = []
             if self.app.hosted:
                 attrs.append('data-hosted="1"')
@@ -2756,14 +2821,15 @@ class Handler(BaseHTTPRequestHandler):
         elif path in STATIC_TYPES:
             name, content_type = STATIC_TYPES[path]
             ver = self._query_param('v')
-            extra = (
-                {'Cache-Control': 'public, max-age=31536000, immutable'}
-                if ver and ver == _static_asset_version(name)
-                else None
-            )
+            if ver and ver == _static_asset_version(name):
+                extra = {'Cache-Control': 'public, max-age=31536000, immutable'}
+            elif path in ('/favicon.svg', '/favicon.ico'):
+                extra = {'Cache-Control': 'public, max-age=86400'}
+            else:
+                extra = None
             self._send(
                 HTTPStatus.OK,
-                (STATIC_DIR / name).read_bytes(),
+                _read_static_bytes(name),
                 content_type,
                 extra_headers=extra,
             )
@@ -2866,8 +2932,23 @@ class Handler(BaseHTTPRequestHandler):
         if asset is None:
             self._json(HTTPStatus.NOT_FOUND, {'error': 'not found'})
             return
-        body, content_type = asset
-        self._send(HTTPStatus.OK, body, content_type)
+        body, content_type, etag = asset
+        if_none_match = self.headers.get('If-None-Match', '').strip()
+        if if_none_match and etag in (item.strip() for item in if_none_match.split(',')):
+            try:
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header('Cache-Control', 'public, max-age=86400')
+                self.send_header('ETag', etag)
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
+            return
+        self._send(
+            HTTPStatus.OK,
+            body,
+            content_type,
+            extra_headers={'Cache-Control': 'public, max-age=86400', 'ETag': etag},
+        )
 
     def _serve_job_download(self, job_id: str, *, head_only: bool = False) -> None:
         self.app.prune_expired_jobs()
@@ -2992,7 +3073,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_zip_archive(
                 non_video,
                 zip_name=f'{job_name}.zip',
-                compress_type=zipfile.ZIP_DEFLATED,
+                compress_type=None,
                 stream_from_disk=False,
                 job_id=job_id,
                 owner_sid=owner_sid,
@@ -3024,15 +3105,24 @@ class Handler(BaseHTTPRequestHandler):
         owner_sid: str | None,
         head_only: bool,
     ) -> None:
-        mime = DOWNLOAD_MIME_TYPES.get(file_path.suffix.lower(), 'application/octet-stream')
+        ext = file_path.suffix.lower()
+        mime = DOWNLOAD_MIME_TYPES.get(ext, 'application/octet-stream')
         self._log_hosted(
             'job.download',
             job=_short_id(job_id),
             sid=_short_id(owner_sid),
             ip=self._client_ip(),
             mode='single',
-            ext=file_path.suffix.lower() or None,
+            ext=ext or None,
         )
+        if ext in _GZIP_DOWNLOAD_EXTS and not self.headers.get('Range') and self._accepts_gzip():
+            self._send(
+                HTTPStatus.OK,
+                file_path.read_bytes(),
+                mime,
+                extra_headers={'Content-Disposition': _content_disposition(filename)},
+            )
+            return
         self._stream_file_with_range(
             file_path,
             mime,
@@ -3045,7 +3135,7 @@ class Handler(BaseHTTPRequestHandler):
         files: dict[str, Path],
         *,
         zip_name: str,
-        compress_type: int,
+        compress_type: int | None,
         stream_from_disk: bool,
         job_id: str,
         owner_sid: str | None,
@@ -3062,11 +3152,24 @@ class Handler(BaseHTTPRequestHandler):
         }
         if log_ext is not None:
             log_fields['ext'] = log_ext
+
+        def _entry_compress(fpath: Path) -> int:
+            if compress_type is not None:
+                return compress_type
+            return (
+                zipfile.ZIP_STORED
+                if fpath.suffix.lower() in _ZIP_STORED_EXTS
+                else zipfile.ZIP_DEFLATED
+            )
+
+        base_compress = compress_type if compress_type is not None else zipfile.ZIP_DEFLATED
         if not stream_from_disk:
             buf = io.BytesIO()
-            with zipfile.ZipFile(buf, 'w', compression=compress_type) as zf:
+            with zipfile.ZipFile(
+                buf, 'w', compression=base_compress, compresslevel=6
+            ) as zf:
                 for fname, fpath in files.items():
-                    zf.write(fpath, arcname=fname)
+                    zf.write(fpath, arcname=fname, compress_type=_entry_compress(fpath))
             self._log_hosted('job.download', **log_fields)
             self._send(
                 HTTPStatus.OK,
@@ -3080,9 +3183,11 @@ class Handler(BaseHTTPRequestHandler):
         os.close(fd_zip)
         tmp_zip = Path(tmp_zip_name)
         try:
-            with zipfile.ZipFile(tmp_zip, 'w', compression=compress_type) as zf:
+            with zipfile.ZipFile(
+                tmp_zip, 'w', compression=base_compress, compresslevel=6
+            ) as zf:
                 for fname, fpath in files.items():
-                    zf.write(fpath, arcname=fname)
+                    zf.write(fpath, arcname=fname, compress_type=_entry_compress(fpath))
             self._log_hosted('job.download', **log_fields)
             self._stream_file_with_range(
                 tmp_zip,
@@ -3152,9 +3257,7 @@ class Handler(BaseHTTPRequestHandler):
             sid = ''
             token = self.app.token
             extra = None
-        page = _with_static_asset_versions(
-            (STATIC_DIR / 'revise.html').read_text(encoding='utf-8')
-        )
+        page = _with_static_asset_versions(_read_static_text('revise.html'))
         body = (
             page.replace('{{TOKEN}}', html.escape(token, quote=True))
             .replace('{{SESSION}}', html.escape(sid, quote=True))
