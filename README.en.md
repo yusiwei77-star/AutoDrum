@@ -180,6 +180,14 @@ Measured on a ~4-minute track with default settings and warmed-up models (MusicX
 
 Once installed, you can run `autodrum-web` and `autodrum` below.
 
+### Updating
+
+```bash
+uv tool install --force --reinstall-package autodrum --torch-backend=auto "autodrum[all] @ https://github.com/yusiwei77-star/AutoDrum/archive/refs/heads/main.zip"
+```
+
+(Updates AutoDrum only; cached model weights, MuseScore, and PyTorch wheels are kept, so you do not need to re-run `autodrum --setup`.)
+
 ## Usage
 
 ### Web UI (Recommended)

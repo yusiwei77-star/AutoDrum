@@ -179,6 +179,14 @@
 
 装好后就可以使用下面的 `autodrum-web` 和 `autodrum` 命令。
 
+### 更新
+
+```bash
+uv tool install --force --reinstall-package autodrum --torch-backend=auto "autodrum[all] @ https://github.com/yusiwei77-star/AutoDrum/archive/refs/heads/main.zip"
+```
+
+（只更新 AutoDrum 代码，已下载的模型权重、MuseScore 和 PyTorch 缓存会保留，无需重新运行 `autodrum --setup`。）
+
 ## 使用
 
 ### 网页（推荐）
