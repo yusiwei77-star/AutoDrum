@@ -535,7 +535,9 @@ def _ytdlp_resolve(url: str) -> ResolvedMedia:
             cmd += ['--compat-options', 'no-certifi']
         cmd += ['--', url]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30
+            )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise FetchError(f'could not resolve URL: {exc}', status=502) from exc
         if proc.returncode != 0 or not proc.stdout.strip():
@@ -649,7 +651,14 @@ def _ytdlp_download(url: str, dest_dir: Path, stem: str) -> DownloadedMedia:
                 cmd += ['--compat-options', 'no-certifi']
             cmd += ['--', url]
             try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding='utf-8',
+                    errors='replace',
+                    timeout=300,
+                )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise FetchError(f'download failed: {exc}', status=502) from exc
             if proc.returncode != 0:
@@ -802,7 +811,14 @@ def download_video(
                     cmd += ['--compat-options', 'no-certifi']
                 cmd += ['--', url]
                 try:
-                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        encoding='utf-8',
+                        errors='replace',
+                        timeout=600,
+                    )
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     raise FetchError(f'video download failed: {exc}', status=502) from exc
                 if proc.returncode != 0:

@@ -51,6 +51,8 @@ def probe_video_stream(path: Path) -> dict[str, Any] | None:
             [ffmpeg, '-hide_banner', '-i', str(target)],
             capture_output=True,
             text=True,
+            encoding='utf-8',
+            errors='replace',
             timeout=15,
             stdin=subprocess.DEVNULL,
         )
@@ -123,6 +125,8 @@ def probe_media_duration(path: Path) -> float | None:
             [ffmpeg, '-hide_banner', '-i', str(target)],
             capture_output=True,
             text=True,
+            encoding='utf-8',
+            errors='replace',
             timeout=15,
             stdin=subprocess.DEVNULL,
         )

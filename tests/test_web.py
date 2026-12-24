@@ -8150,5 +8150,86 @@ async function runCase({ seedSession, seedLocal, initialJobs, search }) {
     subprocess.run([node, '-e', app_vm_js, str(server_mod.STATIC_DIR / 'app.js')], check=True)
 
 
+def test_subprocess_text_calls_enforce_utf8_and_probe_handles_non_gbk_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ast
+
+    src_root = Path(server_mod.__file__).resolve().parents[2]
+    subprocess_names = {'run', 'Popen', 'check_output', 'check_call', 'call'}
+    violations: list[str] = []
+    checked = 0
+    for py_path in sorted(src_root.rglob('*.py')):
+        tree = ast.parse(py_path.read_text(encoding='utf-8'), filename=str(py_path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id == 'subprocess'
+                and func.attr in subprocess_names
+            ):
+                continue
+            kw = {item.arg: item.value for item in node.keywords if item.arg is not None}
+            is_text = any(
+                k in kw and isinstance(kw[k], ast.Constant) and kw[k].value is True
+                for k in ('text', 'universal_newlines')
+            )
+            if not is_text:
+                continue
+            checked += 1
+            enc_ok = (
+                'encoding' in kw
+                and isinstance(kw['encoding'], ast.Constant)
+                and isinstance(kw['encoding'].value, str)
+                and kw['encoding'].value.lower() == 'utf-8'
+            )
+            err_ok = (
+                'errors' in kw
+                and isinstance(kw['errors'], ast.Constant)
+                and isinstance(kw['errors'].value, str)
+                and bool(kw['errors'].value)
+            )
+            if not (enc_ok and err_ok):
+                rel = py_path.relative_to(src_root)
+                violations.append(f'{rel}:{node.lineno}')
+    assert checked >= 20
+    assert not violations, f'text subprocess calls missing utf-8/errors: {violations}'
+
+    assert '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;' in Path(
+        server_mod.__file__
+    ).read_text(encoding='utf-8')
+
+    import audioprep.decode as decode_mod
+
+    dummy_m4a = tmp_path / 'track.m4a'
+    dummy_m4a.write_bytes(b'\x00\x00\x00\x18ftypM4A ')
+    fake_ffmpeg = tmp_path / 'ffmpeg'
+    seen_calls: list[dict[str, object]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_calls.append({'cmd': cmd, **kwargs})
+        assert kwargs.get('encoding') == 'utf-8'
+        assert kwargs.get('errors') == 'replace'
+        stderr = (
+            'Metadata:\n'
+            '  copyright       : \u00a7 2026 测试\u30c6\u30b9\u30c8 \U0001f941\n'
+            '  Duration: 00:03:25.50, start: 0.000000, bitrate: 256 kb/s\n'
+            '  Stream #0:0: Audio: aac (LC), 44100 Hz, stereo, fltp\n'
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout='', stderr=stderr)
+
+    monkeypatch.setattr(decode_mod, 'find_ffmpeg', lambda: str(fake_ffmpeg))
+    monkeypatch.setattr(server_mod.shutil, 'which', lambda _name: None)
+    monkeypatch.setattr(server_mod.subprocess, 'run', fake_run)
+
+    dur = server_mod._probe_audio_duration(dummy_m4a, max_probe_seconds=420.0)
+    assert dur == pytest.approx(205.5)
+    assert len(seen_calls) == 1
+
+
+
 
 

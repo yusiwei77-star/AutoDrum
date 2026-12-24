@@ -199,6 +199,8 @@ def _probe_audio_duration(
                 ],
                 capture_output=True,
                 text=True,
+                encoding='utf-8',
+                errors='replace',
                 timeout=10,
                 stdin=subprocess.DEVNULL,
             )
@@ -215,6 +217,8 @@ def _probe_audio_duration(
                 [ffmpeg, '-hide_banner', '-i', str(path)],
                 capture_output=True,
                 text=True,
+                encoding='utf-8',
+                errors='replace',
                 timeout=10,
                 stdin=subprocess.DEVNULL,
             )
@@ -250,6 +254,8 @@ def _probe_audio_duration(
                 ],
                 capture_output=True,
                 text=True,
+                encoding='utf-8',
+                errors='replace',
                 timeout=15,
                 stdin=subprocess.DEVNULL,
             )
@@ -1937,6 +1943,7 @@ def pick_folder(initial: str | None = None) -> tuple[str, str | None]:
         preset = f"$d.SelectedPath = '{start.replace(chr(39), chr(39) * 2)}';" if start else ''
         cmd = [
             'powershell', '-NoProfile', '-STA', '-Command',
+            '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;'
             'Add-Type -AssemblyName System.Windows.Forms;'
             '$d = New-Object System.Windows.Forms.FolderBrowserDialog;'
             f"{preset}if ($d.ShowDialog() -eq 'OK') {{ $d.SelectedPath }}",
@@ -1950,7 +1957,9 @@ def pick_folder(initial: str | None = None) -> tuple[str, str | None]:
     else:
         return 'unsupported', None
     try:
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        done = subprocess.run(
+            cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=900
+        )
     except (OSError, subprocess.TimeoutExpired):
         return 'unsupported', None
     chosen = done.stdout.strip()
@@ -2026,7 +2035,12 @@ def _reveal_wsl(path: Path) -> bool:
     def _to_win(p: Path) -> str | None:
         try:
             done = subprocess.run(
-                [wslpath, '-w', str(p)], capture_output=True, text=True, timeout=5
+                [wslpath, '-w', str(p)],
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                timeout=5,
             )
         except (OSError, subprocess.TimeoutExpired):
             return None

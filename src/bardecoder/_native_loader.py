@@ -60,6 +60,8 @@ def default_cpu_threads(max_threads: int = 4) -> int:
             out = subprocess.check_output(
                 ['sysctl', '-n', 'hw.perflevel0.physicalcpu'],
                 text=True,
+                encoding='utf-8',
+                errors='replace',
                 stderr=subprocess.DEVNULL,
             ).strip()
             if out:
@@ -115,6 +117,8 @@ def discover_vcvars_bat() -> Path | None:
                     'installationPath',
                 ],
                 text=True,
+                encoding='utf-8',
+                errors='replace',
                 stderr=subprocess.DEVNULL,
             ).strip()
             if install_dir:

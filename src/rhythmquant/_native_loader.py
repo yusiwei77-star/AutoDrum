@@ -82,6 +82,8 @@ def discover_vcvars_bat() -> Path | None:
                     'installationPath',
                 ],
                 text=True,
+                encoding='utf-8',
+                errors='replace',
                 stderr=subprocess.DEVNULL,
             ).strip()
             if install_dir:
