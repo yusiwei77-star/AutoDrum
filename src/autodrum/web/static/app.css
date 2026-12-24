@@ -147,6 +147,7 @@ button.primary {
 .row label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .label { width: 72px; color: var(--muted); font-size: 13px; }
 .hint { color: var(--muted); font-size: 13px; }
+.row-subnote { margin-top: 5px; padding-left: 92px; line-height: 1.45; }
 input[type=radio], input[type=checkbox] { accent-color: var(--text); margin: 0; }
 
 #url, #out, #byline {
@@ -341,6 +342,7 @@ a.plain-link:hover { text-decoration-color: currentColor; }
   header, main, #donate-footer { padding: 0 16px; }
   /* Options wrap here; a label on its own line keeps every wrapped option at the same left edge. */
   .label { width: 100%; }
+  .row-subnote { padding-left: 0; }
   /* The title starts as the file name, so the path can give its room to the title here. */
   #pending .item .path { display: none; }
   .stages { grid-template-columns: minmax(0, 1fr); row-gap: 4px; }
