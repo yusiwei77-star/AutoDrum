@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes
 import fnmatch
 import gc
+import gzip
 import hashlib
 import html
 import io
@@ -70,6 +71,8 @@ STATIC_TYPES = {
     '/favicon.svg': ('favicon.svg', 'image/svg+xml'),
     '/favicon.ico': ('favicon.svg', 'image/svg+xml'),
 }
+_GZIPPABLE_TYPES = ('text/', 'application/json', 'image/svg+xml')
+_GZIP_MIN_BYTES = 1024
 _STATIC_VERSION_CACHE: dict[str, tuple[int, int, str]] = {}
 
 
@@ -2260,6 +2263,17 @@ class Handler(BaseHTTPRequestHandler):
     def app(self) -> App:
         return self.server.app
 
+    def _accepts_gzip(self) -> bool:
+        return 'gzip' in self.headers.get('Accept-Encoding', '').lower()
+
+    def _maybe_gzip(self, body: bytes, content_type: str) -> tuple[bytes, bool]:
+        if len(body) < _GZIP_MIN_BYTES or not self._accepts_gzip():
+            return body, False
+        mime = content_type.split(';', 1)[0].strip().lower()
+        if not mime.startswith(_GZIPPABLE_TYPES):
+            return body, False
+        return gzip.compress(body, compresslevel=5), True
+
     def _send(
         self,
         status: int,
@@ -2268,10 +2282,17 @@ class Handler(BaseHTTPRequestHandler):
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         try:
+            body, compressed = self._maybe_gzip(body, content_type)
+            header_keys = {k.lower() for k in extra_headers} if extra_headers else set()
             self.send_response(status)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(body)))
-            self.send_header('Cache-Control', 'no-store')
+            if compressed:
+                self.send_header('Content-Encoding', 'gzip')
+                if 'vary' not in header_keys:
+                    self.send_header('Vary', 'Accept-Encoding')
+            if 'cache-control' not in header_keys:
+                self.send_header('Cache-Control', 'no-store')
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
@@ -2498,7 +2519,18 @@ class Handler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.OK, body, 'text/html; charset=utf-8', extra_headers=extra)
         elif path in STATIC_TYPES:
             name, content_type = STATIC_TYPES[path]
-            self._send(HTTPStatus.OK, (STATIC_DIR / name).read_bytes(), content_type)
+            ver = self._query_param('v')
+            extra = (
+                {'Cache-Control': 'public, max-age=31536000, immutable'}
+                if ver and ver == _static_asset_version(name)
+                else None
+            )
+            self._send(
+                HTTPStatus.OK,
+                (STATIC_DIR / name).read_bytes(),
+                content_type,
+                extra_headers=extra,
+            )
         elif path == '/api/state':
             sid = self._request_sid() if self.app.hosted else None
             if self.app.hosted and self.app.session_token(sid) is None:
@@ -2817,11 +2849,54 @@ class Handler(BaseHTTPRequestHandler):
 
     # Revision handlers -------------------------------------------------------------------------
 
+    def _start_revise_preview_prewarm(
+        self, job: Job, cache_dir: Path, lock: threading.Lock
+    ) -> None:
+        if self.command == 'HEAD' or (cache_dir / 'preview' / 'current.txt').is_file():
+            return
+        raw_path = cache_dir / 'raw_prediction.json'
+        try:
+            if raw_path.stat().st_size <= 32:
+                return
+        except OSError:
+            return
+        with self.app._lock:
+            job_meta = job.public(hosted=self.app.hosted)
+            offline = self.app.offline
+        title = job_meta.get('title') or job_meta.get('name')
+        name = str(job_meta.get('name') or title or '')
+        byline = job_meta.get('byline') or None
+
+        def _worker() -> None:
+            if not lock.acquire(blocking=False):
+                return
+            try:
+                if (cache_dir / 'preview' / 'current.txt').is_file() or not raw_path.is_file():
+                    return
+                render_revision_preview(
+                    cache_dir,
+                    name=name,
+                    title=title,
+                    byline=byline,
+                    offline=offline,
+                )
+            except Exception:
+                return
+            finally:
+                lock.release()
+
+        threading.Thread(
+            target=_worker,
+            name=f'autodrum-prewarm-{job.id[:8]}',
+            daemon=True,
+        ).start()
+
     def _serve_revise_page(self, job_id: str) -> None:
         target = self._revise_owned_target(job_id, html_error=True)
         if target is None:
             return
-        job, _cache_dir, _lock = target
+        job, cache_dir, lock = target
+        self._start_revise_preview_prewarm(job, cache_dir, lock)
         if self.app.hosted:
             assert job.owner_sid is not None
             sid = job.owner_sid
@@ -2901,17 +2976,13 @@ class Handler(BaseHTTPRequestHandler):
         if svg_path is None:
             self._json(HTTPStatus.NOT_FOUND, {'error': 'SVG preview page not found'})
             return
-        body = svg_path.read_bytes()
-        self.send_response(HTTPStatus.OK)
-        self.send_header('Content-Type', 'image/svg+xml; charset=utf-8')
-        self.send_header('Content-Length', str(len(body)))
-        self.send_header(
-            'Cache-Control',
-            'private, max-age=3600' if version else 'no-store',
+        cache_hdr = 'private, max-age=3600' if version else 'no-store'
+        self._send(
+            HTTPStatus.OK,
+            svg_path.read_bytes(),
+            'image/svg+xml; charset=utf-8',
+            extra_headers={'Cache-Control': cache_hdr},
         )
-        self.end_headers()
-        if self.command != 'HEAD':
-            self.wfile.write(body)
 
     def _stream_file_with_range(
         self,

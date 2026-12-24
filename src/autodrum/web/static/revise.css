@@ -432,6 +432,15 @@ body.is-marquee { user-select: none; cursor: crosshair; }
 body.is-marquee .sheet-header-input,
 body.is-marquee .row-bars-input { pointer-events: none; user-select: none; }
 
+.viewer-loading {
+  max-width: 840px;
+  margin: 56px auto;
+  text-align: center;
+  font-size: 14px;
+  color: var(--muted);
+}
+.viewer-loading[hidden] { display: none; }
+
 #pages {
   display: flex;
   flex-wrap: wrap;

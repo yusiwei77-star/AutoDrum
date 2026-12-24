@@ -1,6 +1,7 @@
 """Tests for the `autodrum-web` server and the shared five-stage pipeline it drives."""
 from __future__ import annotations
 
+import gzip
 import http.client
 import http.server
 import json
@@ -8228,6 +8229,468 @@ def test_subprocess_text_calls_enforce_utf8_and_probe_handles_non_gbk_metadata(
     dur = server_mod._probe_audio_duration(dummy_m4a, max_probe_seconds=420.0)
     assert dur == pytest.approx(205.5)
     assert len(seen_calls) == 1
+
+
+def test_revise_loading_speed_gzip_cache_prewarm_and_progressive_client(
+    serve: Callable[..., tuple[App, int]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scorecraft.render as render_mod
+    from scorecraft import RenderReport
+
+    prewarm_done = threading.Event()
+    render_calls = 0
+
+    def fake_svg_render(
+        xml_path: Path, out_dir: Path, *, formats: Any = (), **_kwargs: Any
+    ) -> RenderReport:
+        nonlocal render_calls
+        render_calls += 1
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stem = xml_path.stem
+        outputs: dict[str, str] = {}
+        pages: dict[str, tuple[str, ...]] = {}
+        if 'svg' in formats:
+            svg1 = out_dir / f'{stem}-1.svg'
+            svg1.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg">'
+                + ('<!-- drum-score -->' * 120)
+                + '</svg>',
+                encoding='utf-8',
+            )
+            mpos = out_dir / f'{stem}.mpos'
+            mpos.write_text(
+                '<score><elements>'
+                '<element id="0" x="13000" y="25000" sx="30000" sy="3600" page="0"/>'
+                '</elements><events><event elid="0" position="0"/></events></score>',
+                encoding='utf-8',
+            )
+            spos = out_dir / f'{stem}.spos'
+            spos.write_text(
+                '<score><elements>'
+                '<element id="0" x="18000" y="25000" sx="0" sy="3600" page="0"/>'
+                '</elements><events><event elid="0" position="0"/></events></score>',
+                encoding='utf-8',
+            )
+            outputs['mpos'] = str(mpos)
+            outputs['spos'] = str(spos)
+            pages['svg'] = (str(svg1),)
+        prewarm_done.set()
+        return RenderReport(available=True, outputs=outputs, pages=pages)
+
+    monkeypatch.setattr(render_mod, 'render_with_musescore', fake_svg_render)
+
+    app, port = serve(
+        FakePipeline,
+        hosted=True,
+        max_upload_bytes=1024 * 1024,
+        max_duration_seconds=None,
+    )
+    wait_for(port, lambda s: s['warmup']['state'] == 'ready')
+    sid, _tok, _, _ = _open_hosted_session(port)
+
+    # 1. Versioned static asset sends immutable Cache-Control and gzip when accepted
+    js_ver = server_mod._static_asset_version('revise.js')
+    conn_js = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn_js.request('GET', f'/revise.js?v={js_ver}', headers={'Accept-Encoding': 'gzip'})
+    resp_js = conn_js.getresponse()
+    body_js = resp_js.read()
+    conn_js.close()
+    assert resp_js.status == 200
+    assert resp_js.getheader('Content-Encoding') == 'gzip'
+    assert 'Accept-Encoding' in resp_js.getheader('Vary', '')
+    assert resp_js.getheader('Cache-Control') == 'public, max-age=31536000, immutable'
+    assert gzip.decompress(body_js) == (server_mod.STATIC_DIR / 'revise.js').read_bytes()
+
+    # Unversioned or stale static asset keeps no-store
+    conn_plain = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn_plain.request('GET', '/revise.js')
+    resp_plain = conn_plain.getresponse()
+    body_plain = resp_plain.read()
+    conn_plain.close()
+    assert resp_plain.status == 200
+    assert resp_plain.getheader('Content-Encoding') is None
+    assert resp_plain.getheader('Cache-Control') == 'no-store'
+    assert body_plain == (server_mod.STATIC_DIR / 'revise.js').read_bytes()
+
+    # 2. Dummy '{}' raw_prediction.json skips prewarm; real prediction triggers it once
+    dummy_id = 'dummy_job'
+    dummy_dir = tmp_path / 'dummy_rev'
+    dummy_dir.mkdir(parents=True, exist_ok=True)
+    (dummy_dir / 'raw_prediction.json').write_text('{}', encoding='utf-8')
+    with app._lock:
+        app.jobs[dummy_id] = server_mod.Job(
+            id=dummy_id,
+            name='dummy',
+            filename='dummy.mp3',
+            upload=None,
+            kind='song',
+            purposes=('read',),
+            out_dir=tmp_path,
+            title='Dummy',
+            byline=None,
+            status='done',
+            owner_sid=sid,
+            cache_dir=dummy_dir,
+        )
+        app.jobs[dummy_id].revision['revisable'] = True
+
+    conn_d = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn_d.request('GET', f'/revise/{dummy_id}?sid={quote(sid)}')
+    conn_d.getresponse().read()
+    conn_d.close()
+    time.sleep(0.08)
+    assert render_calls == 0
+
+    real_id = 'fast_job'
+    real_dir = tmp_path / 'real_rev'
+    real_dir.mkdir(parents=True, exist_ok=True)
+    raw_doc = {
+        'title': 'Fast Revise Song',
+        'bpm': 120.0,
+        'meter': [4, 4],
+        'revision_meta': {
+            'title': 'Fast Revise Song',
+            'byline': '',
+            'kind': 'song',
+            'bpm': 120.0,
+            'numerator': 4,
+            'denominator': 4,
+            'duration_seconds': 8.0,
+            'auto_system_breaks': [],
+        },
+        'quantized': {
+            'score_bars': [
+                {
+                    'bar_index': 0,
+                    'start_tick': 0,
+                    'duration_ticks': 1920,
+                    'numerator': 4,
+                    'denominator': 4,
+                    'start_seconds': 0.0,
+                    'end_seconds': 2.0,
+                    'events': [{'bar_tick': 0, 'label': 'kick'}],
+                }
+            ]
+        },
+    }
+    (real_dir / 'raw_prediction.json').write_text(json.dumps(raw_doc), encoding='utf-8')
+    with app._lock:
+        app.jobs[real_id] = server_mod.Job(
+            id=real_id,
+            name='fast',
+            filename='fast.mp3',
+            upload=None,
+            kind='song',
+            purposes=('read',),
+            out_dir=tmp_path,
+            title='Fast Revise Song',
+            byline=None,
+            status='done',
+            owner_sid=sid,
+            cache_dir=real_dir,
+        )
+        app.jobs[real_id].revision['revisable'] = True
+
+    conn_p = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn_p.request(
+        'GET', f'/revise/{real_id}?sid={quote(sid)}', headers={'Accept-Encoding': 'gzip'}
+    )
+    resp_p = conn_p.getresponse()
+    body_p = resp_p.read()
+    conn_p.close()
+    assert resp_p.status == 200
+    assert resp_p.getheader('Content-Encoding') == 'gzip'
+    html_p = gzip.decompress(body_p).decode('utf-8')
+    assert 'id="viewer-loading"' in html_p
+    assert 'id="audio-mix" preload="none"' in html_p
+    assert 'id="audio-drums" preload="none"' in html_p
+    assert prewarm_done.wait(timeout=3.0)
+    # Give worker thread a moment to finish writing cache after render_with_musescore returns
+    deadline = time.time() + 2.0
+    while not (real_dir / 'preview' / 'current.txt').is_file() and time.time() < deadline:
+        time.sleep(0.02)
+    assert (real_dir / 'preview' / 'current.txt').is_file()
+    assert render_calls == 1
+
+    # 3. /api/revise/<id> hits cached preview (render_calls stays 1) and gzips JSON
+    conn_api = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn_api.request(
+        'GET', f'/api/revise/{real_id}?sid={quote(sid)}', headers={'Accept-Encoding': 'gzip'}
+    )
+    resp_api = conn_api.getresponse()
+    body_api = resp_api.read()
+    conn_api.close()
+    assert resp_api.status == 200
+    assert resp_api.getheader('Content-Encoding') == 'gzip'
+    rev_state = json.loads(gzip.decompress(body_api).decode('utf-8'))
+    assert render_calls == 1
+    svg_ver = rev_state['render']['version']
+
+    # Second GET /revise/<id> sees preview/current.txt and does not re-prewarm
+    conn_p2 = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn_p2.request('GET', f'/revise/{real_id}?sid={quote(sid)}')
+    conn_p2.getresponse().read()
+    conn_p2.close()
+    time.sleep(0.08)
+    assert render_calls == 1
+
+    # 4. /api/revise/<id>/page/1.svg?v=<ver> gzips SVG and keeps private max-age=3600
+    conn_svg = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn_svg.request(
+        'GET',
+        f'/api/revise/{real_id}/page/1.svg?v={quote(svg_ver)}&sid={quote(sid)}',
+        headers={'Accept-Encoding': 'gzip'},
+    )
+    resp_svg = conn_svg.getresponse()
+    body_svg = resp_svg.read()
+    conn_svg.close()
+    assert resp_svg.status == 200
+    assert resp_svg.getheader('Content-Encoding') == 'gzip'
+    assert 'Accept-Encoding' in resp_svg.getheader('Vary', '')
+    assert resp_svg.getheader('Cache-Control') == 'private, max-age=3600'
+    assert b'<svg ' in gzip.decompress(body_svg)
+
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node executable not available')
+
+    # 5. revise.js skips hosted /batch, renders without waiting for Image(), upgrades audio lazily
+    client_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const errorsSrc = fs.readFileSync(process.argv[1], 'utf8');
+const reviseSrc = fs.readFileSync(process.argv[2], 'utf8');
+const fetchedUrls = [];
+const preloadedUrls = [];
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (...xs) => xs.forEach((x) => set.add(x)),
+    remove: (...xs) => xs.forEach((x) => set.delete(x)),
+    toggle: (x, f) => (
+      f === undefined ? !set.delete(x) && !!set.add(x) : (f ? set.add(x) : set.delete(x))
+    ),
+    contains: (x) => set.has(x),
+  };
+}
+function makeEl(tag = '') {
+  const listeners = new Map();
+  const el = {
+    tagName: String(tag).toUpperCase(),
+    id: '',
+    children: [],
+    parentElement: null,
+    hidden: false,
+    disabled: false,
+    checked: false,
+    value: '',
+    textContent: '',
+    src: '',
+    href: '',
+    alt: '',
+    draggable: true,
+    decoding: '',
+    fetchPriority: '',
+    preload: 'none',
+    readyState: 0,
+    networkState: 0,
+    currentTime: 0,
+    duration: 30,
+    playbackRate: 1,
+    paused: true,
+    ended: false,
+    loadCalls: 0,
+    playCalls: 0,
+    scrollTop: 0,
+    scrollLeft: 0,
+    clientWidth: 960,
+    clientHeight: 800,
+    style: { setProperty() {} },
+    dataset: {},
+    classList: makeClassList(),
+    setAttribute() {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+    addEventListener(type, fn, opts) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push({ fn, once: Boolean(opts && opts.once) });
+    },
+    removeEventListener(type, fn) {
+      if (!listeners.has(type)) return;
+      listeners.set(type, listeners.get(type).filter((x) => x.fn !== fn));
+    },
+    dispatchEvent(type) {
+      const list = [...(listeners.get(type) || [])];
+      for (const entry of list) {
+        if (entry.once) el.removeEventListener(type, entry.fn);
+        entry.fn({ target: el });
+      }
+    },
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n && typeof n === 'object') {
+          n.parentElement = el;
+          el.children.push(n);
+        }
+      }
+    },
+    appendChild(n) { el.append(n); return n; },
+    replaceChildren(...nodes) { el.children = []; el.append(...nodes); },
+    load() { el.loadCalls += 1; },
+    play: async () => { el.playCalls += 1; el.paused = false; },
+    pause() { el.paused = true; },
+    querySelectorAll: () => [],
+  };
+  return el;
+}
+
+const byId = new Map();
+const getEl = (id) => {
+  if (!byId.has(id)) {
+    const el = makeEl(id);
+    el.id = id;
+    byId.set(id, el);
+  }
+  return byId.get(id);
+};
+getEl('export-modal').hidden = true;
+getEl('guide-modal').hidden = true;
+getEl('viewer-loading').hidden = true;
+getEl('pages').parentElement = getEl('viewer');
+
+const fakeDoc = {
+  documentElement: { dataset: {}, style: { setProperty() {} }, clientHeight: 800 },
+  body: { classList: makeClassList() },
+  title: '',
+  activeElement: null,
+  getElementById: getEl,
+  createElement: (t) => makeEl(t),
+  createElementNS: (_ns, t) => makeEl(t),
+  querySelector: (sel) => {
+    if (sel === 'meta[name=token]') return { content: 'tok' };
+    if (sel === 'meta[name=session]') return { content: 'sess' };
+    if (sel === 'meta[name=job-id]') return { content: 'job1' };
+    return null;
+  },
+  querySelectorAll: () => [],
+  addEventListener() {},
+};
+
+const revPayload = {
+  title: 'Fast Demo', original_title: 'Fast Demo', byline: '', original_byline: '',
+  name: 'fast_demo', duration_seconds: 30, system_breaks: null, auto_system_breaks: [],
+  audio: { mix: true, drums: true }, video: { available: false, can_fetch: false },
+  kit: [{ id: 'kick', label_zh: '底鼓', label_en: 'Kick', key: '0' }],
+  mutex_groups: [],
+  original_bars: [{
+    bar_index: 0, bar_number: 1, duration_ticks: 1920,
+    start_seconds: 0, end_seconds: 2, subdivision: 16, events: [],
+  }],
+  bars: [{
+    bar_index: 0, bar_number: 1, duration_ticks: 1920,
+    start_seconds: 0, end_seconds: 2, subdivision: 16, events: [],
+  }],
+  render: {
+    version: 'v1',
+    layout: {
+      pages: [
+        { page: 1, width: 1000, height: 1414, file: 'p-1.svg' },
+        { page: 2, width: 1000, height: 1414, file: 'p-2.svg' },
+      ],
+      measures: [],
+      rows: [],
+    },
+  },
+  out_dir: '', hosted: true, purposes: ['read'],
+};
+
+const ctx = vm.createContext({
+  console, Math, JSON, Set, Map, Array, Object, Number, String, Boolean, Promise, Error,
+  URLSearchParams,
+  document: fakeDoc,
+  navigator: { platform: 'MacIntel', language: 'zh-CN' },
+  localStorage: { getItem: () => null, setItem() {} },
+  location: { pathname: '/revise/job1', search: '', hash: '' },
+  history: { replaceState() {} },
+  // Image never fires onload: init() must NOT block on preloadRender!
+  Image: class { set src(v) { preloadedUrls.push(v); } },
+  fetch: async (url) => {
+    fetchedUrls.push(String(url));
+    return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(revPayload)) };
+  },
+  innerWidth: 1280,
+  innerHeight: 800,
+  scrollY: 0,
+  pageYOffset: 0,
+  addEventListener() {},
+  scrollTo() {},
+  setTimeout: () => 1,
+  clearTimeout() {},
+  requestAnimationFrame: () => 1,
+  cancelAnimationFrame() {},
+  matchMedia: null,
+  TextDecoder,
+});
+ctx.window = ctx;
+ctx.globalThis = ctx;
+
+vm.runInContext(errorsSrc, ctx);
+vm.runInContext(`${reviseSrc}\n;globalThis.__playAt = (s) => playAt(s);`, ctx);
+
+(async () => {
+  await new Promise((r) => setImmediate(r));
+  assert.ok(!fetchedUrls.some((u) => u.includes('/api/revise/batch')), fetchedUrls);
+  assert.strictEqual(preloadedUrls.length, 0);
+  assert.strictEqual(getEl('viewer-loading').hidden, true);
+  assert.strictEqual(getEl('pages').children.length, 2);
+
+  const img1 = getEl('pages').children[0].children[0];
+  const img2 = getEl('pages').children[1].children[0];
+  assert.strictEqual(img1.fetchPriority, 'high');
+  assert.strictEqual(img1.decoding, 'async');
+  assert.strictEqual(img2.decoding, 'async');
+  assert.notStrictEqual(img2.fetchPriority, 'high');
+
+  const mix = getEl('audio-mix');
+  assert.strictEqual(mix.preload, 'none');
+  assert.strictEqual(mix.loadCalls, 0);
+
+  // Page 1 SVG load upgrades active track preload from none -> metadata
+  img1.dispatchEvent('load');
+  assert.strictEqual(mix.preload, 'metadata');
+  assert.strictEqual(mix.loadCalls, 1);
+
+  // playAt on unloaded preload="none" audio calls load(), awaits metadata, seeks, plays
+  mix.preload = 'none';
+  mix.readyState = 0;
+  mix.loadCalls = 0;
+  const playPromise = ctx.__playAt(12.5);
+  assert.strictEqual(mix.preload, 'auto');
+  assert.strictEqual(mix.loadCalls, 1);
+  mix.readyState = 1;
+  mix.dispatchEvent('loadedmetadata');
+  await playPromise;
+  assert.strictEqual(mix.currentTime, 12.5);
+  assert.strictEqual(mix.playCalls, 1);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    subprocess.run(
+        [
+            node,
+            '-e',
+            client_js,
+            str(server_mod.STATIC_DIR / 'errors.js'),
+            str(server_mod.STATIC_DIR / 'revise.js'),
+        ],
+        check=True,
+    )
 
 
 

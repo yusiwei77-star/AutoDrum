@@ -106,6 +106,7 @@
 </div>
 
 <div id="viewer">
+  <div id="viewer-loading" class="viewer-loading" aria-live="polite" hidden></div>
   <div id="pages"></div>
   <div id="marquee-box" hidden></div>
 </div>
@@ -244,8 +245,8 @@
   </div>
 </div>
 
-<audio id="audio-mix" preload="auto"></audio>
-<audio id="audio-drums" preload="auto"></audio>
+<audio id="audio-mix" preload="none"></audio>
+<audio id="audio-drums" preload="none"></audio>
 <script src="/errors.js"></script>
 <script src="/revise.js"></script>
 </body>

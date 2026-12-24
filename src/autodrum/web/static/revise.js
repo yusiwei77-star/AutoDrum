@@ -189,6 +189,7 @@ const TEXT = {
     reload: '页面已过期，请刷新',
     modalDownload: '下载结果',
     modalDownloadZip: '打包下载全部 (.zip)',
+    loadingScore: '正在加载乐谱…',
   },
   en: {
     brand: 'AutoDrum',
@@ -319,6 +320,7 @@ const TEXT = {
     reload: 'Session expired; reload the page',
     modalDownload: 'Download',
     modalDownloadZip: 'Download all (.zip)',
+    loadingScore: 'Loading score…',
   },
 };
 
@@ -788,9 +790,27 @@ async function playAt(secondsTarget) {
   configureAudioElement(audio);
   if (audio.readyState >= 1) audio.currentTime = clamped;
   else {
+    const needsLoad = audio.preload === 'none' || audio.networkState === 0 || audio.networkState === 3;
+    if (audio.preload === 'none') audio.preload = 'auto';
     await new Promise((resolve) => {
-      const onMeta = () => { audio.currentTime = clamped; resolve(); };
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (typeof audio.removeEventListener === 'function') {
+          audio.removeEventListener('loadedmetadata', onMeta);
+          audio.removeEventListener('error', onErr);
+        }
+        resolve();
+      };
+      const onMeta = () => {
+        audio.currentTime = clamped;
+        finish();
+      };
+      const onErr = () => finish();
       audio.addEventListener('loadedmetadata', onMeta, { once: true });
+      audio.addEventListener('error', onErr, { once: true });
+      if (needsLoad && typeof audio.load === 'function') audio.load();
     });
   }
   try {
@@ -808,6 +828,7 @@ function togglePlay() {
   if (!audio.src) return;
   if (audio.paused) {
     configureAudioElement(audio);
+    if (audio.preload === 'none') audio.preload = 'auto';
     if (pendingSeekSec !== null && audio.readyState >= 1) {
       audio.currentTime = pendingSeekSec;
       pendingSeekSec = null;
@@ -840,6 +861,10 @@ function switchTrack(nextTrack) {
     pendingSeekSec = null;
   } else {
     pendingSeekSec = curTime;
+    if (next.preload === 'none') {
+      next.preload = wasPlaying ? 'auto' : 'metadata';
+      if (!wasPlaying && typeof next.load === 'function') next.load();
+    }
   }
   if (wasPlaying) next.play().catch(() => {});
   renderControls();
@@ -1570,6 +1595,8 @@ function appendHeaderInputs(overlay, p, header) {
 }
 
 function renderAllPages() {
+  const loader = $('viewer-loading');
+  if (loader) loader.hidden = true;
   const layout = rev?.render?.layout;
   const ver = rev?.render?.version || '';
   if (!layout?.pages?.length) return;
@@ -1590,7 +1617,7 @@ function renderAllPages() {
   activePlayhead = { pageNum: -1, line: null };
   lastFollowedSystemKey = null;
 
-  for (const p of layout.pages) {
+  for (const [pageIdx, p] of layout.pages.entries()) {
     const sheet = document.createElement('div');
     sheet.className = 'sheet';
     sheet.style.height = `calc(840px * ${(p.height / p.width).toFixed(6)} * var(--zoom))`;
@@ -1598,6 +1625,21 @@ function renderAllPages() {
     const img = document.createElement('img');
     img.className = 'sheet-img';
     img.alt = `Page ${p.page}`;
+    img.decoding = 'async';
+    if (pageIdx === 0) {
+      img.fetchPriority = 'high';
+      if (typeof img.addEventListener === 'function') {
+        const warmAudio = () => {
+          const a = activeAudio();
+          if (a && a.src && a.preload === 'none' && a.readyState < 1 && a.paused) {
+            a.preload = 'metadata';
+            if (typeof a.load === 'function') a.load();
+          }
+        };
+        img.addEventListener('load', warmAudio, { once: true });
+        img.addEventListener('error', warmAudio, { once: true });
+      }
+    }
     img.src = pageSvgUrl(p.page, ver);
     img.draggable = false;
 
@@ -2698,6 +2740,8 @@ function toggleAutoFollow() {
 }
 
 function renderControls() {
+  const loader = $('viewer-loading');
+  if (loader && !loader.hidden) loader.textContent = t('loadingScore');
   if (!rev) return;
   $('song-title').textContent = rev.title || rev.name || '';
   document.title = `${rev.title || rev.name || 'Revise'} · AutoDrum`;
@@ -3760,10 +3804,15 @@ async function init() {
   applyTheme(themePref);
   bindEvents();
   resetZoomToDefault();
+  const loader = $('viewer-loading');
+  if (loader) {
+    loader.textContent = t('loadingScore');
+    loader.hidden = false;
+  }
   try {
     const [revData, batchData] = await Promise.all([
       api('GET', `/api/revise/${encodeURIComponent(JOB_ID)}`, undefined, {}, { context: 'load' }),
-      api('GET', '/api/revise/batch').catch(() => null),
+      SESSION ? Promise.resolve(null) : api('GET', '/api/revise/batch').catch(() => null),
     ]);
     rev = revData;
     batchState = batchData;
@@ -3784,12 +3833,12 @@ async function init() {
       $('audio-drums').src = withSessionQuery(`/api/revise/${encodeURIComponent(JOB_ID)}/audio/drums`);
       if (!rev.audio.mix) activeTrack = 'drums';
     }
-    await preloadRender(rev.render);
     renderControls();
     renderBatchBar();
     rebuildDrumStripButtons();
     if (!userAdjustedZoom) setZoom(defaultPageZoom(), { user: false });
     renderAllPages();
+    if (loader) loader.hidden = true;
     if (rev.bars?.length) {
       const m0 = measureByBar[0];
       selected = {
@@ -3802,6 +3851,7 @@ async function init() {
     updatePlayhead();
     renderDrumStrip();
   } catch (err) {
+    if (loader) loader.hidden = true;
     setNotice(formatUserError(err, { context: 'load' }), { isError: true });
   }
 }
