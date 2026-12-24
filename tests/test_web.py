@@ -9113,6 +9113,154 @@ vm.runInContext(
     )
 
 
+def test_donate_thanks_triggers_after_five_seconds_including_background_time() -> None:
+    html_src = (server_mod.STATIC_DIR / 'index.html').read_text(encoding='utf-8')
+    for token in (
+        'id="donate-thanks"',
+        'id="donate-thanks-title"',
+        'id="donate-thanks-date"',
+        'id="donate-thanks-body"',
+        'id="donate-thanks-close"',
+    ):
+        assert token in html_src
+
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node executable not available')
+
+    donate_vm_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const appSrc = fs.readFileSync(process.argv[1], 'utf8');
+const textMatch = appSrc.match(/const TEXT = \{[\s\S]*?\n\};\n/);
+const donateMatch = appSrc.match(
+  /function donateKeys\(\)[\s\S]*?function closeDonateModal\(\) \{[\s\S]*?\n\}/,
+);
+assert.ok(textMatch && donateMatch);
+
+function makeStorage(seed = {}) {
+  const map = new Map(Object.entries(seed));
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => { map.set(k, String(v)); },
+    removeItem: (k) => { map.delete(k); },
+    _map: map,
+  };
+}
+
+function makeInstance({ nowMs, seedSession = {}, seedLocal = {} }) {
+  let curNow = nowMs;
+  const RealDate = Date;
+  class FakeDate extends RealDate {
+    constructor(...args) {
+      super(args.length ? args[0] : curNow, ...args.slice(1));
+    }
+    static now() { return curNow; }
+  }
+  const byId = new Map();
+  const makeEl = (id = '') => ({
+    id, hidden: id === 'donate-modal' || id === 'donate-thanks',
+    textContent: '', attrs: {}, children: [], focus() {},
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    replaceChildren(...xs) { this.children = xs; },
+  });
+  const getEl = (id) => (byId.has(id) ? byId.get(id) : byId.set(id, makeEl(id)).get(id));
+  const sessStore = makeStorage(seedSession);
+  const localStore = makeStorage(seedLocal);
+
+  const ctx = vm.createContext({
+    console, Math, JSON, Set, Map, Array, Object, Number, String, Boolean, Date: FakeDate,
+    ON_MAC: true,
+    encodeURIComponent,
+    document: { getElementById: getEl },
+    sessionStorage: sessStore,
+    localStorage: localStore,
+    lang: 'zh',
+    state: { hosted: true, donate: ['wechat', 'alipay'] },
+    $: getEl,
+    el: (tag, attrs = {}, ...children) => ({ tag, attrs, children }),
+    store: {
+      get: (k) => localStore.getItem(k),
+      set: (k, v) => localStore.setItem(k, v),
+    },
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  const code = `${textMatch[0]}\nconst t = (k, ...a) => (`
+    + 'typeof TEXT[lang][k] === "function" ? TEXT[lang][k](...a) : TEXT[lang][k]);\n'
+    + `${donateMatch[0]}\n`
+    + ';globalThis.__advance = (ms) => { curNow += ms; };'
+    + 'globalThis.__setLang = (l) => { lang = l; renderDonate(); };';
+  vm.runInContext(
+    code.replace('globalThis.__advance = (ms) => { curNow += ms; };', ''),
+    ctx,
+  );
+  return {
+    ctx,
+    getEl,
+    sessStore,
+    localStore,
+    advance: (ms) => { curNow += ms; },
+  };
+}
+
+const baseNow = new Date(2026, 11, 24, 18, 0, 0).getTime();
+
+// 1. Short glance (<5s) does not show thank-you card
+const inst = makeInstance({ nowMs: baseNow });
+inst.ctx.renderDonate();
+inst.ctx.openDonateModal();
+assert.strictEqual(inst.getEl('donate-modal').hidden, false);
+assert.strictEqual(inst.sessStore.getItem('autodrum_donate_opened_at'), String(baseNow));
+inst.advance(2000);
+inst.ctx.closeDonateModal();
+assert.strictEqual(inst.getEl('donate-modal').hidden, true);
+assert.strictEqual(inst.getEl('donate-thanks').hidden, true);
+assert.strictEqual(inst.sessStore.getItem('autodrum_donate_opened_at'), null);
+
+// 2. Keeping modal open >=5s (including background payment time) shows thank-you card on close
+inst.ctx.openDonateModal();
+inst.advance(6500);
+inst.ctx.closeDonateModal();
+assert.strictEqual(inst.getEl('donate-thanks').hidden, false);
+assert.ok(inst.getEl('donate-thanks-title').textContent.includes('谢谢'));
+assert.strictEqual(inst.getEl('donate-thanks-date').textContent, '12月24日');
+assert.ok(inst.getEl('donate-thanks-body').textContent.length > 0);
+assert.strictEqual(inst.localStore.getItem('autodrum_donate_thanked_day'), '2026-12-24');
+
+// Language toggle refreshes visible thank-you copy cleanly
+inst.ctx.__setLang('en');
+assert.strictEqual(inst.getEl('donate-thanks').hidden, false);
+assert.ok(inst.getEl('donate-thanks-title').textContent.includes('Thank you'));
+assert.strictEqual(inst.getEl('donate-thanks-date').textContent, 'Dec 24');
+
+// Dismiss hides card, and reopening >=5s the same day does not pop up again
+inst.ctx.hideDonateThanks();
+assert.strictEqual(inst.getEl('donate-thanks').hidden, true);
+inst.ctx.openDonateModal();
+inst.advance(10000);
+inst.ctx.closeDonateModal();
+assert.strictEqual(inst.getEl('donate-thanks').hidden, true);
+
+// 3. Reloaded background tab recovers from sessionStorage opened_at >= 5s
+const instReload = makeInstance({
+  nowMs: baseNow + 24 * 3600 * 1000,
+  seedSession: { autodrum_donate_opened_at: String(baseNow + 24 * 3600 * 1000 - 8000) },
+});
+instReload.ctx.renderDonate();
+assert.strictEqual(instReload.getEl('donate-thanks').hidden, false);
+assert.strictEqual(instReload.getEl('donate-thanks-date').textContent, '12月25日');
+assert.strictEqual(instReload.sessStore.getItem('autodrum_donate_opened_at'), null);
+assert.strictEqual(instReload.localStore.getItem('autodrum_donate_thanked_day'), '2026-12-25');
+"""
+    subprocess.run(
+        [node, '-e', donate_vm_js, str(server_mod.STATIC_DIR / 'app.js')],
+        check=True,
+    )
+
+
 
 
 

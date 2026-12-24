@@ -117,6 +117,9 @@ const TEXT = {
     donateDesc: '本地版免费开源；如果帮到了你，欢迎随缘打赏支持云端 GPU 与带宽费用。',
     donateClose: '关闭',
     donateLabels: { wechat: '微信支付', alipay: '支付宝' },
+    donateThanksTitle: '谢谢你的心意 ☕',
+    donateThanksBody: '感谢支持 AutoDrum 在线算力，愿你今天练鼓顺手、拍子稳稳当当。',
+    donateThanksDate: (m, d) => `${m}月${d}日`,
   },
   en: {
     drop: 'Drop songs or folders here', dropHosted: 'Drop song files here',
@@ -202,6 +205,11 @@ const TEXT = {
     donateDesc: 'AutoDrum is free and open-source locally; tips help cover hosted GPU & bandwidth.',
     donateClose: 'Close',
     donateLabels: { wechat: 'WeChat Pay', alipay: 'Alipay' },
+    donateThanksTitle: 'Thank you for the coffee ☕',
+    donateThanksBody: 'Thanks for supporting AutoDrum’s hosted GPU—wishing you crisp grooves and steady time today.',
+    donateThanksDate: (m, d) => (
+      `${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][m - 1]} ${d}`
+    ),
   },
 };
 
@@ -820,6 +828,109 @@ function renderDonateGrid() {
   );
 }
 
+const DONATE_THANKS_MIN_MS = 5000;
+const DONATE_THANKS_MAX_RELOAD_MS = 30 * 60 * 1000;
+const DONATE_OPEN_AT_KEY = 'autodrum_donate_opened_at';
+const DONATE_THANKED_DAY_KEY = 'autodrum_donate_thanked_day';
+// Future hook: map 'MM-DD' -> { zh: { title, body }, en: { title, body } }.
+const DONATE_DAILY_TEMPLATES = {};
+let donateOpenedAt = null;
+let donateThanksDateObj = null;
+
+function localDateKey(d = new Date()) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function localMonthDayKey(d = new Date()) {
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${m}-${day}`;
+}
+
+function readDonateOpenedAt() {
+  if (typeof sessionStorage === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(DONATE_OPEN_AT_KEY);
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeDonateOpenedAt(ts) {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.setItem(DONATE_OPEN_AT_KEY, String(ts));
+  } catch {
+    /* private mode or storage full */
+  }
+}
+
+function clearDonateOpenedAt() {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.removeItem(DONATE_OPEN_AT_KEY);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+function getDonateThanksCopy(d = new Date()) {
+  const tpl = DONATE_DAILY_TEMPLATES[localMonthDayKey(d)]?.[lang];
+  return {
+    title: tpl?.title || t('donateThanksTitle'),
+    body: tpl?.body || t('donateThanksBody'),
+    dateText: t('donateThanksDate', d.getMonth() + 1, d.getDate()),
+  };
+}
+
+function hideDonateThanks() {
+  const card = $('donate-thanks');
+  if (card) card.hidden = true;
+}
+
+function renderDonateThanks() {
+  const card = $('donate-thanks');
+  if (!card) return;
+  if (!donateKeys().length) {
+    card.hidden = true;
+    return;
+  }
+  const d = donateThanksDateObj || new Date();
+  const copy = getDonateThanksCopy(d);
+  const titleEl = $('donate-thanks-title');
+  const dateEl = $('donate-thanks-date');
+  const bodyEl = $('donate-thanks-body');
+  const closeEl = $('donate-thanks-close');
+  if (titleEl) titleEl.textContent = copy.title;
+  if (dateEl) dateEl.textContent = copy.dateText;
+  if (bodyEl) bodyEl.textContent = copy.body;
+  if (closeEl) closeEl.setAttribute('aria-label', t('donateClose'));
+}
+
+function showDonateThanks(d = new Date()) {
+  const card = $('donate-thanks');
+  if (!card) return;
+  donateThanksDateObj = d;
+  renderDonateThanks();
+  card.hidden = false;
+}
+
+function maybeShowDonateThanks(openedAt) {
+  if (!openedAt || !donateKeys().length) return;
+  const elapsed = Date.now() - openedAt;
+  if (elapsed < DONATE_THANKS_MIN_MS) return;
+  const today = localDateKey();
+  if (store.get(DONATE_THANKED_DAY_KEY) === today) return;
+  store.set(DONATE_THANKED_DAY_KEY, today);
+  showDonateThanks(new Date());
+}
+
 function renderDonate() {
   const footer = $('donate-footer');
   const modal = $('donate-modal');
@@ -830,14 +941,29 @@ function renderDonate() {
   if (closeBtn) closeBtn.setAttribute('aria-label', t('donateClose'));
   if (!keys.length) {
     modal.hidden = true;
+    hideDonateThanks();
     return;
   }
   if (!modal.hidden) renderDonateGrid();
+  if (modal.hidden && donateOpenedAt === null) {
+    const savedAt = readDonateOpenedAt();
+    if (savedAt !== null) {
+      clearDonateOpenedAt();
+      const elapsed = Date.now() - savedAt;
+      if (elapsed >= DONATE_THANKS_MIN_MS && elapsed <= DONATE_THANKS_MAX_RELOAD_MS) {
+        maybeShowDonateThanks(savedAt);
+      }
+    }
+  }
+  renderDonateThanks();
 }
 
 function openDonateModal() {
   const modal = $('donate-modal');
   if (!modal || !donateKeys().length) return;
+  donateOpenedAt = Date.now();
+  writeDonateOpenedAt(donateOpenedAt);
+  hideDonateThanks();
   renderDonateGrid();
   modal.hidden = false;
   $('donate-close')?.focus();
@@ -845,7 +971,12 @@ function openDonateModal() {
 
 function closeDonateModal() {
   const modal = $('donate-modal');
-  if (modal) modal.hidden = true;
+  if (!modal || modal.hidden) return;
+  modal.hidden = true;
+  const openedAt = donateOpenedAt ?? readDonateOpenedAt();
+  donateOpenedAt = null;
+  clearDonateOpenedAt();
+  maybeShowDonateThanks(openedAt);
 }
 
 function render() {
@@ -1226,12 +1357,16 @@ $('lang').addEventListener('click', () => {
 $('theme-btn').addEventListener('click', toggleTheme);
 $('donate-btn')?.addEventListener('click', openDonateModal);
 $('donate-close')?.addEventListener('click', closeDonateModal);
+$('donate-thanks-close')?.addEventListener('click', hideDonateThanks);
 $('donate-modal')?.addEventListener('click', (event) => {
   if (event.target === $('donate-modal')) closeDonateModal();
 });
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && $('donate-modal') && !$('donate-modal').hidden) {
+  if (event.key !== 'Escape') return;
+  if ($('donate-modal') && !$('donate-modal').hidden) {
     closeDonateModal();
+  } else if ($('donate-thanks') && !$('donate-thanks').hidden) {
+    hideDonateThanks();
   }
 });
 window.addEventListener('storage', (event) => {
