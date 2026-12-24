@@ -67,6 +67,10 @@ const TEXT = {
     linksCount: (n) => `${n} 个链接`,
     sourceNames: { youtube: 'YouTube', bilibili: 'B站', direct: '直链' },
     uploading: (i, n) => `上传中 ${i}/${n}`,
+    uploadingProgress: (i, n, pct, sent, total) => (
+      n > 1 ? `上传中 ${i}/${n} · ${pct}% (${sent} / ${total})` : `上传中 ${pct}% (${sent} / ${total})`
+    ),
+    uploadingVerifying: (i, n) => (n > 1 ? `正在校验音频 ${i}/${n}…` : '正在校验音频…'),
     submitting: (i, n) => `提交中 ${i}/${n}`,
     loading: (i, n, step) => `加载模型 ${i}/${n} · ${step}`,
     ready: (device) => `就绪 · ${device}`,
@@ -154,6 +158,10 @@ const TEXT = {
     linksCount: (n) => `${n} link${n === 1 ? '' : 's'}`,
     sourceNames: { youtube: 'YouTube', bilibili: 'Bilibili', direct: 'Direct' },
     uploading: (i, n) => `Uploading ${i}/${n}`,
+    uploadingProgress: (i, n, pct, sent, total) => (
+      n > 1 ? `Uploading ${i}/${n} · ${pct}% (${sent} / ${total})` : `Uploading ${pct}% (${sent} / ${total})`
+    ),
+    uploadingVerifying: (i, n) => (n > 1 ? `Checking audio ${i}/${n}…` : 'Checking audio…'),
     submitting: (i, n) => `Submitting ${i}/${n}`,
     loading: (i, n, step) => `Loading models ${i}/${n} · ${step}`,
     ready: (device) => `Ready · ${device}`,
@@ -320,6 +328,66 @@ async function api(method, path, body, headers = {}, opts = {}) {
     }));
   }
   return data;
+}
+
+function parseJsonSafe(raw) {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function uploadFileWithProgress(path, file, headers = {}, onProgress = null) {
+  if (typeof XMLHttpRequest !== 'function') {
+    return api('POST', path, file, headers, { context: 'upload' });
+  }
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', path, true);
+    if (activeToken) xhr.setRequestHeader('X-Token', activeToken);
+    if (activeSid) xhr.setRequestHeader('X-Session', activeSid);
+    for (const [key, val] of Object.entries(headers)) xhr.setRequestHeader(key, val);
+    const totalFallback = Number(file?.size) || 0;
+    if (xhr.upload && typeof onProgress === 'function') {
+      xhr.upload.onprogress = (e) => {
+        const total = e.lengthComputable && e.total > 0 ? e.total : totalFallback;
+        const loaded = total > 0 ? Math.min(total, e.loaded || 0) : (e.loaded || 0);
+        onProgress({
+          loaded,
+          total,
+          phase: total > 0 && loaded >= total ? 'verifying' : 'uploading',
+        });
+      };
+      xhr.upload.onload = () => {
+        onProgress({ loaded: totalFallback, total: totalFallback, phase: 'verifying' });
+      };
+    }
+    xhr.onload = () => {
+      const data = parseJsonSafe(xhr.responseText);
+      if (xhr.status === 403) {
+        reject(new Error(formatUserError(data.error || t('reload'), {
+          status: xhr.status, context: 'upload',
+        })));
+        return;
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        reject(new Error(formatUserError(data.error || xhr.statusText || `HTTP ${xhr.status}`, {
+          status: xhr.status, context: 'upload',
+        })));
+        return;
+      }
+      resolve(data);
+    };
+    const fail = () => reject(new Error(formatUserError(
+      new TypeError('Failed to fetch'), { context: 'upload' },
+    )));
+    xhr.onerror = fail;
+    xhr.onabort = fail;
+    xhr.send(file);
+  });
 }
 
 // Results -------------------------------------------------------------------------------------
@@ -966,6 +1034,8 @@ function openDonateModal() {
   hideDonateThanks();
   renderDonateGrid();
   modal.hidden = false;
+  const body = $('donate-body');
+  if (body) body.scrollTop = 0;
   $('donate-close')?.focus();
 }
 
@@ -1128,6 +1198,9 @@ function probeLocalMediaDuration(file, timeoutMs = 2500) {
   ) {
     return Promise.resolve(null);
   }
+  if (/\.(wma|mkv)$/i.test(file?.name || '')) {
+    return Promise.resolve(null);
+  }
   const isVideo = VIDEO_EXT.test(file?.name || '') || /^video\//i.test(file?.type || '');
   const media = document.createElement(isVideo ? 'video' : 'audio');
   if (!media) return Promise.resolve(null);
@@ -1186,6 +1259,7 @@ function formatExceededMinutes(durationSec, maxSec) {
 async function addFiles(items) {
   const known = new Set(pending.map((item) => item.path));
   const skipped = [];
+  const candidates = [];
   let limitErr = '';
   for (const item of items) {
     const base = item.path.split('/').pop();
@@ -1199,13 +1273,18 @@ async function addFiles(items) {
       continue;
     }
     known.add(item.path);
-    if (state.hosted && state.max_duration_seconds > 0) {
-      const duration = await probeLocalMediaDuration(item.file);
-      if (duration !== null && duration > state.max_duration_seconds) {
-        const { actualMin, maxMin } = formatExceededMinutes(duration, state.max_duration_seconds);
-        limitErr = t('tooLong', actualMin, maxMin);
-        continue;
-      }
+    candidates.push({ item, base });
+  }
+  const durations = (state.hosted && state.max_duration_seconds > 0 && candidates.length)
+    ? await Promise.all(candidates.map(({ item }) => probeLocalMediaDuration(item.file)))
+    : null;
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const { item, base } = candidates[idx];
+    const duration = durations ? durations[idx] : null;
+    if (duration !== null && duration > state.max_duration_seconds) {
+      const { actualMin, maxMin } = formatExceededMinutes(duration, state.max_duration_seconds);
+      limitErr = t('tooLong', actualMin, maxMin);
+      continue;
     }
     if (pending.some((p) => p.path === item.path)) continue;
     item.type = 'file';
@@ -1396,31 +1475,94 @@ $('start').addEventListener('click', async () => {
   renderPending();
   const batch = [...pending];
   const hasFiles = batch.some((item) => item.type !== 'url');
-  try {
-    for (const [index, item] of batch.entries()) {
-      say(t(hasFiles ? 'uploading' : 'submitting', index + 1, batch.length));
-      if (item.type === 'url') {
-        await api('POST', '/api/jobs/url', JSON.stringify({
-          url: item.url,
-          kind,
-          purposes: chosen,
-          title: item.title.trim() || item.stem,
-          byline,
-          out_dir: out,
-        }), { 'Content-Type': 'application/json' }, { context: 'upload' });
-      } else {
-        await api('POST', '/api/jobs', item.file, {
-          'Content-Type': 'application/octet-stream',
-          'X-File-Name': encodeURIComponent(item.path),
-          'X-Kind': kind,
-          'X-Purposes': purposes,
-          'X-Title': encodeURIComponent(item.title.trim() || item.stem),
-          'X-Byline': encodeURIComponent(byline),
-          'X-Out-Dir': encodeURIComponent(out),
-        }, { context: 'upload' });
-      }
-      pending = pending.filter((p) => p !== item);
+  const trackers = batch.map((item) => ({
+    loaded: 0,
+    total: item.type === 'url' ? 0 : (Number(item.file?.size) || 0),
+    phase: item.type === 'url' ? 'submitting' : 'queued',
+    done: false,
+  }));
+  let completed = 0;
+  let nextIndex = 0;
+  let aborted = false;
+  let firstError = null;
+  const renderUploadProgress = () => {
+    const idxShown = Math.min(batch.length, completed + 1);
+    if (!hasFiles) {
+      say(t('submitting', idxShown, batch.length));
+      return;
     }
+    const fileTrackers = trackers.filter((_, idx) => batch[idx].type !== 'url');
+    const loadedBytes = fileTrackers.reduce((sum, tr) => sum + (tr.done ? tr.total : tr.loaded), 0);
+    const totalBytes = fileTrackers.reduce((sum, tr) => sum + tr.total, 0);
+    const activeFiles = fileTrackers.filter((tr) => !tr.done && tr.phase !== 'queued');
+    const allVerifying = (
+      (activeFiles.length > 0 && activeFiles.every((tr) => tr.phase === 'verifying')
+        && (totalBytes === 0 || loadedBytes >= totalBytes))
+      || (totalBytes > 0 && loadedBytes >= totalBytes && completed < batch.length)
+    );
+    if (allVerifying) {
+      say(t('uploadingVerifying', idxShown, batch.length));
+    } else if (totalBytes > 0) {
+      const pct = Math.min(99, Math.round((loadedBytes / totalBytes) * 100));
+      say(t('uploadingProgress', idxShown, batch.length, pct, megabytes(loadedBytes), megabytes(totalBytes)));
+    } else {
+      say(t('uploading', idxShown, batch.length));
+    }
+  };
+  try {
+    const runWorker = async () => {
+      while (!aborted) {
+        const idx = nextIndex;
+        nextIndex += 1;
+        if (idx >= batch.length) return;
+        const item = batch[idx];
+        const tr = trackers[idx];
+        try {
+          if (item.type === 'url') {
+            tr.phase = 'submitting';
+            renderUploadProgress();
+            await api('POST', '/api/jobs/url', JSON.stringify({
+              url: item.url,
+              kind,
+              purposes: chosen,
+              title: item.title.trim() || item.stem,
+              byline,
+              out_dir: out,
+            }), { 'Content-Type': 'application/json' }, { context: 'upload' });
+          } else {
+            tr.phase = 'uploading';
+            renderUploadProgress();
+            await uploadFileWithProgress('/api/jobs', item.file, {
+              'Content-Type': 'application/octet-stream',
+              'X-File-Name': encodeURIComponent(item.path),
+              'X-Kind': kind,
+              'X-Purposes': purposes,
+              'X-Title': encodeURIComponent(item.title.trim() || item.stem),
+              'X-Byline': encodeURIComponent(byline),
+              'X-Out-Dir': encodeURIComponent(out),
+            }, (ev) => {
+              tr.loaded = ev.loaded;
+              if (ev.total > 0) tr.total = ev.total;
+              tr.phase = ev.phase;
+              if (!aborted) renderUploadProgress();
+            });
+          }
+          tr.done = true;
+          tr.loaded = tr.total;
+          completed += 1;
+          pending = pending.filter((p) => p !== item);
+          renderPending();
+          if (!aborted && completed < batch.length) renderUploadProgress();
+        } catch (err) {
+          aborted = true;
+          if (!firstError) firstError = err;
+          return;
+        }
+      }
+    };
+    const concurrency = hasFiles && batch.length > 1 ? 2 : 1;
+    await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+    if (firstError) throw firstError;
     say('');
   } catch (err) {
     say(err.message, true);

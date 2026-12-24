@@ -616,16 +616,24 @@ body.is-marquee .row-bars-input { pointer-events: none; user-select: none; }
   position: fixed;
   inset: 0;
   z-index: 60;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
+  align-items: safe center;
   justify-content: center;
-  padding: 20px;
+  padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: rgba(0, 0, 0, 0.35);
 }
 .modal-backdrop[hidden] { display: none; }
 .modal-card {
+  box-sizing: border-box;
   width: 100%;
   max-width: 480px;
+  max-height: 100%;
+  max-height: min(88dvh, 100%);
+  overflow-y: auto;
   padding: 18px 20px;
   background: var(--bg);
   border: 1px solid var(--rule);
@@ -784,9 +792,10 @@ body.is-marquee .row-bars-input { pointer-events: none; user-select: none; }
 /* Guide modal */
 .guide-card {
   max-width: 580px;
-  max-height: min(82vh, 680px);
+  max-height: min(82dvh, 680px, 100%);
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 .guide-body {
   margin-top: 10px;

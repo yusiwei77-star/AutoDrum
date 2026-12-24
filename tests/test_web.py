@@ -9116,6 +9116,7 @@ vm.runInContext(
 def test_donate_thanks_triggers_after_five_seconds_including_background_time() -> None:
     html_src = (server_mod.STATIC_DIR / 'index.html').read_text(encoding='utf-8')
     for token in (
+        'id="donate-body" class="modal-body"',
         'id="donate-thanks"',
         'id="donate-thanks-title"',
         'id="donate-thanks-date"',
@@ -9123,6 +9124,16 @@ def test_donate_thanks_triggers_after_five_seconds_including_background_time() -
         'id="donate-thanks-close"',
     ):
         assert token in html_src
+
+    app_css = (server_mod.STATIC_DIR / 'app.css').read_text(encoding='utf-8')
+    assert 'max-height: 90vh;' not in app_css
+    assert 'min(88dvh, 100%)' in app_css
+    assert 'align-items: safe center;' in app_css
+    assert '#donate-modal .modal-body' in app_css and 'overflow-y: auto;' in app_css
+
+    revise_css = (server_mod.STATIC_DIR / 'revise.css').read_text(encoding='utf-8')
+    assert 'min(88dvh, 100%)' in revise_css
+    assert 'align-items: safe center;' in revise_css
 
     node = shutil.which('node')
     if node is None:
@@ -9259,6 +9270,315 @@ assert.strictEqual(instReload.localStore.getItem('autodrum_donate_thanked_day'),
         [node, '-e', donate_vm_js, str(server_mod.STATIC_DIR / 'app.js')],
         check=True,
     )
+
+
+def test_homepage_perf_zip_mixed_compression_gzip_downloads_caches_and_xhr_upload(
+    serve: Callable[..., tuple[App, int]], tmp_path: Path
+) -> None:
+    import io
+    import zipfile
+
+    donate_dir = tmp_path / 'donate_cache'
+    donate_dir.mkdir()
+    wechat_bytes = b'\xff\xd8\xffwechat-qr-bytes'
+    (donate_dir / 'wechat.jpg').write_bytes(wechat_bytes)
+
+    app, port = serve(
+        FakePipeline,
+        hosted=True,
+        donate_dir=donate_dir,
+        max_upload_bytes=10 * 1024 * 1024,
+        max_duration_seconds=None,
+    )
+    wait_for(port, lambda s: s['warmup']['state'] == 'ready')
+
+    # 1. Favicon cache policy (unversioned max-age=86400 vs versioned immutable)
+    fav_ver = server_mod._static_asset_version('favicon.svg')
+    for icon_path, expected_cc in (
+        ('/favicon.svg', 'public, max-age=86400'),
+        ('/favicon.ico', 'public, max-age=86400'),
+        (f'/favicon.svg?v={fav_ver}', 'public, max-age=31536000, immutable'),
+    ):
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+        conn.request('GET', icon_path)
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 200
+        assert resp.getheader('Cache-Control') == expected_cc
+
+    # 2. Donate QR returns Cache-Control + ETag and honors If-None-Match -> 304
+    conn_d1 = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+    conn_d1.request('GET', '/api/donate/wechat')
+    resp_d1 = conn_d1.getresponse()
+    body_d1 = resp_d1.read()
+    etag = resp_d1.getheader('ETag')
+    conn_d1.close()
+    assert resp_d1.status == 200 and body_d1 == wechat_bytes
+    assert resp_d1.getheader('Cache-Control') == 'public, max-age=86400'
+    assert etag
+
+    conn_d2 = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+    conn_d2.request('GET', '/api/donate/wechat', headers={'If-None-Match': etag})
+    resp_d2 = conn_d2.getresponse()
+    body_d2 = resp_d2.read()
+    conn_d2.close()
+    assert resp_d2.status == 304 and body_d2 == b''
+    assert resp_d2.getheader('ETag') == etag
+    assert resp_d2.getheader('Cache-Control') == 'public, max-age=86400'
+
+    # 3. Full bundle ZIP mixes STORED (pdf/png/mscz) and DEFLATED (musicxml/json),
+    # and single-file .musicxml/.json support gzip (unless Range requested) while .pdf stays raw.
+    sid, tok, _, _ = _open_hosted_session(port)
+    st_up, created = _hosted_upload(port, sid, tok, 'bundle.mp3', purposes='read,edit,dev')
+    assert st_up == 201
+    job_id = created['id']
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        _, snap = call(port, 'GET', '/api/state', headers={'X-Session': sid})
+        if snap['jobs'] and snap['jobs'][0]['status'] == 'done':
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError('job did not complete')
+
+    out_dir = app.jobs[job_id].out_dir
+    xml_bytes = ('<score-partwise>' + ('<measure/>' * 300) + '</score-partwise>').encode('utf-8')
+    json_bytes = (json.dumps({'events': [{'tick': i} for i in range(250)]})).encode('utf-8')
+    pdf_bytes = b'%PDF-1.4\n' + b'0' * 4096
+    png_bytes = b'\x89PNG\r\n\x1a\n' + b'1' * 4096
+    mscz_bytes = b'PK\x03\x04' + b'2' * 4096
+    file_specs = {
+        'bundle.pdf': pdf_bytes,
+        'bundle-1.png': png_bytes,
+        'bundle.mscz': mscz_bytes,
+        'bundle.musicxml': xml_bytes,
+        'bundle.json': json_bytes,
+    }
+    written_paths: list[str] = []
+    for fname, raw in file_specs.items():
+        fp = out_dir / fname
+        fp.write_bytes(raw)
+        written_paths.append(str(fp))
+    with app._lock:
+        app.jobs[job_id].files = written_paths
+        app.written.update(Path(p).resolve() for p in written_paths)
+
+    conn_zip = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn_zip.request('GET', f'/api/jobs/{quote(job_id)}/download?sid={quote(sid)}')
+    resp_zip = conn_zip.getresponse()
+    zip_data = resp_zip.read()
+    conn_zip.close()
+    assert resp_zip.status == 200
+    with zipfile.ZipFile(io.BytesIO(zip_data)) as zf:
+        by_name = {info.filename: info for info in zf.infolist()}
+        assert by_name['bundle.pdf'].compress_type == zipfile.ZIP_STORED
+        assert by_name['bundle-1.png'].compress_type == zipfile.ZIP_STORED
+        assert by_name['bundle.mscz'].compress_type == zipfile.ZIP_STORED
+        assert by_name['bundle.musicxml'].compress_type == zipfile.ZIP_DEFLATED
+        assert by_name['bundle.json'].compress_type == zipfile.ZIP_DEFLATED
+        for fname, raw in file_specs.items():
+            assert zf.read(fname) == raw
+
+    for fname, raw in (('bundle.musicxml', xml_bytes), ('bundle.json', json_bytes)):
+        conn_gz = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        conn_gz.request(
+            'GET',
+            f'/api/jobs/{quote(job_id)}/download?file={quote(fname)}&sid={quote(sid)}',
+            headers={'Accept-Encoding': 'gzip'},
+        )
+        resp_gz = conn_gz.getresponse()
+        body_gz = resp_gz.read()
+        conn_gz.close()
+        assert resp_gz.status == 200
+        assert resp_gz.getheader('Content-Encoding') == 'gzip'
+        assert 'Accept-Encoding' in resp_gz.getheader('Vary', '')
+        assert gzip.decompress(body_gz) == raw
+
+    # Range request on .musicxml stays uncompressed 206 Partial Content
+    conn_rng = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn_rng.request(
+        'GET',
+        f'/api/jobs/{quote(job_id)}/download?file=bundle.musicxml&sid={quote(sid)}',
+        headers={'Accept-Encoding': 'gzip', 'Range': 'bytes=0-15'},
+    )
+    resp_rng = conn_rng.getresponse()
+    body_rng = resp_rng.read()
+    conn_rng.close()
+    assert resp_rng.status == 206
+    assert resp_rng.getheader('Content-Encoding') is None
+    assert body_rng == xml_bytes[:16]
+
+    # Single .pdf stays uncompressed even with Accept-Encoding: gzip
+    conn_pdf = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    conn_pdf.request(
+        'GET',
+        f'/api/jobs/{quote(job_id)}/download?file=bundle.pdf&sid={quote(sid)}',
+        headers={'Accept-Encoding': 'gzip'},
+    )
+    resp_pdf = conn_pdf.getresponse()
+    body_pdf = resp_pdf.read()
+    conn_pdf.close()
+    assert resp_pdf.status == 200
+    assert resp_pdf.getheader('Content-Encoding') is None
+    assert body_pdf == pdf_bytes
+
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node executable not available')
+
+    # 4. app.js parallel duration precheck + .wma/.mkv skip + XHR upload progress/errors
+    vm_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const appSrc = fs.readFileSync(process.argv[1], 'utf8');
+const textMatch = appSrc.match(/const TEXT = \{[\s\S]*?\n\};/);
+const videoReMatch = appSrc.match(/const VIDEO_EXT = \/[^;]+;/);
+const audioReMatch = appSrc.match(/const EXTENSIONS = \[[\s\S]*?\];\s*const AUDIO = [^;]+;/);
+const probeMatch = appSrc.match(/function probeLocalMediaDuration[\s\S]*?^\}/m);
+const fmtMatch = appSrc.match(/function formatExceededMinutes[\s\S]*?^\}/m);
+const addMatch = appSrc.match(/async function addFiles\(items\)[\s\S]*?^\}/m);
+const parseJsonMatch = appSrc.match(/function parseJsonSafe[\s\S]*?^\}/m);
+const xhrFnMatch = appSrc.match(/function uploadFileWithProgress[\s\S]*?^\}/m);
+assert.ok(
+  textMatch && videoReMatch && audioReMatch && probeMatch
+  && fmtMatch && addMatch && parseJsonMatch && xhrFnMatch
+);
+
+let activeProbes = 0;
+let maxConcurrentProbes = 0;
+const urlToFile = new Map();
+const blobUrls = [];
+let seq = 0;
+const pending = [];
+const state = { hosted: true, max_upload_bytes: 30 * 1024 * 1024, max_duration_seconds: 420 };
+const LANG = {};
+vm.runInNewContext(`${textMatch[0]}; out.zh = TEXT.zh; out.en = TEXT.en;`, {
+  out: LANG, ON_MAC: true, navigator: { platform: 'MacIntel' },
+});
+
+class MockXHR {
+  constructor() {
+    this.headers = {};
+    this.upload = {};
+    this.status = 0;
+    this.statusText = '';
+    this.responseText = '';
+  }
+  open(method, path) { this.method = method; this.path = path; }
+  setRequestHeader(k, v) { this.headers[k] = v; }
+  send(body) { MockXHR.handler(this, body); }
+}
+
+const ctx = {
+  Promise, Set, Map, Array, Object, Number, String, Boolean, TypeError, Error, JSON, Math, RegExp,
+  setTimeout, clearTimeout,
+  pending,
+  state,
+  activeToken: 'tok_x',
+  activeSid: 'sid_x',
+  XMLHttpRequest: MockXHR,
+  t: (k, ...a) => (typeof LANG.zh[k] === 'function' ? LANG.zh[k](...a) : LANG.zh[k]),
+  megabytes: (b) => `${(b / 1e6).toFixed(1)} MB`,
+  formatUserError: (err, opts = {}) => `${opts.status || ''}:${err?.message || err}`,
+  say() {},
+  renderPending() {},
+  URL: {
+    createObjectURL: (f) => {
+      seq += 1;
+      const u = `blob:${seq}`;
+      urlToFile.set(u, f);
+      blobUrls.push(u);
+      return u;
+    },
+    revokeObjectURL() {},
+  },
+  document: {
+    createElement: () => {
+      const el = {
+        preload: '', muted: false, duration: NaN,
+        onloadedmetadata: null, ondurationchange: null, onerror: null, _src: '',
+        removeAttribute() { el._src = ''; },
+        load() {},
+      };
+      Object.defineProperty(el, 'src', {
+        get: () => el._src,
+        set: (u) => {
+          el._src = u;
+          const f = urlToFile.get(u);
+          if (!f) return;
+          activeProbes += 1;
+          maxConcurrentProbes = Math.max(maxConcurrentProbes, activeProbes);
+          setTimeout(() => {
+            activeProbes -= 1;
+            el.duration = f._dur;
+            if (el.onloadedmetadata) el.onloadedmetadata();
+          }, 25);
+        },
+      });
+      return el;
+    },
+  },
+};
+vm.runInNewContext([
+  audioReMatch[0], videoReMatch[0], probeMatch[0], fmtMatch[0],
+  addMatch[0], parseJsonMatch[0], xhrFnMatch[0],
+].join('\n'), ctx);
+
+(async () => {
+  await ctx.addFiles([
+    { path: 'a.mp3', file: { name: 'a.mp3', size: 1000, _dur: 120 } },
+    { path: 'b.mp3', file: { name: 'b.mp3', size: 1000, _dur: 120 } },
+    { path: 'c.mp3', file: { name: 'c.mp3', size: 1000, _dur: 120 } },
+    { path: 'skip.wma', file: { name: 'skip.wma', size: 1000, _dur: 120 } },
+    { path: 'skip.mkv', file: { name: 'skip.mkv', size: 1000, _dur: 120 } },
+  ]);
+  assert.strictEqual(blobUrls.length, 3);
+  assert.strictEqual(maxConcurrentProbes, 3);
+  assert.strictEqual(pending.length, 5);
+
+  const progressEvents = [];
+  MockXHR.handler = (xhr, body) => {
+    assert.strictEqual(xhr.headers['X-Token'], 'tok_x');
+    assert.strictEqual(xhr.headers['X-Session'], 'sid_x');
+    assert.strictEqual(body.size, 1000);
+    xhr.upload.onprogress({ lengthComputable: true, loaded: 500, total: 1000 });
+    xhr.upload.onprogress({ lengthComputable: true, loaded: 1000, total: 1000 });
+    xhr.upload.onload();
+    xhr.status = 201;
+    xhr.responseText = JSON.stringify({ id: 'job_xhr', name: 'a' });
+    xhr.onload();
+  };
+  const created = await ctx.uploadFileWithProgress(
+    '/api/jobs',
+    { size: 1000 },
+    { 'X-File-Name': 'a.mp3' },
+    (ev) => progressEvents.push(ev),
+  );
+  assert.strictEqual(created.id, 'job_xhr');
+  assert.deepStrictEqual(
+    progressEvents.map((e) => e.phase),
+    ['uploading', 'verifying', 'verifying'],
+  );
+  assert.strictEqual(progressEvents[0].loaded, 500);
+
+  MockXHR.handler = (xhr) => {
+    xhr.status = 403;
+    xhr.responseText = JSON.stringify({ error: 'reload the page' });
+    xhr.onload();
+  };
+  await assert.rejects(
+    ctx.uploadFileWithProgress('/api/jobs', { size: 10 }, {}),
+    /403:reload the page/,
+  );
+
+  assert.ok(LANG.zh.uploadingProgress(1, 1, 50, '5.0 MB', '10.0 MB').includes('50%'));
+  assert.strictEqual(LANG.zh.uploadingVerifying(1, 1), '正在校验音频…');
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    subprocess.run([node, '-e', vm_js, str(server_mod.STATIC_DIR / 'app.js')], check=True)
 
 
 

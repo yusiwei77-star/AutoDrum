@@ -269,16 +269,22 @@ a.plain-link:hover { text-decoration-color: currentColor; }
   position: fixed;
   inset: 0;
   z-index: 100;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
+  align-items: safe center;
   justify-content: center;
-  padding: 20px;
+  padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: rgba(0, 0, 0, .45);
 }
 .modal-card {
+  box-sizing: border-box;
   width: 100%;
   max-width: 500px;
-  max-height: 90vh;
+  max-height: 100%;
+  max-height: min(88dvh, 100%);
   overflow-y: auto;
   padding: 20px 22px 22px;
   background: var(--bg);
@@ -293,12 +299,36 @@ a.plain-link:hover { text-decoration-color: currentColor; }
   justify-content: space-between;
   gap: 12px;
 }
+#donate-modal .modal-card {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 16px 20px 18px;
+}
+#donate-modal .modal-head {
+  flex: 0 0 auto;
+  align-items: center;
+  padding-bottom: 4px;
+}
+#donate-modal .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
 .modal-close {
-  font-size: 20px;
+  flex: 0 0 auto;
+  min-width: 34px;
+  min-height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
   line-height: 1;
   text-decoration: none;
   color: var(--muted);
-  padding: 0 4px;
+  padding: 0;
 }
 .modal-close:hover { color: var(--text); }
 .modal-desc {
@@ -384,6 +414,8 @@ a.plain-link:hover { text-decoration-color: currentColor; }
 @media (max-width: 720px) {
   header, main, #donate-footer { padding: 0 16px; }
   .donate-thanks { left: 16px; right: 16px; bottom: 16px; width: auto; }
+  #donate-modal .modal-card { padding: 14px 16px 16px; }
+  .donate-qr img { max-width: 176px; }
   /* Options wrap here; a label on its own line keeps every wrapped option at the same left edge. */
   .label { width: 100%; }
   .row-subnote { padding-left: 0; }
