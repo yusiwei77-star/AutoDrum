@@ -150,6 +150,8 @@ Measured on a ~4-minute track with default settings and warmed-up models (MusicX
 
 ## Installation
 
+### First-Time Setup
+
 1. Install `uv`.
 
    On macOS / Linux, open **Terminal** and run:
