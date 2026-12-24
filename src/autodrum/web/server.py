@@ -62,6 +62,7 @@ from .revise import (
 )
 
 STATIC_DIR = Path(__file__).with_name('static')
+DONATE_DAILY_FILENAME = 'donate_daily.json'
 STATIC_TYPES = {
     '/app.css': ('app.css', 'text/css; charset=utf-8'),
     '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
@@ -82,6 +83,7 @@ _STATIC_LOCK = threading.Lock()
 _STATIC_VERSION_CACHE: dict[str, tuple[int, int, str]] = {}
 _STATIC_BYTES_CACHE: dict[str, tuple[int, int, bytes]] = {}
 _STATIC_TEXT_CACHE: dict[str, tuple[int, int, str]] = {}
+_DONATE_DAILY_CACHE: tuple[int, int, dict[str, dict[str, str]], str] | None = None
 
 
 def _read_static_bytes(filename: str) -> bytes:
@@ -395,6 +397,43 @@ def _load_donate_assets(donate_dir: Path | str | None) -> dict[str, tuple[bytes,
                 assets[key] = (data, mime, etag)
                 break
     return assets
+
+
+def _load_donate_daily() -> tuple[dict[str, dict[str, str]], str]:
+    """Return cached {MM-DD: {'zh': ..., 'en': ...}} entries and base ETag hash."""
+    global _DONATE_DAILY_CACHE
+    path = STATIC_DIR / DONATE_DAILY_FILENAME
+    try:
+        st = path.stat()
+    except OSError:
+        return {}, ''
+    with _STATIC_LOCK:
+        cached = _DONATE_DAILY_CACHE
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2], cached[3]
+    try:
+        raw_bytes = path.read_bytes()
+        parsed = json.loads(raw_bytes.decode('utf-8'))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}, ''
+    if not isinstance(parsed, dict):
+        return {}, ''
+    entries: dict[str, dict[str, str]] = {}
+    for day, item in parsed.items():
+        if not isinstance(day, str) or not isinstance(item, dict):
+            continue
+        zh = item.get('zh')
+        en = item.get('en')
+        if isinstance(zh, str) and isinstance(en, str) and zh and en:
+            entries[day] = {'zh': zh, 'en': en}
+    base_tag = hashlib.sha256(raw_bytes).hexdigest()[:12]
+    try:
+        st_after = path.stat()
+    except OSError:
+        return entries, base_tag
+    with _STATIC_LOCK:
+        _DONATE_DAILY_CACHE = (st_after.st_mtime_ns, st_after.st_size, entries, base_tag)
+    return entries, base_tag
 
 
 def _safe_log_path(raw_target: str) -> str:
@@ -2841,6 +2880,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, self.app.snapshot(sid), extra_headers=extra)
         elif path == '/api/events':
             self._events()
+        elif path == '/api/donate/daily':
+            self._serve_donate_daily()
         elif len(parts) == 3 and parts[:2] == ['api', 'donate']:
             self._serve_donate_image(parts[2])
         elif len(parts) == 4 and parts[:2] == ['api', 'jobs'] and parts[3] == 'download':
@@ -2924,20 +2965,19 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._json(HTTPStatus.NOT_FOUND, {'error': 'not found'})
 
-    def _serve_donate_image(self, key: str) -> None:
-        if not self.app.hosted:
-            self._json(HTTPStatus.NOT_FOUND, {'error': 'not found'})
-            return
-        asset = self.app._donate_assets.get(key)
-        if asset is None:
-            self._json(HTTPStatus.NOT_FOUND, {'error': 'not found'})
-            return
-        body, content_type, etag = asset
+    def _send_cached_asset(
+        self,
+        body: bytes,
+        content_type: str,
+        etag: str,
+        *,
+        cache_control: str = 'public, max-age=86400',
+    ) -> None:
         if_none_match = self.headers.get('If-None-Match', '').strip()
         if if_none_match and etag in (item.strip() for item in if_none_match.split(',')):
             try:
                 self.send_response(HTTPStatus.NOT_MODIFIED)
-                self.send_header('Cache-Control', 'public, max-age=86400')
+                self.send_header('Cache-Control', cache_control)
                 self.send_header('ETag', etag)
                 self.end_headers()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -2947,8 +2987,36 @@ class Handler(BaseHTTPRequestHandler):
             HTTPStatus.OK,
             body,
             content_type,
-            extra_headers={'Cache-Control': 'public, max-age=86400', 'ETag': etag},
+            extra_headers={'Cache-Control': cache_control, 'ETag': etag},
         )
+
+    def _serve_donate_image(self, key: str) -> None:
+        if not self.app.hosted:
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'not found'})
+            return
+        asset = self.app._donate_assets.get(key)
+        if asset is None:
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'not found'})
+            return
+        body, content_type, etag = asset
+        self._send_cached_asset(body, content_type, etag)
+
+    def _serve_donate_daily(self) -> None:
+        if not self.app.hosted or not self.app._donate_assets:
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'not found'})
+            return
+        day = self._query_param('day') or ''
+        entries, base_tag = _load_donate_daily()
+        entry = entries.get(day)
+        if entry is None:
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'not found'})
+            return
+        body = json.dumps(
+            {'day': day, 'zh': entry['zh'], 'en': entry['en']},
+            ensure_ascii=False,
+        ).encode('utf-8')
+        etag = f'"{base_tag}-{day}"'
+        self._send_cached_asset(body, 'application/json; charset=utf-8', etag)
 
     def _serve_job_download(self, job_id: str, *, head_only: bool = False) -> None:
         self.app.prune_expired_jobs()

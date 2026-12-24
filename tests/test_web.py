@@ -9145,11 +9145,14 @@ const vm = require('vm');
 const assert = require('assert');
 
 const appSrc = fs.readFileSync(process.argv[1], 'utf8');
+const dailyData = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const textMatch = appSrc.match(/const TEXT = \{[\s\S]*?\n\};\n/);
 const donateMatch = appSrc.match(
   /function donateKeys\(\)[\s\S]*?function closeDonateModal\(\) \{[\s\S]*?\n\}/,
 );
 assert.ok(textMatch && donateMatch);
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 function makeStorage(seed = {}) {
   const map = new Map(Object.entries(seed));
@@ -9161,7 +9164,7 @@ function makeStorage(seed = {}) {
   };
 }
 
-function makeInstance({ nowMs, seedSession = {}, seedLocal = {} }) {
+function makeInstance({ nowMs, seedSession = {}, seedLocal = {}, fetchImpl }) {
   let curNow = nowMs;
   const RealDate = Date;
   class FakeDate extends RealDate {
@@ -9180,11 +9183,25 @@ function makeInstance({ nowMs, seedSession = {}, seedLocal = {} }) {
   const getEl = (id) => (byId.has(id) ? byId.get(id) : byId.set(id, makeEl(id)).get(id));
   const sessStore = makeStorage(seedSession);
   const localStore = makeStorage(seedLocal);
+  const fetchCalls = [];
+  const defaultFetch = async (url) => {
+    fetchCalls.push(url);
+    const m = String(url).match(/day=([0-9-]+)/);
+    const day = m ? m[1] : '';
+    const entry = dailyData[day];
+    if (!entry) return { ok: false, status: 404, json: async () => ({}) };
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ day, zh: entry.zh, en: entry.en }),
+    };
+  };
 
   const ctx = vm.createContext({
-    console, Math, JSON, Set, Map, Array, Object, Number, String, Boolean, Date: FakeDate,
+    console, Math, JSON, Set, Map, Array, Object, Number, String, Boolean, Promise, Date: FakeDate,
     ON_MAC: true,
     encodeURIComponent,
+    fetch: fetchImpl === undefined ? defaultFetch : fetchImpl,
     document: { getElementById: getEl },
     sessionStorage: sessStore,
     localStorage: localStore,
@@ -9202,74 +9219,178 @@ function makeInstance({ nowMs, seedSession = {}, seedLocal = {} }) {
   const code = `${textMatch[0]}\nconst t = (k, ...a) => (`
     + 'typeof TEXT[lang][k] === "function" ? TEXT[lang][k](...a) : TEXT[lang][k]);\n'
     + `${donateMatch[0]}\n`
-    + ';globalThis.__advance = (ms) => { curNow += ms; };'
-    + 'globalThis.__setLang = (l) => { lang = l; renderDonate(); };';
-  vm.runInContext(
-    code.replace('globalThis.__advance = (ms) => { curNow += ms; };', ''),
-    ctx,
-  );
+    + ';globalThis.__setLang = (l) => { lang = l; renderDonate(); };';
+  vm.runInContext(code, ctx);
   return {
     ctx,
     getEl,
     sessStore,
     localStore,
+    fetchCalls,
     advance: (ms) => { curNow += ms; },
   };
 }
 
-const baseNow = new Date(2026, 11, 24, 18, 0, 0).getTime();
+(async () => {
+  const baseNow = new Date(2026, 11, 24, 18, 0, 0).getTime();
 
-// 1. Short glance (<5s) does not show thank-you card
-const inst = makeInstance({ nowMs: baseNow });
-inst.ctx.renderDonate();
-inst.ctx.openDonateModal();
-assert.strictEqual(inst.getEl('donate-modal').hidden, false);
-assert.strictEqual(inst.sessStore.getItem('autodrum_donate_opened_at'), String(baseNow));
-inst.advance(2000);
-inst.ctx.closeDonateModal();
-assert.strictEqual(inst.getEl('donate-modal').hidden, true);
-assert.strictEqual(inst.getEl('donate-thanks').hidden, true);
-assert.strictEqual(inst.sessStore.getItem('autodrum_donate_opened_at'), null);
+  // 1. Short glance (<5s) prefetches daily copy, does not show thank-you card
+  const inst = makeInstance({ nowMs: baseNow });
+  inst.ctx.renderDonate();
+  inst.ctx.openDonateModal();
+  assert.strictEqual(inst.getEl('donate-modal').hidden, false);
+  assert.strictEqual(inst.sessStore.getItem('autodrum_donate_opened_at'), String(baseNow));
+  assert.deepStrictEqual(inst.fetchCalls, ['/api/donate/daily?day=12-24']);
+  await flush();
+  inst.advance(2000);
+  inst.ctx.closeDonateModal();
+  assert.strictEqual(inst.getEl('donate-modal').hidden, true);
+  assert.strictEqual(inst.getEl('donate-thanks').hidden, true);
+  assert.strictEqual(inst.sessStore.getItem('autodrum_donate_opened_at'), null);
 
-// 2. Keeping modal open >=5s (including background payment time) shows thank-you card on close
-inst.ctx.openDonateModal();
-inst.advance(6500);
-inst.ctx.closeDonateModal();
-assert.strictEqual(inst.getEl('donate-thanks').hidden, false);
-assert.ok(inst.getEl('donate-thanks-title').textContent.includes('谢谢'));
-assert.strictEqual(inst.getEl('donate-thanks-date').textContent, '12月24日');
-assert.ok(inst.getEl('donate-thanks-body').textContent.length > 0);
-assert.strictEqual(inst.localStore.getItem('autodrum_donate_thanked_day'), '2026-12-24');
+  // 2. Keeping modal open >=5s (including background payment time) shows 12-24 trivia on close
+  inst.ctx.openDonateModal();
+  inst.advance(6500);
+  inst.ctx.closeDonateModal();
+  assert.strictEqual(inst.fetchCalls.length, 1);
+  assert.strictEqual(inst.getEl('donate-thanks').hidden, false);
+  assert.ok(inst.getEl('donate-thanks-title').textContent.includes('谢谢'));
+  assert.strictEqual(inst.getEl('donate-thanks-date').textContent, '12月24日');
+  assert.strictEqual(inst.getEl('donate-thanks-body').textContent, dailyData['12-24'].zh);
+  assert.strictEqual(inst.localStore.getItem('autodrum_donate_thanked_day'), '2026-12-24');
 
-// Language toggle refreshes visible thank-you copy cleanly
-inst.ctx.__setLang('en');
-assert.strictEqual(inst.getEl('donate-thanks').hidden, false);
-assert.ok(inst.getEl('donate-thanks-title').textContent.includes('Thank you'));
-assert.strictEqual(inst.getEl('donate-thanks-date').textContent, 'Dec 24');
+  // Language toggle refreshes visible thank-you copy cleanly from in-memory cache
+  inst.ctx.__setLang('en');
+  assert.strictEqual(inst.fetchCalls.length, 1);
+  assert.strictEqual(inst.getEl('donate-thanks').hidden, false);
+  assert.ok(inst.getEl('donate-thanks-title').textContent.includes('Thank you'));
+  assert.strictEqual(inst.getEl('donate-thanks-date').textContent, 'Dec 24');
+  assert.strictEqual(inst.getEl('donate-thanks-body').textContent, dailyData['12-24'].en);
 
-// Dismiss hides card, and reopening >=5s the same day does not pop up again
-inst.ctx.hideDonateThanks();
-assert.strictEqual(inst.getEl('donate-thanks').hidden, true);
-inst.ctx.openDonateModal();
-inst.advance(10000);
-inst.ctx.closeDonateModal();
-assert.strictEqual(inst.getEl('donate-thanks').hidden, true);
+  // Dismiss hides card, and reopening >=5s the same day does not pop up again
+  inst.ctx.hideDonateThanks();
+  assert.strictEqual(inst.getEl('donate-thanks').hidden, true);
+  inst.ctx.openDonateModal();
+  inst.advance(10000);
+  inst.ctx.closeDonateModal();
+  assert.strictEqual(inst.getEl('donate-thanks').hidden, true);
 
-// 3. Reloaded background tab recovers from sessionStorage opened_at >= 5s
-const instReload = makeInstance({
-  nowMs: baseNow + 24 * 3600 * 1000,
-  seedSession: { autodrum_donate_opened_at: String(baseNow + 24 * 3600 * 1000 - 8000) },
+  // 3. Reloaded background tab recovers from sessionStorage opened_at >= 5s and fetches 12-25
+  const instReload = makeInstance({
+    nowMs: baseNow + 24 * 3600 * 1000,
+    seedSession: { autodrum_donate_opened_at: String(baseNow + 24 * 3600 * 1000 - 8000) },
+  });
+  instReload.ctx.renderDonate();
+  assert.strictEqual(instReload.getEl('donate-thanks').hidden, false);
+  assert.strictEqual(instReload.getEl('donate-thanks-date').textContent, '12月25日');
+  assert.strictEqual(instReload.sessStore.getItem('autodrum_donate_opened_at'), null);
+  assert.strictEqual(instReload.localStore.getItem('autodrum_donate_thanked_day'), '2026-12-25');
+  assert.deepStrictEqual(instReload.fetchCalls, ['/api/donate/daily?day=12-25']);
+  await flush();
+  assert.strictEqual(instReload.getEl('donate-thanks-body').textContent, dailyData['12-25'].zh);
+
+  // 4. Failed / offline fetch falls back gracefully to default thank-you copy
+  const instOffline = makeInstance({
+    nowMs: baseNow,
+    fetchImpl: () => { throw new Error('offline'); },
+  });
+  instOffline.ctx.openDonateModal();
+  await flush();
+  instOffline.advance(6500);
+  instOffline.ctx.closeDonateModal();
+  assert.strictEqual(instOffline.getEl('donate-thanks').hidden, false);
+  assert.strictEqual(instOffline.getEl('donate-thanks-date').textContent, '12月24日');
+  assert.ok(instOffline.getEl('donate-thanks-body').textContent.includes('AutoDrum'));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
 });
-instReload.ctx.renderDonate();
-assert.strictEqual(instReload.getEl('donate-thanks').hidden, false);
-assert.strictEqual(instReload.getEl('donate-thanks-date').textContent, '12月25日');
-assert.strictEqual(instReload.sessStore.getItem('autodrum_donate_opened_at'), null);
-assert.strictEqual(instReload.localStore.getItem('autodrum_donate_thanked_day'), '2026-12-25');
 """
     subprocess.run(
-        [node, '-e', donate_vm_js, str(server_mod.STATIC_DIR / 'app.js')],
+        [
+            node,
+            '-e',
+            donate_vm_js,
+            str(server_mod.STATIC_DIR / 'app.js'),
+            str(server_mod.STATIC_DIR / 'donate_daily.json'),
+        ],
         check=True,
     )
+
+
+def test_donate_daily_dataset_and_endpoint(
+    serve: Callable[..., tuple[App, int]], tmp_path: Path
+) -> None:
+    from datetime import date, timedelta
+
+    daily_path = server_mod.STATIC_DIR / 'donate_daily.json'
+    daily = json.loads(daily_path.read_text(encoding='utf-8'))
+    expected_days = []
+    cur = date(2024, 1, 1)
+    while cur <= date(2024, 12, 31):
+        expected_days.append(cur.strftime('%m-%d'))
+        cur += timedelta(days=1)
+    assert list(daily.keys()) == expected_days
+    assert len(daily) == 366
+
+    zh_values: set[str] = set()
+    en_values: set[str] = set()
+    for day, item in daily.items():
+        zh = item['zh']
+        en = item['en']
+        assert isinstance(zh, str) and len(zh) >= 30 and '$' not in zh and '`' not in zh, day
+        assert isinstance(en, str) and len(en) >= 60, day
+        assert not re.search(r'[\u4e00-\u9fff]', en), f'Chinese leftover in {day}: {en}'
+        assert '*' not in en and '`' not in en, f'Markdown symbol in {day}: {en}'
+        zh_values.add(zh)
+        en_values.add(en)
+    assert len(zh_values) == 366
+    assert len(en_values) == 366
+
+    donate_dir = tmp_path / 'donate_daily_qrs'
+    donate_dir.mkdir()
+    (donate_dir / 'wechat.jpg').write_bytes(b'\xff\xd8\xffwechat')
+
+    _local_app, local_port = serve(FakePipeline, hosted=False, donate_dir=donate_dir)
+    assert call(local_port, 'GET', '/api/donate/daily?day=12-24')[0] == 404
+
+    _empty_app, empty_port = serve(FakePipeline, hosted=True, donate_dir=tmp_path / 'missing')
+    assert call(empty_port, 'GET', '/api/donate/daily?day=12-24')[0] == 404
+
+    _hosted_app, hosted_port = serve(FakePipeline, hosted=True, donate_dir=donate_dir)
+    status, payload = call(hosted_port, 'GET', '/api/donate/daily?day=12-24')
+    assert status == 200
+    assert payload == {
+        'day': '12-24',
+        'zh': daily['12-24']['zh'],
+        'en': daily['12-24']['en'],
+    }
+
+    conn = http.client.HTTPConnection('127.0.0.1', hosted_port, timeout=5)
+    conn.request('GET', '/api/donate/daily?day=12-24')
+    resp = conn.getresponse()
+    resp.read()
+    etag = resp.getheader('ETag')
+    assert resp.status == 200
+    assert resp.getheader('Cache-Control') == 'public, max-age=86400'
+    assert etag and '12-24' in etag
+    conn.close()
+
+    conn2 = http.client.HTTPConnection('127.0.0.1', hosted_port, timeout=5)
+    conn2.request('GET', '/api/donate/daily?day=12-24', headers={'If-None-Match': etag})
+    resp2 = conn2.getresponse()
+    assert resp2.status == 304 and resp2.read() == b''
+    conn2.close()
+
+    status_leap, payload_leap = call(hosted_port, 'GET', '/api/donate/daily?day=02-29')
+    assert status_leap == 200 and payload_leap['en'] == daily['02-29']['en']
+
+    for bad_path in (
+        '/api/donate/daily',
+        '/api/donate/daily?day=13-99',
+        '/api/donate/daily?day=../etc',
+    ):
+        assert call(hosted_port, 'GET', bad_path)[0] == 404
 
 
 def test_homepage_perf_zip_mixed_compression_gzip_downloads_caches_and_xhr_upload(

@@ -900,8 +900,8 @@ const DONATE_THANKS_MIN_MS = 5000;
 const DONATE_THANKS_MAX_RELOAD_MS = 30 * 60 * 1000;
 const DONATE_OPEN_AT_KEY = 'autodrum_donate_opened_at';
 const DONATE_THANKED_DAY_KEY = 'autodrum_donate_thanked_day';
-// Future hook: map 'MM-DD' -> { zh: { title, body }, en: { title, body } }.
-const DONATE_DAILY_TEMPLATES = {};
+const DONATE_DAILY_CACHE = new Map();
+const DONATE_DAILY_INFLIGHT = new Map();
 let donateOpenedAt = null;
 let donateThanksDateObj = null;
 
@@ -948,11 +948,44 @@ function clearDonateOpenedAt() {
   }
 }
 
+function prefetchDonateDaily(d = new Date()) {
+  if (!donateKeys().length || typeof fetch !== 'function') return null;
+  const dayKey = localMonthDayKey(d);
+  if (DONATE_DAILY_CACHE.has(dayKey)) return Promise.resolve(DONATE_DAILY_CACHE.get(dayKey));
+  if (DONATE_DAILY_INFLIGHT.has(dayKey)) return DONATE_DAILY_INFLIGHT.get(dayKey);
+  let req;
+  try {
+    req = Promise.resolve(fetch(`/api/donate/daily?day=${encodeURIComponent(dayKey)}`));
+  } catch {
+    return null;
+  }
+  const done = req
+    .then((resp) => (resp && resp.ok ? resp.json() : null))
+    .then((payload) => {
+      if (payload && typeof payload.zh === 'string' && typeof payload.en === 'string') {
+        const entry = { zh: payload.zh, en: payload.en };
+        DONATE_DAILY_CACHE.set(dayKey, entry);
+        const card = $('donate-thanks');
+        if (card && !card.hidden && localMonthDayKey(donateThanksDateObj || new Date()) === dayKey) {
+          renderDonateThanks();
+        }
+        return entry;
+      }
+      return null;
+    })
+    .catch(() => null)
+    .finally(() => {
+      DONATE_DAILY_INFLIGHT.delete(dayKey);
+    });
+  DONATE_DAILY_INFLIGHT.set(dayKey, done);
+  return done;
+}
+
 function getDonateThanksCopy(d = new Date()) {
-  const tpl = DONATE_DAILY_TEMPLATES[localMonthDayKey(d)]?.[lang];
+  const dailyBody = DONATE_DAILY_CACHE.get(localMonthDayKey(d))?.[lang];
   return {
-    title: tpl?.title || t('donateThanksTitle'),
-    body: tpl?.body || t('donateThanksBody'),
+    title: t('donateThanksTitle'),
+    body: dailyBody || t('donateThanksBody'),
     dateText: t('donateThanksDate', d.getMonth() + 1, d.getDate()),
   };
 }
@@ -987,6 +1020,7 @@ function showDonateThanks(d = new Date()) {
   donateThanksDateObj = d;
   renderDonateThanks();
   card.hidden = false;
+  prefetchDonateDaily(d);
 }
 
 function maybeShowDonateThanks(openedAt) {
@@ -1032,6 +1066,7 @@ function openDonateModal() {
   donateOpenedAt = Date.now();
   writeDonateOpenedAt(donateOpenedAt);
   hideDonateThanks();
+  prefetchDonateDaily(new Date());
   renderDonateGrid();
   modal.hidden = false;
   const body = $('donate-body');
