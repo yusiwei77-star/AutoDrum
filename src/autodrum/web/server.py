@@ -99,6 +99,8 @@ def _with_static_asset_versions(page: str) -> str:
 _RANGE_RE = re.compile(r'^bytes=(\d*)-(\d*)$')
 _UNSET: Any = object()
 MAX_CACHED_JOBS = 20
+HOSTED_MAX_CACHED_JOBS = 100
+HOSTED_SESSIONS_FILENAME = 'sessions.json'
 JOB_META_FILENAME = 'job_meta.json'
 _UNSAFE_NAME_CHARS = str.maketrans({c: '_' for c in '<>:"/\\|?*'})
 SESSION_COOKIE = 'autodrum_sid'
@@ -614,6 +616,7 @@ class App:
         event_log: Callable[[str], None] | None = None,
         donate_dir: Path | str | None = None,
         revise_dir: Path | str | None = None,
+        state_dir: Path | str | None = None,
         contrib_dir: Path | str | None = None,
     ) -> None:
         from scorecraft import find_musescore
@@ -653,16 +656,32 @@ class App:
         )
         self.token = secrets.token_urlsafe(18)
         self.upload_dir = Path(tempfile.mkdtemp(prefix='autodrum-uploads-'))
-        if revise_dir is not None and not hosted:
+        if hosted and state_dir is not None:
+            self._hosted_state_dir: Path | None = Path(state_dir).expanduser().resolve()
+            self._hosted_state_dir.mkdir(parents=True, exist_ok=True)
+            self.revise_dir = self._hosted_state_dir / 'revise'
+            self.revise_dir.mkdir(parents=True, exist_ok=True)
+            self._hosted_out_root: Path | None = self._hosted_state_dir / 'outputs'
+            self._hosted_out_root.mkdir(parents=True, exist_ok=True)
+            self._hosted_sessions_path: Path | None = (
+                self._hosted_state_dir / HOSTED_SESSIONS_FILENAME
+            )
+            self._persistent_revise_dir = True
+        elif revise_dir is not None and not hosted:
+            self._hosted_state_dir = None
             self.revise_dir = Path(revise_dir).expanduser().resolve()
             self.revise_dir.mkdir(parents=True, exist_ok=True)
+            self._hosted_out_root = None
+            self._hosted_sessions_path = None
             self._persistent_revise_dir = True
         else:
+            self._hosted_state_dir = None
             self.revise_dir = Path(tempfile.mkdtemp(prefix='autodrum-revise-'))
+            self._hosted_out_root = (
+                Path(tempfile.mkdtemp(prefix='autodrum-hosted-out-')) if hosted else None
+            )
+            self._hosted_sessions_path = None
             self._persistent_revise_dir = False
-        self._hosted_out_root = (
-            Path(tempfile.mkdtemp(prefix='autodrum-hosted-out-')) if hosted else None
-        )
         self.musescore = find_musescore() is not None
         self.allowed_hosts: set[str] = set()
         self.jobs: dict[str, Job] = {}
@@ -681,6 +700,9 @@ class App:
         self.batch_manifest_path: Path | None = None
         self._manifest_lock = threading.Lock()
         self._sessions: dict[str, str] = {}
+        self._session_seen: dict[str, float] = {}
+        self._sessions_last_saved: dict[str, float] = {}
+        self._sessions_save_lock = threading.Lock()
         self._ip_uploads: dict[str, list[float]] = {}
         self._session_renders: dict[str, list[float]] = {}
         self._session_videos: dict[str, list[float]] = {}
@@ -706,6 +728,8 @@ class App:
         else:
             self._contrib_dir = None
             self._contrib_spool = None
+        if self.hosted and self._hosted_sessions_path is not None:
+            self._restore_hosted_sessions()
         if self._persistent_revise_dir:
             self._restore_persisted_jobs()
 
@@ -736,36 +760,146 @@ class App:
 
     # Sessions & hosted limits ------------------------------------------------------------------
 
+    def _session_ttl_seconds(self) -> float:
+        return max(float(HOSTED_SESSION_COOKIE_MAX_AGE), float(self.job_ttl_seconds) * 2.0)
+
+    def _save_hosted_sessions(self) -> None:
+        if not self.hosted or self._hosted_sessions_path is None:
+            return
+        now = time.time()
+        with self._lock:
+            entries = {
+                sid: {
+                    'token': tok,
+                    'seen_at': self._session_seen.get(sid, now),
+                }
+                for sid, tok in self._sessions.items()
+            }
+        with self._sessions_save_lock:
+            try:
+                atomic_write_json(
+                    self._hosted_sessions_path,
+                    {'version': 1, 'sessions': entries},
+                )
+                if os.name == 'posix':
+                    try:
+                        os.chmod(self._hosted_sessions_path, 0o600)
+                    except OSError:
+                        pass
+            except OSError:
+                return
+
+    def _touch_session(self, sid: str | None) -> None:
+        if not self.hosted or not sid or self._hosted_sessions_path is None:
+            return
+        now = time.time()
+        should_save = False
+        with self._lock:
+            if sid in self._sessions:
+                self._session_seen[sid] = now
+                if now - self._sessions_last_saved.get(sid, 0.0) >= 300.0:
+                    self._sessions_last_saved[sid] = now
+                    should_save = True
+        if should_save:
+            self._save_hosted_sessions()
+
+    def _restore_hosted_sessions(self) -> None:
+        if (
+            not self.hosted
+            or self._hosted_sessions_path is None
+            or not self._hosted_sessions_path.is_file()
+        ):
+            return
+        try:
+            data = _read_json(self._hosted_sessions_path)
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        raw_sessions = data.get('sessions')
+        if not isinstance(raw_sessions, dict):
+            return
+        now = time.time()
+        ttl = self._session_ttl_seconds()
+        valid: list[tuple[float, str, str]] = []
+        dropped = False
+        for sid, entry in raw_sessions.items():
+            if not isinstance(sid, str) or not sid or not isinstance(entry, dict):
+                dropped = True
+                continue
+            tok = entry.get('token')
+            seen_at = entry.get('seen_at')
+            if (
+                not isinstance(tok, str)
+                or not tok
+                or not isinstance(seen_at, (int, float))
+            ):
+                dropped = True
+                continue
+            seen_f = float(seen_at)
+            if now - seen_f > ttl:
+                dropped = True
+                continue
+            valid.append((seen_f, sid, tok))
+        valid.sort(key=lambda item: item[0], reverse=True)
+        if len(valid) > MAX_HOSTED_SESSIONS:
+            valid = valid[:MAX_HOSTED_SESSIONS]
+            dropped = True
+        valid.reverse()
+        with self._lock:
+            for seen_f, sid, tok in valid:
+                self._sessions[sid] = tok
+                self._session_seen[sid] = seen_f
+                self._sessions_last_saved[sid] = seen_f
+        if dropped:
+            self._save_hosted_sessions()
+
     def ensure_session(
         self, candidate_sid: str | None, *, client_ip: str | None = None
     ) -> tuple[str, str]:
         created = False
         sessions_count = 0
+        should_save = False
+        now = time.time()
         with self._lock:
             if candidate_sid and candidate_sid in self._sessions:
-                return candidate_sid, self._sessions[candidate_sid]
-            sid = secrets.token_urlsafe(18)
-            token = secrets.token_urlsafe(18)
-            if len(self._sessions) >= MAX_HOSTED_SESSIONS:
-                active_sids = {j.owner_sid for j in self.jobs.values() if j.owner_sid}
-                evict = next(
-                    (s for s in self._sessions if s not in active_sids),
-                    next(iter(self._sessions)),
-                )
-                self._sessions.pop(evict, None)
-                self._session_renders.pop(evict, None)
-                self._session_videos.pop(evict, None)
-            self._sessions[sid] = token
-            created = True
-            sessions_count = len(self._sessions)
+                tok = self._sessions[candidate_sid]
+                self._session_seen[candidate_sid] = now
+                if now - self._sessions_last_saved.get(candidate_sid, 0.0) >= 300.0:
+                    self._sessions_last_saved[candidate_sid] = now
+                    should_save = True
+                out_sid = candidate_sid
+            else:
+                sid = secrets.token_urlsafe(18)
+                token = secrets.token_urlsafe(18)
+                if len(self._sessions) >= MAX_HOSTED_SESSIONS:
+                    active_sids = {j.owner_sid for j in self.jobs.values() if j.owner_sid}
+                    evict = next(
+                        (s for s in self._sessions if s not in active_sids),
+                        next(iter(self._sessions)),
+                    )
+                    self._sessions.pop(evict, None)
+                    self._session_seen.pop(evict, None)
+                    self._sessions_last_saved.pop(evict, None)
+                    self._session_renders.pop(evict, None)
+                    self._session_videos.pop(evict, None)
+                self._sessions[sid] = token
+                self._session_seen[sid] = now
+                self._sessions_last_saved[sid] = now
+                created = True
+                should_save = True
+                sessions_count = len(self._sessions)
+                out_sid, tok = sid, token
+        if should_save:
+            self._save_hosted_sessions()
         if created and self.hosted:
             self.log_event(
                 'session.new',
-                sid=_short_id(sid),
+                sid=_short_id(out_sid),
                 ip=client_ip,
                 sessions=sessions_count,
             )
-        return sid, token
+        return out_sid, tok
 
     def session_token(self, sid: str | None) -> str | None:
         if not sid:
@@ -805,6 +939,8 @@ class App:
         if not self.hosted or text is None:
             return text
         roots: list[Path] = [self.upload_dir, self.revise_dir, self.output_dir]
+        if self._hosted_state_dir is not None:
+            roots.append(self._hosted_state_dir)
         if self._hosted_out_root is not None:
             roots.append(self._hosted_out_root)
         if self._donate_dir is not None:
@@ -919,6 +1055,8 @@ class App:
         rm_dirs: list[Path] = []
         rm_files: list[Path] = []
         remaining_jobs = 0
+        sessions_pruned = False
+        session_ttl = self._session_ttl_seconds()
         with self._lock:
             expired_ids = [
                 jid
@@ -945,10 +1083,31 @@ class App:
                     rm_files.append(resolved)
                 expired_events.append((jid, job.owner_sid))
             remaining_jobs = sum(1 for j in self.jobs.values() if j.status != 'removed')
+            if self._hosted_sessions_path is not None and self._sessions:
+                active_sids = {
+                    j.owner_sid
+                    for j in self.jobs.values()
+                    if j.status != 'removed' and j.owner_sid
+                }
+                stale_sids = [
+                    sid
+                    for sid in list(self._sessions)
+                    if sid not in active_sids
+                    and now - self._session_seen.get(sid, 0.0) > session_ttl
+                ]
+                for sid in stale_sids:
+                    self._sessions.pop(sid, None)
+                    self._session_seen.pop(sid, None)
+                    self._sessions_last_saved.pop(sid, None)
+                    self._session_renders.pop(sid, None)
+                    self._session_videos.pop(sid, None)
+                sessions_pruned = bool(stale_sids)
         for fp in rm_files:
             fp.unlink(missing_ok=True)
         for directory in rm_dirs:
             shutil.rmtree(directory, ignore_errors=True)
+        if sessions_pruned:
+            self._save_hosted_sessions()
         for jid, owner_sid in expired_events:
             self._publish({'type': 'remove', 'id': jid}, target_sid=owner_sid)
         if expired_events:
@@ -1140,7 +1299,7 @@ class App:
                 self.written.discard(resolved)
 
     def _save_job_meta(self, job: Job) -> None:
-        if self.hosted:
+        if not self._persistent_revise_dir:
             return
         with self._lock:
             cache_dir = job.cache_dir
@@ -1163,6 +1322,8 @@ class App:
                 'title': job.title,
                 'byline': job.byline,
                 'source_url': job.source_url,
+                'owner_sid': job.owner_sid,
+                'expires_at': job.expires_at,
                 'created': job.created,
                 'started': job.started,
                 'finished': job.finished,
@@ -1192,19 +1353,51 @@ class App:
                 job.cache_bytes = size
 
     def _restore_persisted_jobs(self) -> None:
-        if self.hosted or not self.revise_dir.is_dir():
+        if (self.hosted and self._hosted_state_dir is None) or not self.revise_dir.is_dir():
             return
+        now = time.time()
+        pruned = 0
         restored: list[Job] = []
+        restored_ids: set[str] = set()
+
+        def _cleanup_hosted_orphan(cache_path: Path) -> None:
+            if not self.hosted:
+                return
+            shutil.rmtree(cache_path, ignore_errors=True)
+            if self._hosted_out_root is not None:
+                shutil.rmtree(self._hosted_out_root / cache_path.name, ignore_errors=True)
+
         for child in sorted(self.revise_dir.iterdir(), key=lambda p: p.name):
-            if not child.is_dir() or not (child / 'raw_prediction.json').is_file():
+            if not child.is_dir():
+                continue
+            if self.hosted and not (
+                (child / 'raw_prediction.json').is_file()
+                and (child / JOB_META_FILENAME).is_file()
+            ):
+                _cleanup_hosted_orphan(child)
+                pruned += 1
+                continue
+            if not (child / 'raw_prediction.json').is_file():
                 continue
             try:
-                raw_doc, draft, original_bars, bars, auto_breaks, system_breaks, _swing = (
-                    _load_active_revision(child)
-                )
                 meta_path = child / JOB_META_FILENAME
                 raw_meta = _read_json(meta_path) if meta_path.is_file() else {}
                 meta = raw_meta if isinstance(raw_meta, dict) else {}
+                jid = child.name
+
+                owner_sid: str | None = None
+                expires_at: float | None = None
+                if self.hosted:
+                    raw_owner = meta.get('owner_sid')
+                    if not isinstance(raw_owner, str) or raw_owner not in self._sessions:
+                        _cleanup_hosted_orphan(child)
+                        pruned += 1
+                        continue
+                    owner_sid = raw_owner
+
+                raw_doc, draft, original_bars, bars, auto_breaks, system_breaks, _swing = (
+                    _load_active_revision(child)
+                )
                 fallback_title = meta.get('title') or meta.get('name') or child.name
                 orig_title, orig_byline, active_title, active_byline = _resolve_header_meta(
                     raw_doc,
@@ -1220,7 +1413,6 @@ class App:
                     system_breaks,
                     meta_changed=meta_changed,
                 )
-                jid = child.name
                 rmeta = raw_doc.get('revision_meta') or {}
                 raw_kind = str(meta.get('kind') or rmeta.get('kind') or 'song')
                 kind = 'drums' if raw_kind == 'drums' else 'song'
@@ -1233,30 +1425,7 @@ class App:
                     purposes = ()
                 if not purposes:
                     purposes = ('read',)
-                raw_out = meta.get('out_dir')
-                out_dir = (
-                    Path(raw_out).expanduser()
-                    if isinstance(raw_out, str) and raw_out.strip()
-                    else self.output_dir
-                )
                 raw_files = meta.get('files')
-                files = (
-                    [str(p) for p in raw_files if isinstance(p, str) and p.strip()]
-                    if isinstance(raw_files, list)
-                    else []
-                )
-                raw_stages = meta.get('stages')
-                if (
-                    isinstance(raw_stages, dict)
-                    and all(
-                        isinstance(raw_stages.get(stage), dict)
-                        and isinstance(raw_stages[stage].get('state'), str)
-                        for stage in STAGES
-                    )
-                ):
-                    stages = {stage: dict(raw_stages[stage]) for stage in STAGES}
-                else:
-                    stages = _stages_from_raw_doc(raw_doc, files)
                 try:
                     mtime = (child / 'raw_prediction.json').stat().st_mtime
                 except OSError:
@@ -1276,6 +1445,51 @@ class App:
                     if isinstance(meta.get('finished'), (int, float))
                     else mtime
                 )
+                if self.hosted:
+                    raw_exp = meta.get('expires_at')
+                    expires_at = (
+                        float(raw_exp)
+                        if isinstance(raw_exp, (int, float))
+                        else (finished + self.job_ttl_seconds)
+                    )
+                    if self.job_ttl_seconds > 0 and now >= expires_at:
+                        _cleanup_hosted_orphan(child)
+                        pruned += 1
+                        continue
+                    assert self._hosted_out_root is not None
+                    out_dir = (self._hosted_out_root / jid).resolve()
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    files = []
+                    for p in raw_files if isinstance(raw_files, list) else ():
+                        if not isinstance(p, str) or not p.strip():
+                            continue
+                        cand = (out_dir / Path(p).name).resolve()
+                        if cand.parent == out_dir and cand.is_file():
+                            files.append(str(cand))
+                else:
+                    raw_out = meta.get('out_dir')
+                    out_dir = (
+                        Path(raw_out).expanduser()
+                        if isinstance(raw_out, str) and raw_out.strip()
+                        else self.output_dir
+                    )
+                    files = (
+                        [str(p) for p in raw_files if isinstance(p, str) and p.strip()]
+                        if isinstance(raw_files, list)
+                        else []
+                    )
+                raw_stages = meta.get('stages')
+                if (
+                    isinstance(raw_stages, dict)
+                    and all(
+                        isinstance(raw_stages.get(stage), dict)
+                        and isinstance(raw_stages[stage].get('state'), str)
+                        for stage in STAGES
+                    )
+                ):
+                    stages = {stage: dict(raw_stages[stage]) for stage in STAGES}
+                else:
+                    stages = _stages_from_raw_doc(raw_doc, files)
                 meta_rev = meta.get('revision') if isinstance(meta.get('revision'), dict) else {}
                 ts_candidates = [
                     float(val)
@@ -1328,6 +1542,7 @@ class App:
                 )
                 src_url = meta.get('source_url')
                 warn_text = meta.get('warning')
+                restored_ids.add(jid)
                 restored.append(
                     Job(
                         id=jid,
@@ -1340,6 +1555,8 @@ class App:
                         title=clean_title,
                         byline=clean_byline,
                         source_url=src_url if isinstance(src_url, str) else None,
+                        owner_sid=owner_sid,
+                        expires_at=expires_at,
                         status='done',
                         created=created,
                         started=started,
@@ -1353,7 +1570,16 @@ class App:
                     )
                 )
             except Exception:
+                if self.hosted:
+                    _cleanup_hosted_orphan(child)
+                    pruned += 1
                 continue
+
+        if self.hosted and self._hosted_out_root is not None and self._hosted_out_root.is_dir():
+            for out_child in list(self._hosted_out_root.iterdir()):
+                if out_child.name not in restored_ids:
+                    shutil.rmtree(out_child, ignore_errors=True)
+                    pruned += 1
 
         restored.sort(key=lambda item: item.finished or item.created)
         with self._lock:
@@ -1364,6 +1590,13 @@ class App:
                     resolved = Path(fp).resolve()
                     if resolved.exists():
                         self.written.add(resolved)
+        if self.hosted and (self._sessions or restored or pruned):
+            self.log_event(
+                'state.restored',
+                sessions=len(self._sessions),
+                jobs=len(restored),
+                pruned=pruned,
+            )
 
     def remove_job(self, job_id: str, *, owner_sid: str | None = None) -> bool:
         with self._lock:
@@ -1629,6 +1862,7 @@ class App:
     def _prune_revise_cache(self) -> None:
         revise_root = self.revise_dir.resolve()
         evictions: list[tuple[Path, str | None, dict[str, Any]]] = []
+        max_cached = HOSTED_MAX_CACHED_JOBS if self.hosted else MAX_CACHED_JOBS
         with self._lock:
             cached = [
                 j
@@ -1637,7 +1871,7 @@ class App:
                 and j.revision.get('revisable')
                 and j.cache_dir.resolve().parent == revise_root
             ]
-            if len(cached) <= MAX_CACHED_JOBS:
+            if len(cached) <= max_cached:
                 return
             candidates = sorted(
                 (
@@ -1651,7 +1885,7 @@ class App:
                 ),
                 key=lambda item: item.finished or item.created,
             )
-            excess = len(cached) - MAX_CACHED_JOBS
+            excess = len(cached) - max_cached
             for victim in candidates[:excess]:
                 if (
                     victim.cache_dir is not None
@@ -1687,7 +1921,7 @@ class App:
         shutil.rmtree(self.upload_dir, ignore_errors=True)
         if not self._persistent_revise_dir:
             shutil.rmtree(self.revise_dir, ignore_errors=True)
-        if self._hosted_out_root is not None:
+        if self._hosted_out_root is not None and self._hosted_state_dir is None:
             shutil.rmtree(self._hosted_out_root, ignore_errors=True)
 
     def _download_work(self) -> None:
@@ -1908,8 +2142,10 @@ class App:
             n_files = len(job.files)
             elapsed_s = max(0.0, job.finished - (job.started or job.created))
             job_id = job.id
-        if cache_dir is not None and not self.hosted:
+        if cache_dir is not None and self._persistent_revise_dir:
             self._save_job_meta(job)
+        if self.hosted:
+            self._touch_session(owner_sid)
         with self._lock:
             message = self._job_message(job)
         self._publish(message, target_sid=owner_sid)
@@ -2659,9 +2895,19 @@ class Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.FORBIDDEN, {'error': 'reload the page'})
             return
         if self.app.hosted:
+            save_meta = False
+            job_obj: Job | None = None
             with self.app._lock:
-                if job_id in self.app.jobs:
-                    self.app.jobs[job_id].expires_at = time.time() + self.app.job_ttl_seconds
+                if (job_obj := self.app.jobs.get(job_id)) is not None:
+                    now = time.time()
+                    new_exp = now + self.app.job_ttl_seconds
+                    prev_exp = job_obj.expires_at
+                    job_obj.expires_at = new_exp
+                    if prev_exp is None or new_exp - prev_exp >= 60.0:
+                        save_meta = True
+            if save_meta and job_obj is not None:
+                self.app._save_job_meta(job_obj)
+            self.app._touch_session(owner_sid)
         if not by_name:
             self._json(HTTPStatus.NOT_FOUND, {'error': 'no result files available'})
             return
@@ -3114,6 +3360,8 @@ class Handler(BaseHTTPRequestHandler):
                 job.expires_at = time.time() + self.app.job_ttl_seconds
             owner_sid = job.owner_sid
         self.app._save_job_meta(job)
+        if self.app.hosted:
+            self.app._touch_session(owner_sid)
         with self.app._lock:
             payload = job.public(hosted=self.app.hosted)
         self.app._publish({'type': 'job', 'job': payload}, target_sid=owner_sid)

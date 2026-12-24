@@ -97,6 +97,14 @@ def build_parser() -> argparse.ArgumentParser:
             'asynchronously (or AUTODRUM_CONTRIB_DIR env).'
         ),
     )
+    parser.add_argument(
+        '--state-dir',
+        type=Path,
+        help=(
+            'Optional persistent directory for --hosted sessions, outputs, and '
+            'revision drafts across server restarts (or AUTODRUM_STATE_DIR env).'
+        ),
+    )
     parser.add_argument('--weights', type=Path, help='DrumUNet weights file (.pt).')
     parser.add_argument('--model-cache', type=Path, help='Folder for downloaded models.')
     parser.add_argument('--offline', action='store_true', help='Never download anything.')
@@ -158,6 +166,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         else os.environ.get('AUTODRUM_CONTRIB_DIR', '').strip()
     )
     contrib_dir = Path(raw_contrib_dir).expanduser() if raw_contrib_dir else None
+    raw_state_dir = (
+        str(args.state_dir)
+        if args.state_dir is not None
+        else os.environ.get('AUTODRUM_STATE_DIR', '').strip()
+    )
+    state_dir = Path(raw_state_dir).expanduser() if raw_state_dir else None
     max_upload_bytes = (
         int(args.max_upload_mb * 1024 * 1024) if args.hosted and args.max_upload_mb > 0 else None
     )
@@ -187,6 +201,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         log_file=log_file,
         donate_dir=donate_dir,
         revise_dir=None if args.hosted else default_revise_cache(),
+        state_dir=state_dir if args.hosted else None,
         contrib_dir=contrib_dir,
     )
     server = make_server(app, host, args.port)
@@ -214,6 +229,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f'AutoDrum (hosted): logging events to {log_file}', flush=True)
     if args.hosted and contrib_dir is not None and not args.offline:
         print(f'AutoDrum (hosted): spooling contributions to {contrib_dir}', flush=True)
+    if args.hosted and state_dir is not None:
+        print(f'AutoDrum (hosted): persisting state in {state_dir}', flush=True)
     app.start()
     if not args.no_browser and not args.hosted:
         webbrowser.open(url)

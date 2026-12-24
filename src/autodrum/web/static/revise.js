@@ -1131,6 +1131,7 @@ function flushDraft() {
         if ($('notice-text').textContent === t('saved')) setNotice('');
       }, 1200);
     } catch (err) {
+      draftDirty = true;
       setNotice(formatUserError(err, { context: 'draft' }), { isError: true });
     } finally {
       syncRunning = false;

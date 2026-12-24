@@ -8693,6 +8693,426 @@ vm.runInContext(`${reviseSrc}\n;globalThis.__playAt = (s) => playAt(s);`, ctx);
     )
 
 
+def test_hosted_state_dir_persists_sessions_outputs_and_revisions_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import zipfile
+
+    import autodrum.web as web_mod
+    import scorecraft.engraver as engraver
+    import scorecraft.render as render_mod
+    from scorecraft import RenderReport
+
+    parsed = web_mod.build_parser().parse_args(
+        ['--hosted', '--state-dir', str(tmp_path / 'cli_state')]
+    )
+    assert parsed.hosted is True
+    assert parsed.state_dir == tmp_path / 'cli_state'
+
+    raw_doc = {
+        'title': 'Persist Song',
+        'bpm': 120.0,
+        'meter': [4, 4],
+        'revision_meta': {
+            'title': 'Persist Song',
+            'byline': '',
+            'kind': 'song',
+            'bpm': 120.0,
+            'numerator': 4,
+            'denominator': 4,
+            'duration_seconds': 4.0,
+            'auto_system_breaks': [],
+        },
+        'quantized': {
+            'score_bars': [
+                {
+                    'bar_index': 0,
+                    'start_tick': 0,
+                    'duration_ticks': 1920,
+                    'numerator': 4,
+                    'denominator': 4,
+                    'start_seconds': 0.0,
+                    'end_seconds': 2.0,
+                    'events': [{'bar_tick': 0, 'label': 'kick'}],
+                }
+            ]
+        },
+    }
+
+    class PersistPipeline(FakePipeline):
+        def run(
+            self,
+            source: Path,
+            out_dir: Path,
+            options: RunOptions,
+            *,
+            name: str,
+            report: Callable[[str, str, dict[str, Any]], None],
+        ) -> RunResult:
+            res = super().run(source, out_dir, options, name=name, report=report)
+            if options.cache_dir is not None:
+                options.cache_dir.mkdir(parents=True, exist_ok=True)
+                (options.cache_dir / 'raw_prediction.json').write_text(
+                    json.dumps(raw_doc), encoding='utf-8'
+                )
+                (options.cache_dir / 'mix.mp3').write_bytes(b'ID3mix')
+            return res
+
+    def fake_render(
+        xml_path: Path, out_dir: Path, *, formats: Any = (), **_kwargs: Any
+    ) -> RenderReport:
+        outputs: dict[str, str] = {}
+        pages: dict[str, tuple[str, ...]] = {}
+        stem = xml_path.stem
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for fmt in formats:
+            if fmt == 'png':
+                f_png = out_dir / f'{stem}-1.png'
+                f_png.write_bytes(b'pngdata')
+                pages['png'] = (str(f_png),)
+            elif fmt not in ('svg', 'mpos', 'spos'):
+                f = out_dir / f'{stem}.{fmt}'
+                f.write_bytes(b'data')
+                outputs[fmt] = str(f)
+        if 'svg' in formats:
+            svg1 = out_dir / f'{stem}-1.svg'
+            svg1.write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 1000"></svg>',
+                encoding='utf-8',
+            )
+            mpos = out_dir / f'{stem}.mpos'
+            spos = out_dir / f'{stem}.spos'
+            mpos.write_text(
+                '<score><elements>'
+                '<element id="0" x="13000" y="25000" sx="30000" sy="3600" page="0"/>'
+                '</elements><events><event elid="0" position="0"/></events></score>',
+                encoding='utf-8',
+            )
+            spos.write_text(
+                '<score><elements>'
+                '<element id="0" x="18000" y="25000" sx="0" sy="3600" page="0"/>'
+                '</elements><events><event elid="0" position="0"/></events></score>',
+                encoding='utf-8',
+            )
+            outputs['mpos'] = str(mpos)
+            outputs['spos'] = str(spos)
+            pages['svg'] = (str(svg1),)
+        return RenderReport(available=True, outputs=outputs, pages=pages)
+
+    monkeypatch.setattr(render_mod, 'render_with_musescore', fake_render)
+    monkeypatch.setattr(engraver, 'render_with_musescore', fake_render)
+
+    state_dir = tmp_path / 'hosted_state'
+    default_out = tmp_path / 'unused_out'
+
+    def start_instance() -> tuple[Any, App, int]:
+        app = App(
+            PersistPipeline,
+            default_out,
+            hosted=True,
+            max_upload_bytes=1024 * 1024,
+            max_duration_seconds=None,
+            state_dir=state_dir,
+        )
+        srv = make_server(app, '127.0.0.1', 0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        app.start()
+        wait_for(srv.server_port, lambda s: s['warmup']['state'] == 'ready')
+        return srv, app, srv.server_port
+
+    srv1, app1, port1 = start_instance()
+    try:
+        sid, tok, _, _ = _open_hosted_session(port1)
+        st_up, created = _hosted_upload(port1, sid, tok, 'persist.mp3', purposes='read,daw')
+        assert st_up == 201
+        job_id = created['id']
+
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            _, snap1 = call(port1, 'GET', '/api/state', headers={'X-Session': sid})
+            if snap1['jobs'] and snap1['jobs'][0]['status'] == 'done':
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError('job did not complete before restart')
+
+        st_dl1, _ = call(port1, 'GET', f'/api/jobs/{quote(job_id)}/download?sid={quote(sid)}')
+        assert st_dl1 == 200
+
+        st_rs1, rstate1 = call(port1, 'GET', f'/api/revise/{quote(job_id)}?sid={quote(sid)}')
+        assert st_rs1 == 200
+        orig_eid = rstate1['bars'][0]['events'][0]['id']
+
+        draft_body = json.dumps({
+            'title': 'Revised Title',
+            'byline': 'ByTester',
+            'bars': [
+                {
+                    'bar_index': 0,
+                    'subdivision': 16,
+                    'events': [{'id': orig_eid, 'bar_tick': 0, 'labels': ['snare']}],
+                }
+            ],
+        }).encode('utf-8')
+        rev_headers = {'X-Session': sid, 'X-Token': tok, 'Content-Type': 'application/json'}
+        st_dr1, dr1 = call(
+            port1, 'POST', f'/api/revise/{quote(job_id)}/draft', draft_body, headers=rev_headers
+        )
+        assert st_dr1 == 200 and dr1['revision']['modified'] == 1
+
+        st_en1, _ = call(
+            port1,
+            'POST',
+            f'/api/revise/{quote(job_id)}/engrave',
+            json.dumps({'purposes': ['read', 'daw']}).encode('utf-8'),
+            headers=rev_headers,
+        )
+        assert st_en1 == 200
+
+        # Seed expired job, orphan output dir, and expired idle session before shutdown
+        exp_cache = state_dir / 'revise' / 'expired_job'
+        exp_cache.mkdir(parents=True, exist_ok=True)
+        (exp_cache / 'raw_prediction.json').write_text(json.dumps(raw_doc), encoding='utf-8')
+        (exp_cache / server_mod.JOB_META_FILENAME).write_text(
+            json.dumps({
+                'version': 1,
+                'id': 'expired_job',
+                'name': 'expired_job',
+                'filename': 'expired.mp3',
+                'kind': 'song',
+                'purposes': ['read'],
+                'owner_sid': sid,
+                'expires_at': time.time() - 30.0,
+                'files': [],
+            }),
+            encoding='utf-8',
+        )
+        exp_out = state_dir / 'outputs' / 'expired_job'
+        exp_out.mkdir(parents=True, exist_ok=True)
+        (exp_out / 'stale.pdf').write_bytes(b'old')
+        orphan_out = state_dir / 'outputs' / 'orphan_dir'
+        orphan_out.mkdir(parents=True, exist_ok=True)
+        (orphan_out / 'junk.txt').write_text('junk', encoding='utf-8')
+
+        sessions_path = state_dir / server_mod.HOSTED_SESSIONS_FILENAME
+        sess_doc = json.loads(sessions_path.read_text(encoding='utf-8'))
+        sess_doc['sessions']['expired_idle_sid'] = {
+            'token': 'dead_tok',
+            'seen_at': time.time() - 100000.0,
+        }
+        sessions_path.write_text(json.dumps(sess_doc), encoding='utf-8')
+    finally:
+        srv1.shutdown()
+        srv1.server_close()
+        app1.close()
+
+    # Persisted files survive shutdown cleanly
+    assert (state_dir / server_mod.HOSTED_SESSIONS_FILENAME).is_file()
+    assert (state_dir / 'revise' / job_id / 'draft.json').is_file()
+    assert (state_dir / 'outputs' / job_id).is_dir()
+
+    # Restart instance #2 on the same state_dir
+    srv2, app2, port2 = start_instance()
+    try:
+        st_s2, snap2 = call(port2, 'GET', f'/api/state?sid={quote(sid)}')
+        assert st_s2 == 200 and snap2['session_ok'] is True
+        assert len(snap2['jobs']) == 1
+        restored_job = snap2['jobs'][0]
+        assert restored_job['id'] == job_id
+        assert restored_job['revision']['modified'] == 1
+        assert restored_job['revision']['meta_changed'] is True
+        assert restored_job['revision']['exported_score'] is True
+        assert len(restored_job['revision']['history']) >= 1
+        assert restored_job['download_files']
+
+        # Download ZIP works after restart
+        st_dl2, zip_bytes = call(
+            port2, 'GET', f'/api/jobs/{quote(job_id)}/download?sid={quote(sid)}'
+        )
+        assert st_dl2 == 200
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            assert any(name.endswith('.pdf') for name in zf.namelist())
+            assert any(name.endswith('.mid') for name in zf.namelist())
+
+        # Revise page & state API preserve saved edits and allow drafting with original token
+        st_rp2, html_rp2 = call(port2, 'GET', f'/revise/{quote(job_id)}?sid={quote(sid)}')
+        assert st_rp2 == 200 and tok.encode() in html_rp2
+        st_rs2, rstate2 = call(port2, 'GET', f'/api/revise/{quote(job_id)}?sid={quote(sid)}')
+        assert st_rs2 == 200
+        assert rstate2['title'] == 'Revised Title'
+        assert rstate2['byline'] == 'ByTester'
+        assert rstate2['bars'][0]['events'][0]['labels'] == ['snare']
+
+        draft_body2 = json.dumps({
+            'title': 'Revised Title 2',
+            'byline': 'ByTester',
+            'bars': [
+                {
+                    'bar_index': 0,
+                    'subdivision': 16,
+                    'events': [{'id': orig_eid, 'bar_tick': 0, 'labels': ['crash']}],
+                }
+            ],
+        }).encode('utf-8')
+        rev_headers = {'X-Session': sid, 'X-Token': tok, 'Content-Type': 'application/json'}
+        st_dr2, dr2 = call(
+            port2, 'POST', f'/api/revise/{quote(job_id)}/draft', draft_body2, headers=rev_headers
+        )
+        assert st_dr2 == 200 and dr2['title'] == 'Revised Title 2'
+
+        # Foreign session cannot access restored job
+        sid_other, _tok_other, _, _ = _open_hosted_session(port2)
+        other_hdr = {'Cookie': f'{server_mod.SESSION_COOKIE}={sid_other}', 'X-Session': sid_other}
+        assert call(port2, 'GET', f'/revise/{quote(job_id)}', headers=other_hdr)[0] == 403
+        assert call(port2, 'GET', f'/api/revise/{quote(job_id)}', headers=other_hdr)[0] == 403
+        assert (
+            call(port2, 'GET', f'/api/jobs/{quote(job_id)}/download', headers=other_hdr)[0] == 403
+        )
+
+        # Expired job, orphan outputs dir, and expired idle session were cleaned at startup
+        assert not exp_cache.exists()
+        assert not exp_out.exists()
+        assert not orphan_out.exists()
+        saved_sess2 = json.loads(
+            (state_dir / server_mod.HOSTED_SESSIONS_FILENAME).read_text(encoding='utf-8')
+        )
+        assert sid in saved_sess2['sessions']
+        assert 'expired_idle_sid' not in saved_sess2['sessions']
+
+        # Deleting the job clears persisted folders so instance #3 does not resurrect it
+        st_del, _ = call(
+            port2,
+            'DELETE',
+            f'/api/jobs/{quote(job_id)}',
+            headers={'X-Session': sid, 'X-Token': tok},
+        )
+        assert st_del == 200
+        assert not (state_dir / 'revise' / job_id).exists()
+        assert not (state_dir / 'outputs' / job_id).exists()
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+        app2.close()
+
+    srv3, app3, port3 = start_instance()
+    try:
+        st_s3, snap3 = call(port3, 'GET', f'/api/state?sid={quote(sid)}')
+        assert st_s3 == 200 and snap3['session_ok'] is True and snap3['jobs'] == []
+    finally:
+        srv3.shutdown()
+        srv3.server_close()
+        app3.close()
+
+    # Check flushDraft preserves draftDirty on transient error and retries on syncPendingDraft
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node executable not available')
+    retry_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const errorsSrc = fs.readFileSync(process.argv[1], 'utf8');
+const reviseSrc = fs.readFileSync(process.argv[2], 'utf8');
+let postDraftCalls = 0;
+function makeEl(id = '') {
+  return {
+    id, children: [], parentElement: null, hidden: false, disabled: false, checked: false,
+    value: '', textContent: '', src: '', href: '', scrollTop: 0, scrollLeft: 0,
+    clientWidth: 960, clientHeight: 800,
+    style: { setProperty() {} }, dataset: {},
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setAttribute() {}, append() {}, appendChild(n) { return n; }, replaceChildren() {},
+    addEventListener() {}, querySelectorAll: () => [],
+  };
+}
+const byId = new Map();
+const getEl = (id) => (byId.has(id) ? byId.get(id) : byId.set(id, makeEl(id)).get(id));
+getEl('export-modal').hidden = true;
+getEl('guide-modal').hidden = true;
+const ctx = vm.createContext({
+  console, Math, JSON, Set, Map, Array, Object, Number, String, Boolean, Promise, Error,
+  URLSearchParams,
+  document: {
+    documentElement: { dataset: {}, style: { setProperty() {} }, clientHeight: 800 },
+    body: { classList: { add() {}, remove() {}, toggle() {}, contains: () => false } },
+    title: '', activeElement: null, getElementById: getEl,
+    createElement: (t) => makeEl(t), createElementNS: () => makeEl(),
+    querySelector: (sel) => (
+      sel === 'meta[name=token]' ? { content: 'tok' }
+      : sel === 'meta[name=session]' ? { content: 'sess' }
+      : sel === 'meta[name=job-id]' ? { content: 'job1' } : null
+    ),
+    querySelectorAll: () => [], addEventListener() {},
+  },
+  navigator: { platform: 'MacIntel', language: 'zh-CN' },
+  localStorage: { getItem: () => null, setItem() {} },
+  location: { pathname: '/revise/job1', search: '', hash: '' },
+  history: { replaceState() {} },
+  Image: class { set src(_v) { if (this.onload) this.onload(); } },
+  fetch: async (url) => {
+    if (String(url).endsWith('/draft')) {
+      postDraftCalls += 1;
+      if (postDraftCalls === 1) throw new Error('network down');
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          diff: { modified: 1, added: 0, deleted: 0, layout_changed: false, meta_changed: false },
+          updated_at: 2, title: 'T', byline: '', revision: { modified: 1 },
+        }),
+      };
+    }
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        title: 'T', original_title: 'T', byline: '', original_byline: '', name: 't',
+        duration_seconds: 2, system_breaks: null, auto_system_breaks: [],
+        audio: { mix: false, drums: false }, video: { available: false, can_fetch: false },
+        kit: [], mutex_groups: [], original_bars: [],
+        bars: [{ bar_index: 0, bar_number: 1, duration_ticks: 1920,
+                 start_seconds: 0, end_seconds: 2, subdivision: 16, events: [] }],
+        render: { version: 'v1', layout: { pages: [], measures: [], rows: [] } },
+        out_dir: '', hosted: true, purposes: ['read'],
+      }),
+    };
+  },
+  innerWidth: 1280, innerHeight: 800, scrollY: 0, pageYOffset: 0,
+  addEventListener() {}, scrollTo() {}, setTimeout: () => 1, clearTimeout() {},
+  requestAnimationFrame: () => 1, cancelAnimationFrame() {}, matchMedia: null, TextDecoder,
+});
+ctx.window = ctx;
+ctx.globalThis = ctx;
+vm.runInContext(errorsSrc, ctx);
+vm.runInContext(
+  `${reviseSrc}\n;globalThis.__setDirty = () => { draftDirty = true; };`
+  + 'globalThis.__isDirty = () => draftDirty;'
+  + 'globalThis.__flush = () => flushDraft();'
+  + 'globalThis.__syncPending = () => syncPendingDraft();',
+  ctx,
+);
+(async () => {
+  await new Promise((r) => setImmediate(r));
+  ctx.__setDirty();
+  await ctx.__flush();
+  assert.strictEqual(postDraftCalls, 1);
+  assert.strictEqual(ctx.__isDirty(), true);
+  await ctx.__syncPending();
+  assert.strictEqual(postDraftCalls, 2);
+  assert.strictEqual(ctx.__isDirty(), false);
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    subprocess.run(
+        [
+            node,
+            '-e',
+            retry_js,
+            str(server_mod.STATIC_DIR / 'errors.js'),
+            str(server_mod.STATIC_DIR / 'revise.js'),
+        ],
+        check=True,
+    )
+
+
 
 
 
