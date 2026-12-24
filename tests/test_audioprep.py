@@ -853,3 +853,114 @@ def test_bs_roformer_rms_norm_fp16_zero_input_finite() -> None:
     if hasattr(F, 'rms_norm'):
         ref = F.rms_norm(x, (16,), w, eps=1e-12)
         assert float((out_x - ref).abs().max().item()) < 5e-3
+
+
+def test_beat_this_frontend_avoids_torchaudio_and_matches_mel_parity() -> None:
+    from beat_this.inference import aggregate_prediction as ref_agg
+    from beat_this.inference import split_piece as ref_split
+    from beat_this.preprocessing import LogMelSpect as RefLogMelSpect
+
+    from audioprep.beat_this import (
+        _aggregate_prediction,
+        _BeatThisLogMelSpect,
+        _split_piece,
+    )
+
+    rng = np.random.default_rng(7)
+    t_ax = np.arange(22050 * 4, dtype=np.float32) / 22050.0
+    wav_np = (
+        0.4 * np.sin(2.0 * np.pi * 220.0 * t_ax)
+        + 0.25 * np.sin(2.0 * np.pi * 1760.0 * t_ax)
+        + 0.05 * rng.normal(0.0, 1.0, size=t_ax.shape[0]).astype(np.float32)
+    )
+    wav_t = torch.from_numpy(wav_np)
+
+    ref_spect = RefLogMelSpect(device='cpu')
+    got_spect = _BeatThisLogMelSpect(device='cpu')
+    with torch.inference_mode():
+        ref_mel = ref_spect(wav_t).cpu().numpy()
+        got_mel = got_spect(wav_t).cpu().numpy()
+    assert got_mel.shape == ref_mel.shape
+    assert np.allclose(got_mel, ref_mel, atol=1e-5, rtol=1e-5)
+
+    for total_frames in (400, 3700):
+        spect = torch.randn((total_frames, 128), dtype=torch.float32)
+        ref_chunks, ref_starts = ref_split(spect, 1500, border_size=6, avoid_short_end=True)
+        got_chunks, got_starts = _split_piece(spect, 1500, border_size=6, avoid_short_end=True)
+        assert np.array_equal(got_starts, ref_starts)
+        assert len(got_chunks) == len(ref_chunks)
+        for g_c, r_c in zip(got_chunks, ref_chunks, strict=True):
+            assert torch.equal(g_c, r_c)
+
+        preds = [
+            {
+                'beat': torch.randn((c.shape[0],), dtype=torch.float32),
+                'downbeat': torch.randn((c.shape[0],), dtype=torch.float32),
+            }
+            for c in got_chunks
+        ]
+        ref_b, ref_db = ref_agg(
+            preds, ref_starts, total_frames, 1500, 6, 'keep_first', torch.device('cpu')
+        )
+        got_b, got_db = _aggregate_prediction(
+            preds, got_starts, total_frames, 1500, 6, 'keep_first', torch.device('cpu')
+        )
+        assert torch.allclose(got_b, ref_b, atol=1e-6)
+        assert torch.allclose(got_db, ref_db, atol=1e-6)
+
+    src_root = str(Path(__file__).resolve().parent.parent / 'src')
+    sub_code = """
+import sys
+import importlib.abc
+import numpy as np
+import torch
+from beat_this.model.beat_tracker import BeatThis
+from beat_this.model.postprocessor import Postprocessor
+from beat_this.utils import replace_state_dict_key
+from audioprep.beat_this import ResidentBeatThisEngine, _BeatThisLogMelSpect
+from audioprep.resources import ModelResourceError, require_beat_this_checkpoint
+
+
+class _BlockTorchAudio(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'torchaudio' or fullname.startswith('torchaudio.'):
+            raise OSError('Could not load this library: _torchaudio.pyd')
+        return None
+
+
+sys.meta_path.insert(0, _BlockTorchAudio())
+assert BeatThis is not None and Postprocessor is not None and replace_state_dict_key is not None
+
+mel_fn = _BeatThisLogMelSpect(device='cpu')
+mel = mel_fn(torch.randn((22050 * 2,), dtype=torch.float32))
+assert mel.ndim == 2 and mel.shape[1] == 128 and torch.isfinite(mel).all()
+assert 'torchaudio' not in sys.modules
+
+try:
+    require_beat_this_checkpoint(allow_download=False)
+except ModelResourceError:
+    ckpt_ready = False
+else:
+    ckpt_ready = True
+
+if ckpt_ready:
+    sr = 44100
+    n_samples = sr * 6
+    pulse = np.zeros((n_samples,), dtype=np.float32)
+    t_env = np.arange(sr // 5, dtype=np.float32) / float(sr)
+    kick_burst = np.sin(2.0 * np.pi * 100.0 * t_env) * np.exp(-25.0 * t_env)
+    for beat_idx in range(12):
+        start = int(beat_idx * 0.5 * sr)
+        end = min(n_samples, start + kick_burst.shape[0])
+        pulse[start:end] += kick_burst[: end - start]
+    eng = ResidentBeatThisEngine(device='cpu', precision='fp32', allow_download=False)
+    evidence = eng.analyze_mono(pulse, sr)
+    assert len(evidence.raw_beats) >= 2
+    assert 'torchaudio' not in sys.modules
+"""
+    subprocess.run(
+        [sys.executable, '-c', sub_code],
+        env={**os.environ, 'PYTHONPATH': src_root},
+        check=True,
+    )
+
