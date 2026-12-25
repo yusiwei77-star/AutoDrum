@@ -164,7 +164,7 @@ def _autodrum_version() -> str:
     try:
         return importlib.metadata.version('autodrum')
     except importlib.metadata.PackageNotFoundError:
-        return '0.1.1'
+        return '0.1.2'
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
