@@ -23,6 +23,12 @@ dataset/
 output/
 workspaces/
 benchmarks/
+hosted_state/
+hosted_outputs/
+hosted_contrib/
+hosted_donate/
+web_outputs/
+logs/
 AGENTS.md
 .playwright-cli/
 .wrangler/

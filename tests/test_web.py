@@ -1838,6 +1838,7 @@ def test_hosted_session_isolation_downloads_and_ttl(serve) -> None:
     assert _hosted_upload(port, sid_b, tok_b, 'b3.mp3', forwarded_for='198.51.100.2')[0] == 201
     st_cap, cap_err = _hosted_upload(port, sid_b, tok_b, 'b4.mp3', forwarded_for='198.51.100.2')
     assert st_cap == 429 and 'too many active jobs' in cap_err['error']
+    assert cap_err['code'] == 'session_active_limit' and cap_err['retry_after'] >= 1
 
     # Release worker and wait for Session A's job
     gate.set()
@@ -8128,6 +8129,78 @@ async function runCase({ seedSession, seedLocal, initialJobs, search }) {
     JSON.stringify({ sid: 'sid_saved', token: 'tok_saved' }),
   );
 
+  // waitForSessionReady blocks until async recovery completes; SSE onerror triggers state sync
+  let releaseRecovery;
+  const recoveryGate = new Promise((r) => { releaseRecovery = r; });
+  const esInstances = [];
+  const syncUrls = [];
+  const syncApplied = [];
+  let stateCallCount = 0;
+  const ctx3 = vm.createContext({
+    console, JSON, Set, Array, Object, Promise, RegExp, URLSearchParams,
+    encodeURIComponent,
+    document: {
+      querySelector: (sel) => {
+        if (sel === 'meta[name=token]') return { content: 'tok_new' };
+        if (sel === 'meta[name=session]') return { content: 'sid_new' };
+        return null;
+      },
+    },
+    location: { pathname: '/', search: '', hash: '' },
+    history: { replaceState() {} },
+    sessionStorage: makeStorage({}),
+    localStorage: makeStorage({
+      autodrum_hosted_session: JSON.stringify({ sid: 'sid_saved', token: 'tok_saved' }),
+    }),
+    state: { jobs: [] },
+    apply: (ev) => {
+      syncApplied.push(ev);
+      if (ev.type === 'state') ctx3.state = ev.state;
+    },
+    fetch: async (url) => {
+      syncUrls.push(String(url));
+      stateCallCount += 1;
+      if (stateCallCount === 1) await recoveryGate;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          session_ok: true,
+          jobs: [{ id: stateCallCount === 1 ? 'j_saved' : 'j_after_err' }],
+        }),
+      };
+    },
+    EventSource: class {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 1;
+        this.onmessage = null;
+        this.onerror = null;
+        esInstances.push(this);
+      }
+      close() { this.readyState = 2; }
+    },
+  });
+  ctx3.window = ctx3;
+  ctx3.globalThis = ctx3;
+  vm.runInContext(`${topMatch[0]}\n${sessMatch[0]}`, ctx3);
+  const startPromise = ctx3.startEvents();
+  let waiterResolved = false;
+  const waiter = ctx3.waitForSessionReady().then(() => { waiterResolved = true; });
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(waiterResolved, false);
+  releaseRecovery();
+  await Promise.all([startPromise, waiter]);
+  assert.strictEqual(waiterResolved, true);
+  assert.strictEqual(ctx3.state.jobs[0].id, 'j_saved');
+  assert.strictEqual(esInstances.length, 1);
+  assert.strictEqual(esInstances[0].url, '/api/events?sid=sid_saved');
+  esInstances[0].onerror();
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(syncUrls.length, 2);
+  assert.strictEqual(syncUrls[1], '/api/state?sid=sid_saved');
+  assert.strictEqual(ctx3.state.jobs[0].id, 'j_after_err');
+
   // Tab that already has server-matched active jobs keeps its own session
   const c2 = await runCase({
     seedSession: {},
@@ -9697,6 +9770,691 @@ vm.runInNewContext([
 
   assert.ok(LANG.zh.uploadingProgress(1, 1, 50, '5.0 MB', '10.0 MB').includes('50%'));
   assert.strictEqual(LANG.zh.uploadingVerifying(1, 1), '正在校验音频…');
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    subprocess.run([node, '-e', vm_js, str(server_mod.STATIC_DIR / 'app.js')], check=True)
+
+
+def test_hosted_delete_and_clear_copy_warns_server_deletion() -> None:
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node executable not available')
+
+    vm_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const appSrc = fs.readFileSync(process.argv[1], 'utf8');
+const textMatch = appSrc.match(/const TEXT = \{[\s\S]*?\n\};\n/);
+const fnMatch = appSrc.match(
+  /async function removeJob\(job\)[\s\S]*?async function clearHistory\(\) \{[\s\S]*?\n\}/,
+);
+assert.ok(textMatch && fnMatch);
+
+async function runMode(hosted, lang) {
+  const confirms = [];
+  const says = [];
+  const calls = [];
+  const ctx = vm.createContext({
+    console, JSON, Number, Boolean, String, Array, Object, Promise, encodeURIComponent,
+    ON_MAC: true,
+    navigator: { platform: 'MacIntel', language: 'zh-CN' },
+    state: {
+      hosted,
+      jobs: [
+        { id: 'j1', filename: 'a.mp3', status: 'done', cache_bytes: 1024, revision: {} },
+        {
+          id: 'j2', filename: 'b.mp3', status: 'done',
+          cache_bytes: 2048, revision: { modified: 2 },
+        },
+        { id: 'j3', filename: 'c.mp3', status: 'error', cache_bytes: 0, revision: {} },
+      ],
+    },
+    lang,
+    t: (key, ...args) => {
+      const v = ctx.TEXT[ctx.lang][key];
+      return typeof v === 'function' ? v(...args) : v;
+    },
+    diffParts: (rev) => (rev && rev.modified ? [`m:${rev.modified}`] : []),
+    megabytes: (b) => `${Math.round(b / 1000)} KB`,
+    say: (msg, isErr) => says.push({ msg, isErr: Boolean(isErr) }),
+    api: async (method, path) => {
+      calls.push({ method, path });
+      return { removed: 3, freed_bytes: 3072 };
+    },
+  });
+  ctx.window = {
+    confirm: (msg) => { confirms.push(msg); return true; },
+  };
+  vm.runInContext(`${textMatch[0]}\nthis.TEXT = TEXT;\n${fnMatch[0]}`, ctx);
+
+  await ctx.removeJob(ctx.state.jobs[0]);
+  await ctx.removeJob(ctx.state.jobs[1]);
+  await ctx.removeJob(ctx.state.jobs[2]);
+  await ctx.clearHistory();
+  return { confirms, says, calls };
+}
+
+(async () => {
+  const hz = await runMode(true, 'zh');
+  assert.strictEqual(hz.confirms.length, 3);
+  assert.ok(hz.confirms[0].includes('服务器上的乐谱、视频和修订记录将被删除'));
+  assert.ok(!hz.confirms[0].includes('已导出的乐谱文件会保留'));
+  assert.ok(hz.confirms[1].includes('包含已保存的修订记录'));
+  assert.ok(hz.confirms[1].includes('服务器上的乐谱、视频和修订记录将被删除'));
+  assert.ok(hz.confirms[2].includes('服务器上的乐谱、视频和修订记录将被删除'));
+  assert.strictEqual(hz.says[0].msg, '已清空 3 条记录');
+
+  const he = await runMode(true, 'en');
+  assert.strictEqual(he.confirms.length, 3);
+  assert.ok(he.confirms[0].includes('from the server'));
+  assert.ok(he.confirms[2].includes('from the server'));
+  assert.strictEqual(he.says[0].msg, 'Cleared 3 records');
+
+  const lz = await runMode(false, 'zh');
+  assert.strictEqual(lz.confirms.length, 2);
+  assert.ok(lz.confirms[0].includes('已导出的乐谱文件会保留'));
+  assert.ok(lz.confirms[1].includes('已导出的乐谱文件都会保留'));
+  assert.ok(lz.says[0].msg.includes('已导出的乐谱文件不受影响'));
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    subprocess.run([node, '-e', vm_js, str(server_mod.STATIC_DIR / 'app.js')], check=True)
+
+
+def test_revise_autosave_validation_retry_and_unload_protection() -> None:
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node executable not available')
+
+    vm_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const errorsSrc = fs.readFileSync(process.argv[1], 'utf8');
+const reviseSrc = fs.readFileSync(process.argv[2], 'utf8');
+
+function makeEl(id = '') {
+  return {
+    id, children: [], parentElement: null, hidden: false, disabled: false, checked: false,
+    value: '', textContent: '', src: '', href: '', scrollTop: 0, scrollLeft: 0,
+    clientWidth: 960, clientHeight: 800, onclick: null,
+    style: { setProperty() {} }, dataset: {},
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setAttribute() {}, append() {}, appendChild(n) { return n; }, replaceChildren() {},
+    addEventListener() {}, querySelectorAll: () => [],
+  };
+}
+
+const byId = new Map();
+const getEl = (id) => (byId.has(id) ? byId.get(id) : byId.set(id, makeEl(id)).get(id));
+getEl('export-modal').hidden = true;
+getEl('guide-modal').hidden = true;
+
+const winListeners = new Map();
+const docListeners = new Map();
+const timers = [];
+let nextTimerId = 1;
+const fetchCalls = [];
+let draftMode = 'invalid_json';
+
+const ctx = vm.createContext({
+  console, Math, JSON, Set, Map, Array, Object, Number, String, Boolean, Promise, Error,
+  URLSearchParams,
+  document: {
+    visibilityState: 'visible',
+    documentElement: { dataset: {}, style: { setProperty() {} }, clientHeight: 800 },
+    body: { classList: { add() {}, remove() {}, toggle() {}, contains: () => false } },
+    title: '', activeElement: null, getElementById: getEl,
+    createElement: (t) => makeEl(t), createElementNS: () => makeEl(),
+    querySelector: (sel) => (
+      sel === 'meta[name=token]' ? { content: 'tok' }
+      : sel === 'meta[name=session]' ? { content: 'sess' }
+      : sel === 'meta[name=job-id]' ? { content: 'job1' } : null
+    ),
+    querySelectorAll: () => [],
+    addEventListener: (name, fn) => {
+      if (!docListeners.has(name)) docListeners.set(name, []);
+      docListeners.get(name).push(fn);
+    },
+  },
+  navigator: { platform: 'MacIntel', language: 'zh-CN' },
+  localStorage: { getItem: () => null, setItem() {} },
+  location: { pathname: '/revise/job1', search: '', hash: '' },
+  history: { replaceState() {} },
+  Image: class { set src(_v) { if (this.onload) this.onload(); } },
+  fetch: async (url, init) => {
+    fetchCalls.push({ url: String(url), init: init || {} });
+    if (String(url).endsWith('/draft')) {
+      if (draftMode === 'invalid_json') {
+        return {
+          ok: true, status: 200,
+          json: async () => { throw new SyntaxError('Unexpected token <'); },
+        };
+      }
+      if (draftMode === 'empty_obj') {
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      if (draftMode === 'forbidden') {
+        return { ok: false, status: 403, json: async () => ({ error: 'expired' }) };
+      }
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          diff: { modified: 1, added: 0, deleted: 0, layout_changed: false, meta_changed: false },
+          updated_at: 3, title: 'T', byline: '', revision: { modified: 1 },
+        }),
+      };
+    }
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        title: 'T', original_title: 'T', byline: '', original_byline: '', name: 't',
+        duration_seconds: 2, system_breaks: null, auto_system_breaks: [],
+        audio: { mix: false, drums: false }, video: { available: false, can_fetch: false },
+        kit: [], mutex_groups: [], original_bars: [],
+        bars: [{ bar_index: 0, bar_number: 1, duration_ticks: 1920,
+                 start_seconds: 0, end_seconds: 2, subdivision: 16, events: [] }],
+        render: { version: 'v1', layout: { pages: [], measures: [], rows: [] } },
+        out_dir: '', hosted: true, purposes: ['read'],
+      }),
+    };
+  },
+  innerWidth: 1280, innerHeight: 800, scrollY: 0, pageYOffset: 0,
+  addEventListener: (name, fn) => {
+    if (!winListeners.has(name)) winListeners.set(name, []);
+    winListeners.get(name).push(fn);
+  },
+  scrollTo() {},
+  setTimeout: (fn, ms) => {
+    const id = nextTimerId++;
+    timers.push({ id, fn, ms, cleared: false });
+    return id;
+  },
+  clearTimeout: (id) => {
+    const hit = timers.find((x) => x.id === id);
+    if (hit) hit.cleared = true;
+  },
+  requestAnimationFrame: () => 1, cancelAnimationFrame() {}, matchMedia: null, TextDecoder,
+});
+ctx.window = ctx;
+ctx.globalThis = ctx;
+vm.runInContext(errorsSrc, ctx);
+vm.runInContext(
+  `${reviseSrc}\n;globalThis.__setDirty = () => { draftDirty = true; };`
+  + 'globalThis.__isDirty = () => draftDirty;'
+  + 'globalThis.__hasUnsaved = () => hasUnsavedDraft();'
+  + 'globalThis.__flush = () => flushDraft();'
+  + 'globalThis.__resetRetry = () => { saveRetryAttempts = 0; clearSaveRetryTimer(); };',
+  ctx,
+);
+
+(async () => {
+  await new Promise((r) => setImmediate(r));
+
+  // 1. HTTP 200 with invalid JSON must NOT report saved and must schedule retry
+  draftMode = 'invalid_json';
+  ctx.__setDirty();
+  await ctx.__flush();
+  assert.strictEqual(ctx.__isDirty(), true);
+  assert.strictEqual(ctx.__hasUnsaved(), true);
+  assert.ok(!getEl('notice-text').textContent.includes('已同步乐谱'));
+  assert.ok(getEl('notice-text').textContent.includes('自动重试'));
+  assert.strictEqual(getEl('notice-reveal').hidden, false);
+  assert.strictEqual(getEl('notice-reveal').textContent, '立即重试');
+  const retryTimer1 = timers.find((x) => !x.cleared && x.ms === 2000);
+  assert.ok(retryTimer1);
+
+  // 2. HTTP 200 with empty object {} must also fail validation
+  ctx.__resetRetry();
+  draftMode = 'empty_obj';
+  await ctx.__flush();
+  assert.strictEqual(ctx.__isDirty(), true);
+  assert.ok(!getEl('notice-text').textContent.includes('已同步乐谱'));
+
+  // 3. Retry succeeds -> clears dirty and shows 已同步乐谱; beforeunload allows leaving
+  draftMode = 'ok';
+  const latestRetry = [...timers].reverse().find((x) => !x.cleared && x.ms === 2000);
+  assert.ok(latestRetry);
+  latestRetry.fn();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(ctx.__isDirty(), false);
+  assert.strictEqual(ctx.__hasUnsaved(), false);
+  assert.strictEqual(getEl('notice-text').textContent, '已同步乐谱');
+  const cleanEv = {
+    prevented: false,
+    returnValue: null,
+    preventDefault() { this.prevented = true; },
+  };
+  for (const fn of winListeners.get('beforeunload') || []) fn(cleanEv);
+  assert.strictEqual(cleanEv.prevented, false);
+
+  // 4. When unsaved, beforeunload warns & pagehide fires keepalive POST
+  ctx.__setDirty();
+  const beforeEv = {
+    prevented: false,
+    returnValue: null,
+    preventDefault() { this.prevented = true; },
+  };
+  for (const fn of winListeners.get('beforeunload') || []) fn(beforeEv);
+  assert.strictEqual(beforeEv.prevented, true);
+  assert.strictEqual(beforeEv.returnValue, '');
+  const beforeCount = fetchCalls.length;
+  for (const fn of winListeners.get('pagehide') || []) fn();
+  assert.strictEqual(fetchCalls.length, beforeCount + 1);
+  assert.strictEqual(fetchCalls[fetchCalls.length - 1].init.keepalive, true);
+
+  // 5. HTTP 403 must NOT schedule automatic retry
+  const timersBefore403 = timers.length;
+  draftMode = 'forbidden';
+  ctx.__setDirty();
+  await ctx.__flush();
+  assert.strictEqual(ctx.__isDirty(), true);
+  assert.strictEqual(timers.length, timersBefore403);
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    subprocess.run(
+        [
+            node,
+            '-e',
+            vm_js,
+            str(server_mod.STATIC_DIR / 'errors.js'),
+            str(server_mod.STATIC_DIR / 'revise.js'),
+        ],
+        check=True,
+    )
+
+
+def test_hosted_quota_returns_retry_after_and_max_active_jobs(serve, tmp_path: Path) -> None:
+    gate = threading.Event()
+    app, port = serve(
+        lambda: FakePipeline(gate),
+        hosted=True,
+        max_upload_bytes=1024 * 1024,
+        max_duration_seconds=None,
+        rate_max_uploads=2,
+        rate_window_seconds=120.0,
+        max_queue_jobs=10,
+    )
+    _, local_snap = call(serve(lambda: FakePipeline())[1], 'GET', '/api/state')
+    assert local_snap['max_active_jobs'] is None
+
+    sid_a, tok_a, _, _ = _open_hosted_session(port)
+    _, hosted_snap = call(port, 'GET', '/api/state', headers={'X-Session': sid_a})
+    assert hosted_snap['max_active_jobs'] == server_mod.HOSTED_MAX_ACTIVE_JOBS
+
+    # Trigger per-IP rate limit (2 uploads in 120s window)
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    try:
+        for i in range(2):
+            conn.request(
+                'POST',
+                '/api/jobs',
+                body=b'ID3',
+                headers={
+                    'Content-Length': '3',
+                    'X-Session': sid_a,
+                    'X-Token': tok_a,
+                    'X-File-Name': f'r{i}.mp3',
+                    'X-Kind': 'song',
+                    'X-Purposes': 'dev',
+                    'X-Forwarded-For': '198.51.100.44',
+                },
+            )
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 201
+        conn.request(
+            'POST',
+            '/api/jobs',
+            body=b'ID3',
+            headers={
+                'Content-Length': '3',
+                'X-Session': sid_a,
+                'X-Token': tok_a,
+                'X-File-Name': 'r2.mp3',
+                'X-Kind': 'song',
+                'X-Purposes': 'dev',
+                'X-Forwarded-For': '198.51.100.44',
+            },
+        )
+        resp = conn.getresponse()
+        body = json.loads(resp.read().decode())
+        retry_hdr = resp.getheader('Retry-After')
+        assert resp.status == 429
+        assert retry_hdr is not None and int(retry_hdr) >= 1
+        assert body['code'] == 'rate_limit'
+        assert 1 <= int(body['retry_after']) <= 120
+    finally:
+        conn.close()
+
+    # Check global queue full returns 503 + server_busy + Retry-After
+    app_busy, port_busy = serve(
+        lambda: FakePipeline(gate),
+        hosted=True,
+        max_upload_bytes=1024 * 1024,
+        max_duration_seconds=None,
+        max_queue_jobs=1,
+    )
+    sid_b, tok_b, _, _ = _open_hosted_session(port_busy)
+    conn2 = http.client.HTTPConnection('127.0.0.1', port_busy, timeout=10)
+    try:
+        for idx, expected_status in ((0, 201), (1, 503)):
+            conn2.request(
+                'POST',
+                '/api/jobs',
+                body=b'ID3',
+                headers={
+                    'Content-Length': '3',
+                    'X-Session': sid_b,
+                    'X-Token': tok_b,
+                    'X-File-Name': f'q{idx}.mp3',
+                    'X-Kind': 'song',
+                    'X-Purposes': 'dev',
+                },
+            )
+            resp = conn2.getresponse()
+            data = json.loads(resp.read().decode())
+            assert resp.status == expected_status
+            if expected_status == 503:
+                assert data['code'] == 'server_busy'
+                assert int(resp.getheader('Retry-After') or '0') >= 1
+                assert int(data['retry_after']) >= 1
+    finally:
+        conn2.close()
+        gate.set()
+        app_busy.close()
+        app.close()
+
+
+def test_upload_timeouts_cancel_and_hosted_batch_queue() -> None:
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node executable not available')
+
+    vm_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const appSrc = fs.readFileSync(process.argv[1], 'utf8');
+const textMatch = appSrc.match(/const TEXT = \{[\s\S]*?\n\};\n/);
+const parseJsonMatch = appSrc.match(/function parseJsonSafe[\s\S]*?^\}/m);
+const xhrFnMatch = appSrc.match(/function uploadFileWithProgress[\s\S]*?^\}/m);
+const queueMatch = appSrc.match(
+  /function createCancelSignal\(\)[\s\S]*?async function runUploadBatch[\s\S]*?^\}/m,
+);
+assert.ok(textMatch && parseJsonMatch && xhrFnMatch && queueMatch);
+
+// Part A: uploadFileWithProgress stall / verify timeout / cancel / 429 retryAfter
+(async () => {
+  const LANG = {};
+  vm.runInNewContext(`${textMatch[0]}; out.zh = TEXT.zh; out.en = TEXT.en;`, {
+    out: LANG, ON_MAC: true, navigator: { platform: 'MacIntel' },
+  });
+
+  class FakeXHR {
+    constructor() {
+      this.headers = {};
+      this.respHeaders = {};
+      this.upload = {};
+      this.status = 0;
+      this.statusText = '';
+      this.responseText = '';
+      this.aborted = false;
+    }
+    open(method, path) { this.method = method; this.path = path; }
+    setRequestHeader(k, v) { this.headers[k] = v; }
+    getResponseHeader(k) { return this.respHeaders[k] || ''; }
+    abort() {
+      this.aborted = true;
+      if (typeof this.onabort === 'function') this.onabort();
+    }
+    send(body) { FakeXHR.handler(this, body); }
+  }
+
+  const xhrCtx = vm.createContext({
+    Promise, Set, Map, Array, Object, Number, String, Boolean, TypeError, Error, JSON, Math, RegExp,
+    setTimeout, clearTimeout,
+    activeToken: 'tok_x',
+    activeSid: 'sid_x',
+    XMLHttpRequest: FakeXHR,
+    t: (k, ...a) => (typeof LANG.zh[k] === 'function' ? LANG.zh[k](...a) : LANG.zh[k]),
+    formatUserError: (err, opts = {}) => `${opts.status || ''}:${err?.message || err}`,
+  });
+  vm.runInContext([parseJsonMatch[0], xhrFnMatch[0]].join('\n'), xhrCtx);
+
+  // A1: stall timeout aborts XHR
+  FakeXHR.handler = () => {};
+  await assert.rejects(
+    xhrCtx.uploadFileWithProgress('/api/jobs', { size: 1000 }, {}, null, {
+      stallTimeoutMs: 25, verifyTimeoutMs: 200,
+    }),
+    (err) => err.code === 'stall_timeout' && err.uncertain === false,
+  );
+
+  // A2: steady progress resets stall timer so healthy slow upload completes
+  FakeXHR.handler = (xhr) => {
+    setTimeout(
+      () => xhr.upload.onprogress({ lengthComputable: true, loaded: 300, total: 1000 }),
+      20,
+    );
+    setTimeout(
+      () => xhr.upload.onprogress({ lengthComputable: true, loaded: 700, total: 1000 }),
+      40,
+    );
+    setTimeout(() => {
+      xhr.status = 201;
+      xhr.responseText = JSON.stringify({ id: 'ok_slow' });
+      xhr.onload();
+    }, 60);
+  };
+  const okSlow = await xhrCtx.uploadFileWithProgress('/api/jobs', { size: 1000 }, {}, null, {
+    stallTimeoutMs: 40, verifyTimeoutMs: 200,
+  });
+  assert.strictEqual(okSlow.id, 'ok_slow');
+
+  // A3: verifying timeout aborts XHR with uncertain=true
+  FakeXHR.handler = (xhr) => {
+    setTimeout(() => {
+      xhr.upload.onprogress({ lengthComputable: true, loaded: 1000, total: 1000 });
+      xhr.upload.onload();
+    }, 5);
+  };
+  await assert.rejects(
+    xhrCtx.uploadFileWithProgress('/api/jobs', { size: 1000 }, {}, null, {
+      stallTimeoutMs: 200, verifyTimeoutMs: 25,
+    }),
+    (err) => err.code === 'verify_timeout' && err.uncertain === true,
+  );
+
+  // A4: cancel signal aborts XHR immediately
+  const abortCbs = new Set();
+  const sig = {
+    aborted: false,
+    addEventListener: (e, fn) => { if (e === 'abort') abortCbs.add(fn); },
+    removeEventListener: (e, fn) => { if (e === 'abort') abortCbs.delete(fn); },
+    abort() { this.aborted = true; for (const fn of [...abortCbs]) fn(); },
+  };
+  let lastXhr = null;
+  FakeXHR.handler = (xhr) => { lastXhr = xhr; };
+  const cancelPromise = xhrCtx.uploadFileWithProgress(
+    '/api/jobs', { size: 1000 }, {}, null, { signal: sig, stallTimeoutMs: 500 },
+  );
+  setTimeout(() => sig.abort(), 10);
+  await assert.rejects(cancelPromise, (err) => err.cancelled === true);
+  assert.strictEqual(lastXhr.aborted, true);
+
+  // A5: 429 extracts code & retryAfter from Retry-After header when body omits it
+  FakeXHR.handler = (xhr) => {
+    xhr.status = 429;
+    xhr.respHeaders['Retry-After'] = '12';
+    xhr.responseText = JSON.stringify({ error: 'upload rate limit exceeded', code: 'rate_limit' });
+    xhr.onload();
+  };
+  await assert.rejects(
+    xhrCtx.uploadFileWithProgress('/api/jobs', { size: 10 }, {}),
+    (err) => err.status === 429 && err.code === 'rate_limit' && err.retryAfter === 12,
+  );
+
+  // Part B: runUploadBatch hosted auto-queue, rate limit countdown, cancel, reconciliation
+  function makeBatchEnv(uploadImpl, syncImpl) {
+    const messages = [];
+    const waiters = new Set();
+    const pending = [];
+    const state = { hosted: true, max_active_jobs: 3, jobs: [] };
+    const ctx = vm.createContext({
+      Promise, Set, Map, Array, Object, Number, String, Boolean,
+      TypeError, Error, JSON, Math, RegExp,
+      encodeURIComponent, setTimeout, clearTimeout,
+      state,
+      pending,
+      stateChangeWaiters: waiters,
+      activeEventSource: { readyState: 1 },
+      t: (k, ...a) => (typeof LANG.zh[k] === 'function' ? LANG.zh[k](...a) : LANG.zh[k]),
+      megabytes: (b) => `${(b / 1e6).toFixed(1)} MB`,
+      say: (msg, isErr) => messages.push({ msg, isErr: Boolean(isErr) }),
+      renderPending() {},
+      $: () => null,
+      syncStateFromServer: async () => {
+        const res = await syncImpl(state);
+        if (res && Array.isArray(res.jobs)) {
+          state.jobs = res.jobs;
+          for (const fn of [...waiters]) fn();
+        }
+        return res;
+      },
+      uploadFileWithProgress: uploadImpl,
+      api: async () => ({}),
+    });
+    vm.runInContext(queueMatch[0], ctx);
+    ctx.__notify = () => { for (const fn of [...waiters]) fn(); };
+    return { ctx, state, pending, messages };
+  }
+
+  // B1: 5 files with max_active_jobs=3 submits 3, waits, then submits 4 & 5 as slots free
+  const submittedNames = [];
+  const env1 = makeBatchEnv(
+    async (_path, file) => {
+      submittedNames.push(file.name);
+      const job = { id: `j_${file.name}`, filename: file.name, status: 'queued' };
+      env1.state.jobs.push(job);
+      env1.ctx.__notify();
+      return { id: job.id, name: file.name };
+    },
+    async (st) => ({ jobs: st.jobs }),
+  );
+  const items5 = [1, 2, 3, 4, 5].map((i) => ({
+    type: 'file', path: `s${i}.mp3`, stem: `s${i}`, title: `s${i}`,
+    file: { name: `s${i}.mp3`, size: 1000 },
+  }));
+  env1.pending.push(...items5);
+  const batchPromise = env1.ctx.runUploadBatch(items5, {
+    chosen: ['read'], purposes: 'read', pollMs: 50, tickMs: 10,
+  });
+  await new Promise((r) => setTimeout(r, 35));
+  assert.strictEqual(submittedNames.length, 3);
+  assert.ok(env1.messages.some((m) => m.msg.includes('等待当前任务完成后自动继续')));
+  // Finish 2 active jobs via SSE -> remaining 2 auto-submit
+  env1.state.jobs[0].status = 'done';
+  env1.state.jobs[1].status = 'done';
+  env1.ctx.__notify();
+  await batchPromise;
+  assert.strictEqual(submittedNames.length, 5);
+  assert.strictEqual(env1.ctx.pending.length, 0);
+
+  // B2: 429 rate_limit triggers countdown and auto-resumes to finish batch
+  let rlHits = 0;
+  const env2 = makeBatchEnv(
+    async (_path, file) => {
+      if (file.name === 'r2.mp3' && rlHits === 0) {
+        rlHits += 1;
+        const err = new Error('upload rate limit exceeded');
+        err.status = 429;
+        err.code = 'rate_limit';
+        err.retryAfter = 2;
+        throw err;
+      }
+      const job = { id: `j_${file.name}`, filename: file.name, status: 'done' };
+      env2.state.jobs.push(job);
+      return { id: job.id, name: file.name };
+    },
+    async (st) => ({ jobs: st.jobs }),
+  );
+  const items2 = [1, 2].map((i) => ({
+    type: 'file', path: `r${i}.mp3`, stem: `r${i}`, title: `r${i}`,
+    file: { name: `r${i}.mp3`, size: 1000 },
+  }));
+  env2.pending.push(...items2);
+  await env2.ctx.runUploadBatch(items2, {
+    chosen: ['read'], purposes: 'read', pollMs: 30, tickMs: 10,
+  });
+  assert.strictEqual(rlHits, 1);
+  assert.strictEqual(env2.ctx.pending.length, 0);
+  assert.ok(env2.messages.some((m) => m.msg.includes('触发上传频率限制')));
+
+  // B3: Cancel during rate-limit countdown stops immediately and keeps remaining file
+  const env3 = makeBatchEnv(
+    async () => {
+      const err = new Error('upload rate limit exceeded');
+      err.status = 429;
+      err.code = 'rate_limit';
+      err.retryAfter = 30;
+      throw err;
+    },
+    async (st) => ({ jobs: st.jobs }),
+  );
+  const items3 = [{
+    type: 'file', path: 'c1.mp3', stem: 'c1', title: 'c1', file: { name: 'c1.mp3', size: 1000 },
+  }];
+  env3.pending.push(...items3);
+  const sig3 = env3.ctx.createCancelSignal();
+  setTimeout(() => sig3.abort(), 25);
+  await env3.ctx.runUploadBatch(items3, {
+    chosen: ['read'], purposes: 'read', signal: sig3, tickMs: 20,
+  });
+  assert.strictEqual(env3.ctx.pending.length, 1);
+  assert.ok(env3.messages[env3.messages.length - 1].msg.includes('已取消上传'));
+
+  // B4: Uncertain verify_timeout reconciles existing server job without failing
+  const env4 = makeBatchEnv(
+    async () => {
+      const err = new Error('verify timeout');
+      err.code = 'verify_timeout';
+      err.uncertain = true;
+      throw err;
+    },
+    async () => ({ jobs: [{ id: 'j_srv', filename: 'u1.mp3', status: 'running' }] }),
+  );
+  const items4 = [{
+    type: 'file', path: 'u1.mp3', stem: 'u1', title: 'u1', file: { name: 'u1.mp3', size: 1000 },
+  }];
+  env4.pending.push(...items4);
+  await env4.ctx.runUploadBatch(items4, { chosen: ['read'], purposes: 'read' });
+  assert.strictEqual(env4.ctx.pending.length, 0);
+  assert.ok(env4.messages[env4.messages.length - 1].msg.includes('服务器已收到任务'));
+
+  // B5: Uncertain verify_timeout with NO matching server job surfaces error
+  const env5 = makeBatchEnv(
+    async () => {
+      const err = new Error('verify timeout');
+      err.code = 'verify_timeout';
+      err.uncertain = true;
+      throw err;
+    },
+    async () => ({ jobs: [] }),
+  );
+  const items5b = [{
+    type: 'file', path: 'u2.mp3', stem: 'u2', title: 'u2', file: { name: 'u2.mp3', size: 1000 },
+  }];
+  env5.pending.push(...items5b);
+  await assert.rejects(
+    env5.ctx.runUploadBatch(items5b, { chosen: ['read'], purposes: 'read' }),
+    (err) => err.code === 'verify_timeout',
+  );
+  assert.strictEqual(env5.ctx.pending.length, 1);
 })().catch((err) => { console.error(err); process.exit(1); });
 """
     subprocess.run([node, '-e', vm_js, str(server_mod.STATIC_DIR / 'app.js')], check=True)

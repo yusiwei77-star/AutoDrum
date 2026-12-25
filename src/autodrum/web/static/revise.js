@@ -122,6 +122,10 @@ const TEXT = {
     noChanges: '未修改',
     saving: '正在重排并保存…',
     saved: '已同步乐谱',
+    invalidResponse: '服务器返回内容异常，保存结果未能确认',
+    saveInvalidResponse: '未能确认保存结果，修改仍在本地保留，请重试',
+    retrySave: '立即重试',
+    saveFailedRetrying: (msg, sec) => `${msg}（${sec} 秒后自动重试）`,
     barChoice: (barNum) => `第 ${barNum} 小节`,
     multiChoice: (n) => `已选 ${n} 处`,
     flamShort: '装饰音',
@@ -253,6 +257,10 @@ const TEXT = {
     noChanges: 'Unchanged',
     saving: 'Rendering MuseScore…',
     saved: 'Synced',
+    invalidResponse: 'Server returned an invalid response; save could not be confirmed',
+    saveInvalidResponse: 'Save could not be confirmed; your edits are kept locally—please retry',
+    retrySave: 'Retry now',
+    saveFailedRetrying: (msg, sec) => `${msg} (retrying in ${sec}s)`,
     barChoice: (barNum) => `Bar ${barNum}`,
     multiChoice: (n) => `${n} hits`,
     flamShort: 'Flam',
@@ -371,6 +379,9 @@ let skipPauseSnap = false;
 let undoStack = [];
 let redoStack = [];
 let saveTimer = null;
+let saveRetryTimer = null;
+let saveRetryAttempts = 0;
+const SAVE_RETRY_DELAYS_MS = [2000, 5000, 10000, 20000];
 let syncRunning = false;
 let syncPromise = null;
 let renderedBarsSnapshot = null;
@@ -422,15 +433,31 @@ async function api(method, path, body, headers = {}, opts = {}) {
   } catch (err) {
     throw new Error(formatUserError(err, { context }));
   }
-  const data = await res.json().catch(() => ({}));
+  let data = {};
+  let jsonOk = true;
+  try {
+    data = await res.json();
+  } catch {
+    data = {};
+    jsonOk = false;
+  }
   if (res.status === 403) {
-    throw new Error(formatUserError(data.error || t('reload'), { status: res.status, context }));
+    const err = new Error(formatUserError(data?.error || t('reload'), { status: res.status, context }));
+    err.status = res.status;
+    throw err;
   }
   if (!res.ok) {
-    throw new Error(formatUserError(data.error || res.statusText || `HTTP ${res.status}`, {
+    const err = new Error(formatUserError(data?.error || res.statusText || `HTTP ${res.status}`, {
       status: res.status,
       context,
     }));
+    err.status = res.status;
+    throw err;
+  }
+  if (!jsonOk || !data || typeof data !== 'object' || Array.isArray(data)) {
+    const err = new Error(formatUserError(t('invalidResponse'), { status: res.status, context }));
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
@@ -575,7 +602,7 @@ async function revealPathInHost(targetPath, onMessage) {
   }
 }
 
-function setNotice(text, { isError = false, revealPath = null } = {}) {
+function setNotice(text, { isError = false, revealPath = null, actionLabel = null, onAction = null } = {}) {
   const box = $('notice');
   const txt = $('notice-text');
   const btn = $('notice-reveal');
@@ -589,6 +616,10 @@ function setNotice(text, { isError = false, revealPath = null } = {}) {
     btn.onclick = () => revealPathInHost(revealPath, (msg, err) => {
       setNotice(msg, { isError: err, revealPath });
     });
+  } else if (actionLabel && typeof onAction === 'function') {
+    btn.hidden = false;
+    btn.textContent = actionLabel;
+    btn.onclick = onAction;
   } else {
     btn.hidden = true;
     btn.onclick = null;
@@ -1088,11 +1119,72 @@ function applyRenderUpdate(nextRender, syncedBars = null) {
   renderDrumStrip();
 }
 
+function clearSaveRetryTimer() {
+  if (saveRetryTimer) {
+    clearTimeout(saveRetryTimer);
+    saveRetryTimer = null;
+  }
+}
+
+function hasUnsavedDraft() {
+  return Boolean(saveTimer || saveRetryTimer || draftDirty || syncRunning);
+}
+
+function isRetryableSaveError(err) {
+  if (err && (err.status === 400 || err.status === 403 || err.status === 404)) {
+    return false;
+  }
+  return true;
+}
+
+function isValidDraftResponse(res) {
+  if (!res || typeof res !== 'object') return false;
+  if (res.updated_at === undefined || res.updated_at === null) return false;
+  if (!res.revision || typeof res.revision !== 'object') return false;
+  if (res.render !== undefined) {
+    if (!res.render || typeof res.render !== 'object') return false;
+    if (!res.render.layout || !Array.isArray(res.render.layout.pages)) return false;
+  }
+  return true;
+}
+
+function flushDraftKeepalive() {
+  if (!rev || syncRunning || (!saveTimer && !draftDirty)) return;
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  clearSaveRetryTimer();
+  let body;
+  try {
+    body = JSON.stringify(buildDraftPayload());
+  } catch {
+    return;
+  }
+  if (body.length <= 60000 && typeof fetch === 'function') {
+    const headers = { 'X-Token': TOKEN, 'Content-Type': 'application/json' };
+    if (SESSION) headers['X-Session'] = SESSION;
+    try {
+      Promise.resolve(fetch(`/api/revise/${encodeURIComponent(JOB_ID)}/draft`, {
+        method: 'POST',
+        headers,
+        body,
+        keepalive: true,
+      })).catch(() => {});
+    } catch {
+      /* ignore keepalive errors during unload */
+    }
+    return;
+  }
+  void flushDraft();
+}
+
 function flushDraft() {
   if (saveTimer) {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
+  clearSaveRetryTimer();
   if (syncRunning) {
     draftDirty = true;
     return syncPromise || Promise.resolve();
@@ -1114,6 +1206,11 @@ function flushDraft() {
           { 'Content-Type': 'application/json' },
           { context: 'draft' },
         );
+        if (!isValidDraftResponse(res)) {
+          const invalidErr = new Error(t('saveInvalidResponse'));
+          invalidErr.status = 200;
+          throw invalidErr;
+        }
         if (seq === renderSeq && res.render) {
           await preloadRender(res.render);
           if (seq === renderSeq) applyRenderUpdate(res.render, sentBars);
@@ -1126,13 +1223,34 @@ function flushDraft() {
           }
         }
       }
+      saveRetryAttempts = 0;
+      clearSaveRetryTimer();
       setNotice(t('saved'));
       window.setTimeout(() => {
         if ($('notice-text').textContent === t('saved')) setNotice('');
       }, 1200);
     } catch (err) {
       draftDirty = true;
-      setNotice(formatUserError(err, { context: 'draft' }), { isError: true });
+      const errMsg = formatUserError(err, { context: 'draft' });
+      const triggerRetry = () => {
+        clearSaveRetryTimer();
+        saveRetryAttempts = 0;
+        void flushDraft();
+      };
+      if (isRetryableSaveError(err) && saveRetryAttempts < SAVE_RETRY_DELAYS_MS.length) {
+        const delayMs = SAVE_RETRY_DELAYS_MS[saveRetryAttempts];
+        saveRetryAttempts += 1;
+        saveRetryTimer = window.setTimeout(() => {
+          saveRetryTimer = null;
+          if (draftDirty && !syncRunning) void flushDraft();
+        }, delayMs);
+        setNotice(
+          t('saveFailedRetrying', errMsg, Math.round(delayMs / 1000)),
+          { isError: true, actionLabel: t('retrySave'), onAction: triggerRetry },
+        );
+      } else {
+        setNotice(errMsg, { isError: true, actionLabel: t('retrySave'), onAction: triggerRetry });
+      }
     } finally {
       syncRunning = false;
     }
@@ -1145,6 +1263,8 @@ function refreshDiffAndSave({ immediate = false } = {}) {
   renderDiffBadge();
   renderHudOverlays();
   draftDirty = true;
+  clearSaveRetryTimer();
+  saveRetryAttempts = 0;
   if (saveTimer) {
     clearTimeout(saveTimer);
     saveTimer = null;
@@ -1154,6 +1274,32 @@ function refreshDiffAndSave({ immediate = false } = {}) {
   } else {
     saveTimer = window.setTimeout(flushDraft, 450);
   }
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('beforeunload', (event) => {
+    if (!hasUnsavedDraft()) return;
+    flushDraftKeepalive();
+    event.preventDefault();
+    event.returnValue = '';
+  });
+  window.addEventListener('pagehide', () => {
+    if (saveTimer || draftDirty) flushDraftKeepalive();
+  });
+  window.addEventListener('online', () => {
+    if (draftDirty && !syncRunning) {
+      clearSaveRetryTimer();
+      saveRetryAttempts = 0;
+      void flushDraft();
+    }
+  });
+}
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && saveTimer) {
+      void flushDraft();
+    }
+  });
 }
 
 // MuseScore Layout & spos Coordinate Mapping --------------------------------------------------
@@ -2791,7 +2937,7 @@ function renderControls() {
 // Actions & Modal ------------------------------------------------------------------------------
 
 async function syncPendingDraft() {
-  if (saveTimer || draftDirty) {
+  if (saveTimer || saveRetryTimer || draftDirty) {
     await flushDraft();
   } else if (syncPromise) {
     await syncPromise;
@@ -3759,6 +3905,7 @@ function renderBatchBar() {
 async function navigateToBatchSong(targetId) {
   if (!targetId || targetId === JOB_ID) return;
   await flushDraft();
+  if (draftDirty) return;
   location.href = `/revise/${encodeURIComponent(targetId)}`;
 }
 

@@ -106,6 +106,62 @@ def test_decode_audio_stereo_44k_soundfile_and_ffmpeg_fallback(
         decode_audio_stereo_44k(fake_mp3)
 
 
+def test_decode_audio_stereo_44k_vbr_mp3_truncation_tolerance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import audioprep.decode as decode_mod
+
+    monkeypatch.setattr(decode_mod, 'find_ffmpeg', lambda: '/usr/bin/ffmpeg')
+    sample_rate = 44100
+    stderr_payload: bytes = b''
+
+    def make_fake_run(decoded_seconds: float):
+        n_frames = int(round(decoded_seconds * sample_rate))
+        raw_bytes = np.zeros(n_frames * 2, dtype='<f4').tobytes()
+
+        def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=raw_bytes, stderr=stderr_payload)
+
+        return _fake_run
+
+    # Use a compact 100s clip vs header estimate 100.5s? Test exact production ratio via helper
+    assert not decode_mod._is_truncated_decode(Path('song.mp3'), 346.7, 348.4, stderr_text='')
+    assert decode_mod._is_truncated_decode(
+        Path('song.mp3'), 346.7, 348.4, stderr_text='Header missing'
+    )
+    assert decode_mod._is_truncated_decode(Path('song.mp3'), 330.0, 348.4, stderr_text='')
+    assert decode_mod._is_truncated_decode(Path('song.wav'), 346.7, 348.4, stderr_text='')
+    assert decode_mod._is_truncated_decode(Path('song.mp3'), 2.0, 10.0, stderr_text='')
+
+    # End-to-end through decode_audio_stereo_44k (small buffers for speed)
+    fake_mp3 = tmp_path / 'vbr.mp3'
+    fake_mp3.write_bytes(b'ID3dummy')
+    fake_wav = tmp_path / 'exact.wav'
+    fake_wav.write_bytes(b'RIFFdummy')
+
+    # 100s nominal vs 98.5s decoded (1.5% drift <= 2%) passes with clean stderr
+    monkeypatch.setattr(decode_mod, '_duration_seconds', lambda _p: 100.0)
+    stderr_payload = b''
+    monkeypatch.setattr(decode_mod.subprocess, 'run', make_fake_run(98.5))
+    got = decode_audio_stereo_44k(fake_mp3)
+    assert abs(got.shape[1] / float(sample_rate) - 98.5) < 0.01
+
+    # Same 1.5s gap fails if ffmpeg emitted stderr warnings
+    stderr_payload = b'Invalid data found when processing input\n'
+    with pytest.raises(RuntimeError, match='decoded audio truncated'):
+        decode_audio_stereo_44k(fake_mp3)
+
+    # Same 1.5s gap fails on exact-frame container (.wav)
+    stderr_payload = b''
+    with pytest.raises(RuntimeError, match='decoded audio truncated'):
+        decode_audio_stereo_44k(fake_wav)
+
+    # >2% missing fails even with clean stderr on .mp3
+    monkeypatch.setattr(decode_mod.subprocess, 'run', make_fake_run(94.0))
+    with pytest.raises(RuntimeError, match='decoded audio truncated'):
+        decode_audio_stereo_44k(fake_mp3)
+
+
 def test_decode_audio_stereo_44k_wraps_ffmpeg_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

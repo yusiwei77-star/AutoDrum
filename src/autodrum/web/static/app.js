@@ -46,20 +46,33 @@ const TEXT = {
     purpose: '用途', read: '看谱', edit: '改谱', daw: '编曲', dev: '开发',
     videoExportHint: '动态鼓谱视频（MP4）可在扒谱完成后进入「修订鼓谱」导出',
     removeCacheTip: '移除此记录并清理本地修订缓存（已导出的乐谱文件不受影响）',
+    removeCacheTipHosted: '移除此记录并删除服务器上的乐谱、视频和修订记录',
     clearHistory: '清空历史',
     clearHistoryTip: '清空已完成与失败记录并清理本地修订缓存（已导出的乐谱文件不受影响）',
+    clearHistoryTipHosted: '清空已完成与失败记录并删除服务器上的乐谱、视频和修订记录',
     historySummary: (n, sizeText) => (sizeText ? `历史记录 · ${n} 首 · 缓存 ${sizeText}` : `已完成 · ${n} 首`),
     confirmRemoveEdited: (name) => `“${name}”包含已保存的修订记录，移除后将删除本地修订缓存（已导出的乐谱文件会保留）。确定移除吗？`,
+    confirmRemoveHosted: (name, hasEdits) => (
+      hasEdits
+        ? `“${name}”包含已保存的修订记录。移除后，服务器上的乐谱、视频和修订记录将被删除，请提前下载需要保留的文件。确定移除吗？`
+        : `移除“${name}”后，服务器上的乐谱、视频和修订记录将被删除，请提前下载需要保留的文件。确定移除吗？`
+    ),
     confirmClearHistory: (n, sizeText, editedCount) => {
       const cachePart = sizeText ? `并释放约 ${sizeText} 本地修订缓存` : '';
       const editPart = editedCount > 0 ? `其中有 ${editedCount} 首包含修订记录，` : '';
       return `确定清空全部 ${n} 条历史记录${cachePart}吗？${editPart}已导出的乐谱文件都会保留。`;
     },
+    confirmClearHistoryHosted: (n, editedCount) => (
+      `确定清空全部 ${n} 条记录吗？`
+      + `${editedCount > 0 ? `其中有 ${editedCount} 首包含修订记录，` : ''}`
+      + '清空后，服务器上的乐谱、视频和修订记录将被删除，请提前下载需要保留的文件。'
+    ),
     clearedHistory: (n, sizeText) => (
       sizeText
         ? `已清理 ${n} 条记录（释放 ${sizeText} 缓存，已导出的乐谱文件不受影响）`
         : `已清理 ${n} 条记录`
     ),
+    clearedHistoryHosted: (n) => `已清空 ${n} 条记录`,
     change: '更改…', start: '开始扒谱', remove: '移除',
     byline: '署名', bylineHint: '比如：扒谱 张三', titleLabel: '标题',
     editTitle: '改标题', titleHint: '谱面标题和文件名',
@@ -72,6 +85,24 @@ const TEXT = {
     ),
     uploadingVerifying: (i, n) => (n > 1 ? `正在校验音频 ${i}/${n}…` : '正在校验音频…'),
     submitting: (i, n) => `提交中 ${i}/${n}`,
+    cancelUpload: '取消',
+    uploadCancelled: '已取消上传',
+    uploadCancelledRemaining: (n) => `已取消上传，剩余 ${n} 首已保留在列表中`,
+    uploadStallTimeout: '上传长时间无进展，已自动中止，请检查网络后重试',
+    uploadVerifyTimeout: '音频校验超时，已核对服务器状态且未发现重复任务，请重试',
+    uploadRecoveredAfterDrop: '网络抖动但服务器已收到任务，已自动同步列表',
+    uploadWaitingSlot: (done, total) => `已提交 ${done}/${total} 首，等待当前任务完成后自动继续…`,
+    uploadRateLimitWait: (sec, rem) => {
+      const s = Math.max(1, Math.ceil(sec));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      const dur = m > 0 ? (r > 0 ? `${m} 分 ${r} 秒` : `${m} 分钟`) : `${s} 秒`;
+      return `触发上传频率限制，${dur}后自动继续（剩余 ${rem} 首）…`;
+    },
+    uploadBusyWait: (sec, rem) => {
+      const s = Math.max(1, Math.ceil(sec));
+      return `服务器繁忙，${s} 秒后自动重试（剩余 ${rem} 首）…`;
+    },
     loading: (i, n, step) => `加载模型 ${i}/${n} · ${step}`,
     ready: (device) => `就绪 · ${device}`,
     loadFailed: (msg) => `模型加载失败：${msg}`,
@@ -137,20 +168,33 @@ const TEXT = {
     purpose: 'Files for', read: 'Reading', edit: 'Editing', daw: 'Arranging', dev: 'Development',
     videoExportHint: 'Dynamic score videos (MP4) can be exported in "Revise score" after transcription',
     removeCacheTip: 'Remove record and clear local revision cache (exported score files are kept)',
+    removeCacheTipHosted: 'Remove record and delete scores, videos, and revision history from the server',
     clearHistory: 'Clear history',
     clearHistoryTip: 'Clear finished/failed records and local revision cache (exported score files are kept)',
+    clearHistoryTipHosted: 'Clear finished/failed records and delete scores, videos, and revision history from the server',
     historySummary: (n, sizeText) => (sizeText ? `History · ${n} song${n === 1 ? '' : 's'} · ${sizeText} cache` : `Finished · ${n} song${n === 1 ? '' : 's'}`),
     confirmRemoveEdited: (name) => `"${name}" has saved revisions. Removing it deletes the local revision cache (exported score files are kept). Remove anyway?`,
+    confirmRemoveHosted: (name, hasEdits) => (
+      hasEdits
+        ? `"${name}" has saved revisions. Removing it deletes the score, videos, and revision history from the server—download anything you want to keep first. Remove anyway?`
+        : `Removing "${name}" deletes the score, videos, and revision history from the server—download anything you want to keep first. Remove anyway?`
+    ),
     confirmClearHistory: (n, sizeText, editedCount) => {
       const cachePart = sizeText ? ` and free ${sizeText} of local revision cache` : '';
       const editPart = editedCount > 0 ? ` ${editedCount} include saved revisions.` : '';
       return `Clear all ${n} finished record${n === 1 ? '' : 's'}${cachePart}?${editPart} Exported score files are kept.`;
     },
+    confirmClearHistoryHosted: (n, editedCount) => (
+      `Clear all ${n} record${n === 1 ? '' : 's'}?`
+      + `${editedCount > 0 ? ` ${editedCount} include saved revisions.` : ''}`
+      + ' This deletes the scores, videos, and revision history from the server—download anything you want to keep first.'
+    ),
     clearedHistory: (n, sizeText) => (
       sizeText
         ? `Cleared ${n} record${n === 1 ? '' : 's'} (freed ${sizeText} cache; exported files kept)`
         : `Cleared ${n} record${n === 1 ? '' : 's'}`
     ),
+    clearedHistoryHosted: (n) => `Cleared ${n} record${n === 1 ? '' : 's'}`,
     change: 'Change…', start: 'Transcribe', remove: 'Remove',
     byline: 'Byline', bylineHint: 'e.g. Transcribed by Alex', titleLabel: 'Title',
     editTitle: 'Edit title', titleHint: 'Score title and file name',
@@ -163,6 +207,24 @@ const TEXT = {
     ),
     uploadingVerifying: (i, n) => (n > 1 ? `Checking audio ${i}/${n}…` : 'Checking audio…'),
     submitting: (i, n) => `Submitting ${i}/${n}`,
+    cancelUpload: 'Cancel',
+    uploadCancelled: 'Upload cancelled',
+    uploadCancelledRemaining: (n) => `Upload cancelled; ${n} file${n === 1 ? '' : 's'} kept in queue`,
+    uploadStallTimeout: 'Upload stalled with no progress and was stopped; check your connection and retry',
+    uploadVerifyTimeout: 'Audio verification timed out (checked server—no duplicate job found); please retry',
+    uploadRecoveredAfterDrop: 'Connection blipped, but the server received the job and the list has been synced',
+    uploadWaitingSlot: (done, total) => `Submitted ${done}/${total} — waiting for an active job to finish…`,
+    uploadRateLimitWait: (sec, rem) => {
+      const s = Math.max(1, Math.ceil(sec));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      const dur = m > 0 ? (r > 0 ? `${m}m ${r}s` : `${m}m`) : `${s}s`;
+      return `Upload rate limit reached — resuming in ${dur} (${rem} left)…`;
+    },
+    uploadBusyWait: (sec, rem) => {
+      const s = Math.max(1, Math.ceil(sec));
+      return `Server is busy — retrying in ${s}s (${rem} left)…`;
+    },
     loading: (i, n, step) => `Loading models ${i}/${n} · ${step}`,
     ready: (device) => `Ready · ${device}`,
     loadFailed: (msg) => `Models failed to load: ${msg}`,
@@ -233,7 +295,7 @@ let themePref = store.get('theme');
 function loadInitialState() {
   const defaults = {
     jobs: [], warmup: {}, musescore: true, offline: false, hosted: false,
-    url_downloads: true, max_upload_bytes: null, max_duration_seconds: null, output_dir: '',
+    url_downloads: true, max_upload_bytes: null, max_duration_seconds: null, max_active_jobs: null, output_dir: '',
     donate: [],
   };
   const node = $('initial-state');
@@ -318,14 +380,29 @@ async function api(method, path, body, headers = {}, opts = {}) {
     throw new Error(formatUserError(err, { context }));
   }
   const data = await response.json().catch(() => ({}));
+  const rawRetry = Number(data.retry_after);
+  const hdrRetry = Number(response.headers?.get?.('Retry-After'));
+  const retryAfter = Number.isFinite(rawRetry) && rawRetry > 0
+    ? Math.ceil(rawRetry)
+    : (Number.isFinite(hdrRetry) && hdrRetry > 0 ? Math.ceil(hdrRetry) : null);
   if (response.status === 403) {
-    throw new Error(formatUserError(data.error || t('reload'), { status: response.status, context }));
+    const err = new Error(formatUserError(data.error || t('reload'), { status: response.status, context }));
+    err.status = response.status;
+    err.code = data.code || '';
+    err.retryAfter = retryAfter;
+    err.rawError = data.error || '';
+    throw err;
   }
   if (!response.ok) {
-    throw new Error(formatUserError(data.error || response.statusText || `HTTP ${response.status}`, {
+    const err = new Error(formatUserError(data.error || response.statusText || `HTTP ${response.status}`, {
       status: response.status,
       context,
     }));
+    err.status = response.status;
+    err.code = data.code || '';
+    err.retryAfter = retryAfter;
+    err.rawError = data.error || '';
+    throw err;
   }
   return data;
 }
@@ -340,52 +417,156 @@ function parseJsonSafe(raw) {
   }
 }
 
-function uploadFileWithProgress(path, file, headers = {}, onProgress = null) {
+function uploadFileWithProgress(path, file, headers = {}, onProgress = null, opts = {}) {
+  const signal = opts?.signal || null;
+  const stallTimeoutMs = Number.isFinite(opts?.stallTimeoutMs) ? opts.stallTimeoutMs : 30000;
+  const verifyTimeoutMs = Number.isFinite(opts?.verifyTimeoutMs) ? opts.verifyTimeoutMs : 45000;
+  const makeErr = (msg, extra = {}) => {
+    const err = new Error(msg);
+    Object.assign(err, extra);
+    return err;
+  };
+  if (signal?.aborted) {
+    return Promise.reject(makeErr(t('uploadCancelled'), {
+      code: 'cancelled', cancelled: true, phase: 'uploading',
+    }));
+  }
   if (typeof XMLHttpRequest !== 'function') {
     return api('POST', path, file, headers, { context: 'upload' });
   }
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    let settled = false;
+    let phase = 'uploading';
+    let lastLoaded = 0;
+    let timer = null;
+    let abortReason = null;
+
+    const clearTimer = () => {
+      if (timer !== null && typeof clearTimeout === 'function') {
+        clearTimeout(timer);
+      }
+      timer = null;
+    };
+    const cleanup = () => {
+      clearTimer();
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onSignalAbort);
+      }
+    };
+    const handleFailure = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (abortReason === 'cancelled') {
+        reject(makeErr(t('uploadCancelled'), {
+          code: 'cancelled', cancelled: true, phase,
+        }));
+        return;
+      }
+      if (abortReason === 'stall') {
+        reject(makeErr(t('uploadStallTimeout'), {
+          code: 'stall_timeout', phase: 'uploading', uncertain: false,
+        }));
+        return;
+      }
+      if (abortReason === 'verify_timeout') {
+        reject(makeErr(t('uploadVerifyTimeout'), {
+          code: 'verify_timeout', phase: 'verifying', uncertain: true,
+        }));
+        return;
+      }
+      reject(makeErr(formatUserError(
+        new TypeError('Failed to fetch'), { context: 'upload' },
+      ), { code: 'network', phase, uncertain: phase === 'verifying' }));
+    };
+    const armTimer = (ms, reason) => {
+      clearTimer();
+      if (ms > 0 && typeof setTimeout === 'function') {
+        timer = setTimeout(() => {
+          if (settled) return;
+          abortReason = reason;
+          if (typeof xhr.abort === 'function') xhr.abort();
+          else handleFailure();
+        }, ms);
+      }
+    };
+    const onSignalAbort = () => {
+      if (settled) return;
+      abortReason = 'cancelled';
+      if (typeof xhr.abort === 'function') xhr.abort();
+      else handleFailure();
+    };
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onSignalAbort);
+    }
+
     xhr.open('POST', path, true);
     if (activeToken) xhr.setRequestHeader('X-Token', activeToken);
     if (activeSid) xhr.setRequestHeader('X-Session', activeSid);
     for (const [key, val] of Object.entries(headers)) xhr.setRequestHeader(key, val);
     const totalFallback = Number(file?.size) || 0;
-    if (xhr.upload && typeof onProgress === 'function') {
+    if (xhr.upload) {
       xhr.upload.onprogress = (e) => {
         const total = e.lengthComputable && e.total > 0 ? e.total : totalFallback;
         const loaded = total > 0 ? Math.min(total, e.loaded || 0) : (e.loaded || 0);
-        onProgress({
-          loaded,
-          total,
-          phase: total > 0 && loaded >= total ? 'verifying' : 'uploading',
-        });
+        const nextPhase = total > 0 && loaded >= total ? 'verifying' : 'uploading';
+        if (nextPhase === 'verifying') {
+          if (phase !== 'verifying') {
+            phase = 'verifying';
+            armTimer(verifyTimeoutMs, 'verify_timeout');
+          }
+        } else if (loaded > lastLoaded) {
+          lastLoaded = loaded;
+          armTimer(stallTimeoutMs, 'stall');
+        }
+        if (typeof onProgress === 'function') {
+          onProgress({ loaded, total, phase: nextPhase });
+        }
       };
       xhr.upload.onload = () => {
-        onProgress({ loaded: totalFallback, total: totalFallback, phase: 'verifying' });
+        phase = 'verifying';
+        armTimer(verifyTimeoutMs, 'verify_timeout');
+        if (typeof onProgress === 'function') {
+          onProgress({ loaded: totalFallback, total: totalFallback, phase: 'verifying' });
+        }
       };
     }
     xhr.onload = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       const data = parseJsonSafe(xhr.responseText);
+      const rawRetry = Number(data.retry_after);
+      const hdrVal = typeof xhr.getResponseHeader === 'function'
+        ? xhr.getResponseHeader('Retry-After')
+        : '';
+      const hdrRetry = Number(hdrVal);
+      const retryAfter = Number.isFinite(rawRetry) && rawRetry > 0
+        ? Math.ceil(rawRetry)
+        : (Number.isFinite(hdrRetry) && hdrRetry > 0 ? Math.ceil(hdrRetry) : null);
       if (xhr.status === 403) {
-        reject(new Error(formatUserError(data.error || t('reload'), {
+        reject(makeErr(formatUserError(data.error || t('reload'), {
           status: xhr.status, context: 'upload',
-        })));
+        }), {
+          status: xhr.status, code: data.code || '', retryAfter, rawError: data.error || '',
+        }));
         return;
       }
       if (xhr.status < 200 || xhr.status >= 300) {
-        reject(new Error(formatUserError(data.error || xhr.statusText || `HTTP ${xhr.status}`, {
+        reject(makeErr(formatUserError(data.error || xhr.statusText || `HTTP ${xhr.status}`, {
           status: xhr.status, context: 'upload',
-        })));
+        }), {
+          status: xhr.status, code: data.code || '', retryAfter, rawError: data.error || '',
+        }));
         return;
       }
       resolve(data);
     };
-    const fail = () => reject(new Error(formatUserError(
-      new TypeError('Failed to fetch'), { context: 'upload' },
-    )));
-    xhr.onerror = fail;
-    xhr.onabort = fail;
+    xhr.onerror = handleFailure;
+    xhr.onabort = handleFailure;
+    xhr.ontimeout = handleFailure;
+    armTimer(stallTimeoutMs, 'stall');
     xhr.send(file);
   });
 }
@@ -562,7 +743,13 @@ function revisionView(job) {
 
 async function removeJob(job) {
   const hasEdits = job.status === 'done' && diffParts(job.revision || {}).length > 0;
-  if (hasEdits && !window.confirm(t('confirmRemoveEdited', job.filename))) return;
+  if (state.hosted) {
+    if (job.status === 'done' && !window.confirm(t('confirmRemoveHosted', job.filename, hasEdits))) {
+      return;
+    }
+  } else if (hasEdits && !window.confirm(t('confirmRemoveEdited', job.filename))) {
+    return;
+  }
   try {
     await api('DELETE', `/api/jobs/${encodeURIComponent(job.id)}`, undefined, {}, { context: 'remove' });
   } catch (err) {
@@ -580,7 +767,10 @@ async function clearHistory() {
     (job) => job.status === 'done' && diffParts(job.revision || {}).length > 0,
   ).length;
   const sizeText = totalBytes > 0 ? megabytes(totalBytes) : '';
-  if (!window.confirm(t('confirmClearHistory', finished.length, sizeText, editedCount))) return;
+  const confirmMsg = state.hosted
+    ? t('confirmClearHistoryHosted', finished.length, editedCount)
+    : t('confirmClearHistory', finished.length, sizeText, editedCount);
+  if (!window.confirm(confirmMsg)) return;
   try {
     const res = await api(
       'POST',
@@ -591,7 +781,9 @@ async function clearHistory() {
     );
     if (res && res.removed > 0) {
       const freedText = res.freed_bytes > 0 ? megabytes(res.freed_bytes) : '';
-      say(t('clearedHistory', res.removed, freedText));
+      say(state.hosted
+        ? t('clearedHistoryHosted', res.removed)
+        : t('clearedHistory', res.removed, freedText));
     }
   } catch (err) {
     say(err.message, true);
@@ -708,7 +900,7 @@ function jobView(job) {
     foot.push(el('button', {
       type: 'button',
       class: 'plain job-remove',
-      title: state.hosted ? '' : t('removeCacheTip'),
+      title: state.hosted ? t('removeCacheTipHosted') : t('removeCacheTip'),
       onclick: () => removeJob(job),
     }, t('remove')));
   }
@@ -793,7 +985,9 @@ function renderAddUrl() {
 
 function renderStart() {
   const hasInput = pending.length > 0 || (urlDownloadsAllowed() && $('url').value.trim().length > 0);
-  $('start').disabled = uploading || resolving || !hasInput || !chosenPurposes().length;
+  $('start').disabled = uploading || resolving || sessionResolving || !hasInput || !chosenPurposes().length;
+  const cancelBtn = $('cancel-upload');
+  if (cancelBtn) cancelBtn.hidden = !uploading;
 }
 
 function renderJobs() {
@@ -810,7 +1004,7 @@ function renderJobs() {
         el('button', {
           type: 'button',
           class: 'plain',
-          title: state.hosted ? '' : t('clearHistoryTip'),
+          title: state.hosted ? t('clearHistoryTipHosted') : t('clearHistoryTip'),
           onclick: clearHistory,
         }, t('clearHistory'))),
     );
@@ -1131,6 +1325,8 @@ function say(text, isError = false) {
 
 // Live updates --------------------------------------------------------------------------------
 
+const stateChangeWaiters = new Set();
+
 function apply(event) {
   if (event.type === 'state') {
     state = event.state;
@@ -1146,9 +1342,17 @@ function apply(event) {
     state.jobs = state.jobs.filter((job) => job.id !== event.id);
   }
   render();
+  for (const notify of [...stateChangeWaiters]) {
+    try { notify(); } catch { /* ignore waiter error */ }
+  }
 }
 
 const HOSTED_SESSION_KEY = 'autodrum_hosted_session';
+let sessionReadyPromise = null;
+let sessionResolving = false;
+let activeEventSource = null;
+let stateSyncTimer = null;
+let stateSyncInflight = null;
 
 function readSavedHostedSessions() {
   const out = [];
@@ -1190,37 +1394,123 @@ function writeSavedHostedSession(sid, token) {
   }
 }
 
-async function startEvents() {
-  if (!activeSid) {
-    new EventSource('/api/events').onmessage = (m) => apply(JSON.parse(m.data));
+function syncStateFromServer() {
+  if (stateSyncInflight) return stateSyncInflight;
+  const url = activeSid ? `/api/state?sid=${encodeURIComponent(activeSid)}` : '/api/state';
+  const task = (async () => {
+    try {
+      const res = await fetch(url, { cache: 'no-store' });
+      const data = await res.json().catch(() => null);
+      if (
+        res.ok
+        && data
+        && typeof data === 'object'
+        && Array.isArray(data.jobs)
+        && (!activeSid || data.session_ok !== false)
+      ) {
+        apply({ type: 'state', state: data });
+        return data;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      stateSyncInflight = null;
+    }
+  })();
+  stateSyncInflight = task;
+  return task;
+}
+
+function scheduleStateSync(delayMs = 1500) {
+  if (typeof setTimeout !== 'function') {
+    void syncStateFromServer();
     return;
   }
-  const hasCurrentJobs = Array.isArray(state.jobs) && state.jobs.length > 0;
-  if (!hasCurrentJobs) {
-    const savedList = readSavedHostedSessions();
-    for (const saved of savedList) {
-      if (saved.sid === activeSid) break;
-      try {
-        const res = await fetch(`/api/state?sid=${encodeURIComponent(saved.sid)}`, { cache: 'no-store' });
-        const data = await res.json().catch(() => null);
-        if (res.ok && data && data.session_ok === true) {
-          activeSid = saved.sid;
-          activeToken = saved.token;
-          apply({ type: 'state', state: data });
-          break;
-        }
-      } catch {
-        /* ignore network hiccup and try next candidate or current page session */
-      }
-    }
+  if (stateSyncTimer !== null) return;
+  stateSyncTimer = setTimeout(() => {
+    stateSyncTimer = null;
+    void syncStateFromServer();
+  }, delayMs);
+}
+
+async function waitForSessionReady() {
+  if (!sessionReadyPromise) return;
+  try {
+    await sessionReadyPromise;
+  } catch {
+    /* session recovery fallback already handled */
   }
-  writeSavedHostedSession(activeSid, activeToken);
-  new EventSource(`/api/events?sid=${encodeURIComponent(activeSid)}`).onmessage = (m) => (
-    apply(JSON.parse(m.data))
-  );
+}
+
+function attachEventStream(url) {
+  if (activeEventSource && typeof activeEventSource.close === 'function') {
+    try { activeEventSource.close(); } catch { /* ignore */ }
+  }
+  const es = new EventSource(url);
+  es.onmessage = (m) => {
+    try {
+      apply(JSON.parse(m.data));
+    } catch {
+      /* ignore malformed frame */
+    }
+  };
+  es.onerror = () => scheduleStateSync(1500);
+  activeEventSource = es;
+}
+
+async function startEvents() {
+  if (!activeSid) {
+    sessionReadyPromise = Promise.resolve();
+    attachEventStream('/api/events');
+    return sessionReadyPromise;
+  }
+  const run = (async () => {
+    sessionResolving = true;
+    if (typeof renderStart === 'function') renderStart();
+    try {
+      const hasCurrentJobs = Array.isArray(state.jobs) && state.jobs.length > 0;
+      if (!hasCurrentJobs) {
+        const savedList = readSavedHostedSessions();
+        for (const saved of savedList) {
+          if (saved.sid === activeSid) break;
+          try {
+            const res = await fetch(`/api/state?sid=${encodeURIComponent(saved.sid)}`, { cache: 'no-store' });
+            const data = await res.json().catch(() => null);
+            if (res.ok && data && data.session_ok === true) {
+              activeSid = saved.sid;
+              activeToken = saved.token;
+              apply({ type: 'state', state: data });
+              break;
+            }
+          } catch {
+            /* ignore network hiccup and try next candidate or current page session */
+          }
+        }
+      }
+      writeSavedHostedSession(activeSid, activeToken);
+    } finally {
+      sessionResolving = false;
+      if (typeof renderStart === 'function') renderStart();
+    }
+    attachEventStream(`/api/events?sid=${encodeURIComponent(activeSid)}`);
+  })();
+  sessionReadyPromise = run;
+  return run;
 }
 
 startEvents();
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    const hasActiveJob = (state.jobs || []).some(
+      (j) => j.status === 'queued' || j.status === 'downloading' || j.status === 'running',
+    );
+    if (activeEventSource?.readyState === 2 || hasActiveJob) {
+      void syncStateFromServer();
+    }
+  });
+}
 
 // Choosing files ------------------------------------------------------------------------------
 
@@ -1492,34 +1782,169 @@ themeQuery?.addEventListener?.('change', () => {
   if (!themePref) renderThemeBtn();
 });
 
-$('start').addEventListener('click', async () => {
-  if (urlDownloadsAllowed() && $('url').value.trim()) {
-    const ok = await addUrl();
-    if (!ok) return;
+function createCancelSignal() {
+  const listeners = new Set();
+  const signal = {
+    aborted: false,
+    abort() {
+      if (signal.aborted) return;
+      signal.aborted = true;
+      for (const fn of [...listeners]) {
+        try { fn(); } catch { /* ignore abort listener error */ }
+      }
+      listeners.clear();
+    },
+    addEventListener(ev, fn) {
+      if (ev === 'abort' && typeof fn === 'function') listeners.add(fn);
+    },
+    removeEventListener(ev, fn) {
+      if (ev === 'abort') listeners.delete(fn);
+    },
+  };
+  return signal;
+}
+
+function countActiveSessionJobs() {
+  return (state.jobs || []).filter(
+    (j) => j.status === 'queued' || j.status === 'downloading' || j.status === 'running',
+  ).length;
+}
+
+function hostedMaxActiveJobs() {
+  if (!state.hosted) return Infinity;
+  const n = Number(state.max_active_jobs);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 3;
+}
+
+function classifyQuotaWait(err) {
+  if (!state.hosted || !err) return null;
+  const status = Number(err.status);
+  const code = String(err.code || '');
+  const text = String(err.rawError || err.message || '');
+  const retry = Number.isFinite(err.retryAfter) && err.retryAfter > 0 ? Math.ceil(err.retryAfter) : null;
+  if (status === 429 && (code === 'session_active_limit' || /too many active jobs/i.test(text))) {
+    return { kind: 'slot', retryAfter: retry || 10 };
   }
-  if (!pending.length) return;
-  const kind = kindInputs.find((input) => input.checked).value;
-  const chosen = chosenPurposes();
-  const purposes = chosen.join(',');
-  const byline = chosen.includes('read') || chosen.includes('edit') ? $('byline').value.trim() : '';
-  const out = state.hosted ? '' : $('out').value.trim();
-  if (!state.hosted) store.set('out', out);
-  store.set('byline', $('byline').value.trim());
-  uploading = true;
-  renderAddUrl();
-  renderPending();
-  const batch = [...pending];
+  if (status === 429 && (code === 'rate_limit' || /rate limit/i.test(text))) {
+    return { kind: 'rate_limit', retryAfter: retry || 60 };
+  }
+  if (status === 503 && (code === 'server_busy' || /server is busy/i.test(text))) {
+    return { kind: 'busy', retryAfter: retry || 15 };
+  }
+  return null;
+}
+
+async function reconcileUncertainUpload(item, beforeIds) {
+  const fresh = await syncStateFromServer();
+  const jobs = Array.isArray(fresh?.jobs) ? fresh.jobs : (Array.isArray(state.jobs) ? state.jobs : []);
+  const baseName = String(item?.path || '').split('/').pop();
+  const title = String(item?.title || '').trim();
+  for (const job of jobs) {
+    if (!job || !job.id || beforeIds.has(job.id)) continue;
+    if (
+      (item.path && job.filename === item.path)
+      || (baseName && job.filename === baseName)
+      || (title && job.filename === title)
+      || (item.url && job.source_url === item.url)
+    ) {
+      return job;
+    }
+  }
+  return null;
+}
+
+function waitInterruptible(ms, signal, { wakeOnState = false } = {}) {
+  if (signal?.aborted) return Promise.resolve('abort');
+  return new Promise((resolve) => {
+    let done = false;
+    let timer = null;
+    const finish = (reason) => {
+      if (done) return;
+      done = true;
+      if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer);
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
+      if (wakeOnState) stateChangeWaiters.delete(onState);
+      resolve(reason);
+    };
+    const onAbort = () => finish('abort');
+    const onState = () => finish('state');
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onAbort);
+    }
+    if (wakeOnState) stateChangeWaiters.add(onState);
+    if (typeof setTimeout === 'function') {
+      timer = setTimeout(() => finish('timer'), Math.max(0, ms));
+    } else {
+      finish('timer');
+    }
+  });
+}
+
+async function waitForActiveSlot(
+  maxActive,
+  getInFlight,
+  signal,
+  { onWait, pollMs = 4000, hasWork = () => true } = {},
+) {
+  while (!signal.aborted && hasWork() && (countActiveSessionJobs() + getInFlight()) >= maxActive) {
+    if (typeof onWait === 'function') onWait();
+    const why = await waitInterruptible(pollMs, signal, { wakeOnState: true });
+    if (why === 'abort' || signal.aborted) return false;
+    if (why === 'timer') {
+      await syncStateFromServer();
+    }
+  }
+  return !signal.aborted;
+}
+
+async function waitWithCountdown(waitSeconds, signal, { onTick, tickMs = 1000 } = {}) {
+  let remaining = Math.max(1, Math.ceil(waitSeconds));
+  while (remaining > 0 && !signal.aborted) {
+    if (typeof onTick === 'function') onTick(remaining);
+    const why = await waitInterruptible(tickMs, signal);
+    if (why === 'abort' || signal.aborted) return false;
+    remaining -= 1;
+  }
+  return !signal.aborted;
+}
+
+let activeUploadCancel = null;
+
+$('cancel-upload')?.addEventListener('click', () => {
+  activeUploadCancel?.abort();
+});
+
+async function runUploadBatch(batch, opts = {}) {
+  const {
+    kind = 'song',
+    chosen = [],
+    purposes = '',
+    byline = '',
+    out = '',
+    signal = createCancelSignal(),
+    uploadOpts = {},
+    pollMs = 4000,
+    tickMs = 1000,
+  } = opts;
   const hasFiles = batch.some((item) => item.type !== 'url');
+  const maxActive = hostedMaxActiveJobs();
   const trackers = batch.map((item) => ({
     loaded: 0,
     total: item.type === 'url' ? 0 : (Number(item.file?.size) || 0),
     phase: item.type === 'url' ? 'submitting' : 'queued',
     done: false,
   }));
+  const queue = batch.map((item, idx) => ({ item, idx }));
+  let inFlight = 0;
   let completed = 0;
-  let nextIndex = 0;
-  let aborted = false;
+  let fatalAborted = false;
   let firstError = null;
+  let recoveredNote = false;
+  let sharedWaitPromise = null;
+  const submittedIds = [];
+
   const renderUploadProgress = () => {
     const idxShown = Math.min(batch.length, completed + 1);
     if (!hasFiles) {
@@ -1544,64 +1969,199 @@ $('start').addEventListener('click', async () => {
       say(t('uploading', idxShown, batch.length));
     }
   };
-  try {
-    const runWorker = async () => {
-      while (!aborted) {
-        const idx = nextIndex;
-        nextIndex += 1;
-        if (idx >= batch.length) return;
-        const item = batch[idx];
-        const tr = trackers[idx];
-        try {
-          if (item.type === 'url') {
-            tr.phase = 'submitting';
-            renderUploadProgress();
-            await api('POST', '/api/jobs/url', JSON.stringify({
-              url: item.url,
-              kind,
-              purposes: chosen,
-              title: item.title.trim() || item.stem,
-              byline,
-              out_dir: out,
-            }), { 'Content-Type': 'application/json' }, { context: 'upload' });
+
+  const runSharedWait = (quota) => {
+    if (sharedWaitPromise) return sharedWaitPromise;
+    const task = (async () => {
+      if (quota.kind === 'slot') {
+        await syncStateFromServer();
+        if (signal.aborted) return;
+        if (countActiveSessionJobs() + inFlight >= maxActive) {
+          await waitForActiveSlot(maxActive, () => inFlight, signal, {
+            onWait: () => say(t('uploadWaitingSlot', completed, batch.length)),
+            pollMs,
+            hasWork: () => queue.length > 0,
+          });
+        } else {
+          await waitWithCountdown(quota.retryAfter, signal, {
+            onTick: () => say(t('uploadWaitingSlot', completed, batch.length)),
+            tickMs,
+          });
+        }
+        return;
+      }
+      const msgKey = quota.kind === 'rate_limit' ? 'uploadRateLimitWait' : 'uploadBusyWait';
+      await waitWithCountdown(quota.retryAfter, signal, {
+        onTick: (rem) => say(t(msgKey, rem, Math.max(1, batch.length - completed))),
+        tickMs,
+      });
+    })().finally(() => {
+      sharedWaitPromise = null;
+    });
+    sharedWaitPromise = task;
+    return task;
+  };
+
+  const runWorker = async () => {
+    while (!fatalAborted && !signal.aborted) {
+      if (sharedWaitPromise) {
+        await sharedWaitPromise;
+        continue;
+      }
+      if (!queue.length) return;
+      if (state.hosted && (countActiveSessionJobs() + inFlight) >= maxActive) {
+        const ok = await waitForActiveSlot(maxActive, () => inFlight, signal, {
+          onWait: () => say(t('uploadWaitingSlot', completed, batch.length)),
+          pollMs,
+          hasWork: () => queue.length > 0,
+        });
+        if (!ok) return;
+        continue;
+      }
+      if (!queue.length) return;
+      if (state.hosted && (countActiveSessionJobs() + inFlight) >= maxActive) {
+        continue;
+      }
+      const entry = queue.shift();
+      if (!queue.length) {
+        for (const notify of [...stateChangeWaiters]) {
+          try { notify(); } catch { /* ignore waiter error */ }
+        }
+      }
+      const { item, idx } = entry;
+      const tr = trackers[idx];
+      const beforeIds = new Set((state.jobs || []).map((j) => j.id));
+      inFlight += 1;
+      let created = null;
+      let deferQuota = null;
+      let recoveredJob = null;
+      let workerErr = null;
+      try {
+        if (item.type === 'url') {
+          tr.phase = 'submitting';
+          renderUploadProgress();
+          created = await api('POST', '/api/jobs/url', JSON.stringify({
+            url: item.url,
+            kind,
+            purposes: chosen,
+            title: item.title.trim() || item.stem,
+            byline,
+            out_dir: out,
+          }), { 'Content-Type': 'application/json' }, { context: 'upload' });
+        } else {
+          tr.phase = 'uploading';
+          renderUploadProgress();
+          created = await uploadFileWithProgress('/api/jobs', item.file, {
+            'Content-Type': 'application/octet-stream',
+            'X-File-Name': encodeURIComponent(item.path),
+            'X-Kind': kind,
+            'X-Purposes': purposes,
+            'X-Title': encodeURIComponent(item.title.trim() || item.stem),
+            'X-Byline': encodeURIComponent(byline),
+            'X-Out-Dir': encodeURIComponent(out),
+          }, (ev) => {
+            tr.loaded = ev.loaded;
+            if (ev.total > 0) tr.total = ev.total;
+            tr.phase = ev.phase;
+            if (!fatalAborted && !signal.aborted && !sharedWaitPromise) renderUploadProgress();
+          }, { signal, ...uploadOpts });
+        }
+      } catch (err) {
+        workerErr = err;
+      } finally {
+        inFlight -= 1;
+      }
+
+      if (workerErr) {
+        if (signal.aborted || workerErr?.cancelled) return;
+        deferQuota = classifyQuotaWait(workerErr);
+        if (deferQuota) {
+          tr.phase = 'queued';
+          tr.loaded = 0;
+          queue.unshift(entry);
+          await runSharedWait(deferQuota);
+          continue;
+        }
+        if (workerErr?.uncertain) {
+          recoveredJob = await reconcileUncertainUpload(item, beforeIds);
+          if (recoveredJob) {
+            created = recoveredJob;
+            recoveredNote = true;
           } else {
-            tr.phase = 'uploading';
-            renderUploadProgress();
-            await uploadFileWithProgress('/api/jobs', item.file, {
-              'Content-Type': 'application/octet-stream',
-              'X-File-Name': encodeURIComponent(item.path),
-              'X-Kind': kind,
-              'X-Purposes': purposes,
-              'X-Title': encodeURIComponent(item.title.trim() || item.stem),
-              'X-Byline': encodeURIComponent(byline),
-              'X-Out-Dir': encodeURIComponent(out),
-            }, (ev) => {
-              tr.loaded = ev.loaded;
-              if (ev.total > 0) tr.total = ev.total;
-              tr.phase = ev.phase;
-              if (!aborted) renderUploadProgress();
-            });
+            fatalAborted = true;
+            if (!firstError) firstError = workerErr;
+            signal.abort();
+            return;
           }
-          tr.done = true;
-          tr.loaded = tr.total;
-          completed += 1;
-          pending = pending.filter((p) => p !== item);
-          renderPending();
-          if (!aborted && completed < batch.length) renderUploadProgress();
-        } catch (err) {
-          aborted = true;
-          if (!firstError) firstError = err;
+        } else {
+          fatalAborted = true;
+          if (!firstError) firstError = workerErr;
+          signal.abort();
           return;
         }
       }
-    };
-    const concurrency = hasFiles && batch.length > 1 ? 2 : 1;
-    await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
-    if (firstError) throw firstError;
-    say('');
+
+      if (created && created.id) {
+        submittedIds.push(created.id);
+        const hasJob = (state.jobs || []).some((j) => j.id === created.id);
+        if (!hasJob && activeEventSource?.readyState !== 1) {
+          void syncStateFromServer();
+        }
+      }
+      tr.done = true;
+      tr.loaded = tr.total;
+      completed += 1;
+      pending = pending.filter((p) => p !== item);
+      renderPending();
+      if (!fatalAborted && !signal.aborted && !sharedWaitPromise && completed < batch.length) {
+        renderUploadProgress();
+      }
+    }
+  };
+
+  const concurrency = hasFiles && batch.length > 1 ? Math.min(2, maxActive) : 1;
+  await Promise.all(Array.from({ length: concurrency }, () => runWorker()));
+  if (submittedIds.some((id) => !(state.jobs || []).some((j) => j.id === id))) {
+    await syncStateFromServer();
+  }
+  if (firstError) throw firstError;
+  if (signal.aborted) {
+    say(pending.length ? t('uploadCancelledRemaining', pending.length) : t('uploadCancelled'));
+    return;
+  }
+  if (recoveredNote) {
+    say(t('uploadRecoveredAfterDrop'));
+    return;
+  }
+  say('');
+}
+
+$('start').addEventListener('click', async () => {
+  await waitForSessionReady();
+  if (urlDownloadsAllowed() && $('url').value.trim()) {
+    const ok = await addUrl();
+    if (!ok) return;
+  }
+  if (!pending.length) return;
+  const kind = kindInputs.find((input) => input.checked).value;
+  const chosen = chosenPurposes();
+  const purposes = chosen.join(',');
+  const byline = chosen.includes('read') || chosen.includes('edit') ? $('byline').value.trim() : '';
+  const out = state.hosted ? '' : $('out').value.trim();
+  if (!state.hosted) store.set('out', out);
+  store.set('byline', $('byline').value.trim());
+  const signal = createCancelSignal();
+  activeUploadCancel = signal;
+  uploading = true;
+  renderAddUrl();
+  renderPending();
+  const batch = [...pending];
+  try {
+    await runUploadBatch(batch, { kind, chosen, purposes, byline, out, signal });
   } catch (err) {
     say(err.message, true);
   } finally {
+    activeUploadCancel = null;
     uploading = false;
     renderAddUrl();
     renderPending();

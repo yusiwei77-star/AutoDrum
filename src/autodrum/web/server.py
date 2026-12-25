@@ -9,6 +9,7 @@ import hashlib
 import html
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -1063,7 +1064,9 @@ class App:
                 return True
         return False
 
-    def check_hosted_quota(self, sid: str, client_ip: str) -> tuple[HTTPStatus, str] | None:
+    def check_hosted_quota(
+        self, sid: str, client_ip: str
+    ) -> tuple[HTTPStatus, str, str, int] | None:
         if not self.hosted:
             return None
         self.prune_expired_jobs()
@@ -1079,6 +1082,8 @@ class App:
                 return (
                     HTTPStatus.SERVICE_UNAVAILABLE,
                     'server is busy; please try again in a minute',
+                    'server_busy',
+                    15,
                 )
             active = sum(
                 1
@@ -1089,6 +1094,8 @@ class App:
                 return (
                     HTTPStatus.TOO_MANY_REQUESTS,
                     f'too many active jobs in this session (max {HOSTED_MAX_ACTIVE_JOBS})',
+                    'session_active_limit',
+                    10,
                 )
             recent = [ts for ts in self._ip_uploads.get(client_ip, ()) if ts > cutoff]
             if recent:
@@ -1096,9 +1103,13 @@ class App:
             else:
                 self._ip_uploads.pop(client_ip, None)
             if self.rate_max_uploads > 0 and len(recent) >= self.rate_max_uploads:
+                oldest = min(recent)
+                retry_after = max(1, math.ceil((oldest + self.rate_window_seconds) - now))
                 return (
                     HTTPStatus.TOO_MANY_REQUESTS,
                     'upload rate limit exceeded; please wait a few minutes and try again',
+                    'rate_limit',
+                    retry_after,
                 )
         return None
 
@@ -1267,6 +1278,7 @@ class App:
                 'url_downloads': self.allow_url_downloads and not self.offline,
                 'max_upload_bytes': self.max_upload_bytes,
                 'max_duration_seconds': self.max_duration_seconds,
+                'max_active_jobs': HOSTED_MAX_ACTIVE_JOBS if self.hosted else None,
                 'session_ok': bool(sid and sid in self._sessions) if self.hosted else True,
                 'output_dir': '' if self.hosted else str(self.output_dir),
                 'donate': [key for key in DONATE_KEYS if key in self._donate_assets],
@@ -4401,14 +4413,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.app.hosted:
             assert sid is not None
             if quota_err := self.app.check_hosted_quota(sid, client_ip):
+                status, reason, code, retry_after = quota_err
                 self._log_hosted(
                     'reject.quota',
                     sid=_short_id(sid),
                     ip=client_ip,
-                    status=quota_err[0].value,
-                    reason=quota_err[1],
+                    status=status.value,
+                    reason=reason,
                 )
-                self._json(quota_err[0], {'error': quota_err[1]})
+                self._json(
+                    status,
+                    {'error': reason, 'code': code, 'retry_after': retry_after},
+                    extra_headers={'Retry-After': str(retry_after)},
+                )
                 return
         job_id = self._new_job_id()
         out_dir, problem = self._validate_job_options(
@@ -4496,14 +4513,19 @@ class Handler(BaseHTTPRequestHandler):
                     self._drain(length)
                 else:
                     self.close_connection = True
+                status, reason, code, retry_after = quota_err
                 self._log_hosted(
                     'reject.quota',
                     sid=_short_id(sid),
                     ip=client_ip,
-                    status=quota_err[0].value,
-                    reason=quota_err[1],
+                    status=status.value,
+                    reason=reason,
                 )
-                self._json(quota_err[0], {'error': quota_err[1]})
+                self._json(
+                    status,
+                    {'error': reason, 'code': code, 'retry_after': retry_after},
+                    extra_headers={'Retry-After': str(retry_after)},
+                )
                 return
 
         filename = unquote(self.headers.get('X-File-Name', '')).strip()

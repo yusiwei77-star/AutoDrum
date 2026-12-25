@@ -94,6 +94,12 @@ button.primary {
   flex-shrink: 0;
   white-space: nowrap;
 }
+#cancel-upload[hidden] { display: none; }
+#cancel-upload {
+  padding: 5px 14px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 #github-link[hidden] { display: none; }
 #theme-btn, #github-link {
   display: inline-flex;

@@ -12,6 +12,21 @@ import numpy as np
 from .types import DEFAULT_SAMPLE_RATE, TrackAudio
 
 _SOUNDFILE_FAST_SUFFIXES = frozenset({'.wav', '.flac', '.mp3', '.ogg'})
+_ESTIMATED_DURATION_SUFFIXES = frozenset({'.mp3', '.ogg', '.opus'})
+
+
+def _is_truncated_decode(
+    path: Path, actual: float, expected: float, *, stderr_text: str = ''
+) -> bool:
+    """Return True when decoded duration falls short enough to indicate truncation."""
+    shortfall = expected - actual
+    if shortfall <= 0.0:
+        return False
+    if path.suffix.lower() in _ESTIMATED_DURATION_SUFFIXES and not stderr_text.strip():
+        tolerance = max(1.0, min(10.0, expected * 0.02))
+    else:
+        tolerance = 1.0
+    return shortfall > tolerance
 
 
 def find_ffmpeg() -> str | None:
@@ -151,6 +166,13 @@ def decode_audio_stereo_44k(
         raise RuntimeError(
             f'audio decode failed for {path.name} (exit code {exc.returncode})'
         ) from exc
+    raw_stderr = proc.stderr
+    if isinstance(raw_stderr, bytes):
+        stderr_text = raw_stderr.decode('utf-8', errors='replace')
+    elif isinstance(raw_stderr, str):
+        stderr_text = raw_stderr
+    else:
+        stderr_text = ''
     pcm = np.frombuffer(proc.stdout, dtype='<f4')
     n_samples = (pcm.size // 2) * 2
     if n_samples == 0:
@@ -161,7 +183,9 @@ def decode_audio_stereo_44k(
     if limit_sec is not None and actual > limit_sec + 0.25:
         raise ValueError(f'audio too long (max {limit_sec:.0f}s)')
     expected = _duration_seconds(path)
-    if expected is not None and actual < expected - 1.0:
+    if expected is not None and _is_truncated_decode(
+        path, actual, expected, stderr_text=stderr_text
+    ):
         raise RuntimeError(
             f'decoded audio truncated: {actual:.1f}s of {expected:.1f}s ({path})'
         )
