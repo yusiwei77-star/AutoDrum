@@ -70,8 +70,14 @@
   <section id="jobs"></section>
 </main>
 <footer id="donate-footer" hidden>
-  <span data-t="donateLead"></span>
-  <button id="donate-btn" type="button" class="plain" data-t="donateBtn"></button>
+  <div id="donate-row" class="footer-row" hidden>
+    <span data-t="donateLead"></span>
+    <button id="donate-btn" type="button" class="plain" data-t="donateBtn"></button>
+  </div>
+  <div id="feedback-row" class="footer-row" hidden>
+    <span data-t="feedbackLead"></span>
+    <button id="feedback-btn" type="button" class="plain" data-t="feedbackBtn"></button>
+  </div>
 </footer>
 <div id="donate-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="donate-title">
   <div class="modal-card">
@@ -85,6 +91,25 @@
     </div>
   </div>
 </div>
+<div id="feedback-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="feedback-title">
+  <div class="modal-card">
+    <div class="modal-head">
+      <strong id="feedback-title" data-t="feedbackTitle"></strong>
+      <button id="feedback-close" type="button" class="plain modal-close" aria-label="Close">×</button>
+    </div>
+    <div id="feedback-body" class="modal-body">
+      <p class="modal-desc" data-t="feedbackDesc"></p>
+      <textarea id="feedback-input" class="feedback-input" rows="5" maxlength="1000"></textarea>
+      <div class="feedback-actions">
+        <span id="feedback-status" class="note"></span>
+        <div class="feedback-actions-right">
+          <span id="feedback-count" class="feedback-count"></span>
+          <button id="feedback-submit" type="button" class="primary" data-t="feedbackSubmit"></button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
 <aside id="donate-thanks" class="donate-thanks" hidden role="status" aria-live="polite">
   <div class="donate-thanks-head">
     <div class="donate-thanks-meta">
@@ -94,6 +119,17 @@
     <button id="donate-thanks-close" type="button" class="plain modal-close" aria-label="Close">×</button>
   </div>
   <p id="donate-thanks-body" class="donate-thanks-body"></p>
+</aside>
+<aside id="feedback-toast" class="donate-thanks" hidden role="status" aria-live="polite">
+  <div class="donate-thanks-head">
+    <div class="donate-thanks-meta">
+      <strong id="feedback-toast-title"></strong>
+      <span id="feedback-toast-date" class="donate-thanks-date"></span>
+    </div>
+    <button id="feedback-toast-close" type="button" class="plain modal-close" aria-label="Close">×</button>
+  </div>
+  <p id="feedback-toast-quote" class="feedback-toast-quote" hidden></p>
+  <p id="feedback-toast-body" class="donate-thanks-body"></p>
 </aside>
 <script src="/errors.js"></script>
 <script src="/app.js"></script>

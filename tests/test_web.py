@@ -10460,6 +10460,434 @@ assert.ok(textMatch && parseJsonMatch && xhrFnMatch && queueMatch);
     subprocess.run([node, '-e', vm_js, str(server_mod.STATIC_DIR / 'app.js')], check=True)
 
 
+def test_hosted_feedback_submit_reply_cookie_recovery_and_isolation(
+    serve: Callable[..., tuple[App, int]],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from autodrum.web import feedback as fb_mod
+
+    def _raw_req(
+        port: int,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, list[str], Any]:
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        set_cookies = resp.msg.get_all('Set-Cookie') or []
+        ctype = resp.getheader('Content-Type', '')
+        retry_after = resp.getheader('Retry-After')
+        conn.close()
+        parsed = json.loads(data) if ctype.startswith('application/json') else data
+        if retry_after is not None and isinstance(parsed, dict):
+            parsed = {**parsed, '_retry_after_hdr': retry_after}
+        return resp.status, set_cookies, parsed
+
+    def _parse_cookie(set_cookies: list[str], name: str) -> str | None:
+        prefix = f'{name}='
+        for hdr in set_cookies:
+            if hdr.startswith(prefix):
+                return hdr[len(prefix) :].split(';', 1)[0]
+        return None
+
+    def _extract_page_meta(page_bytes: bytes) -> tuple[str, str, dict[str, Any]]:
+        page_text = page_bytes.decode('utf-8')
+        m_tok = re.search(r'<meta name="token" content="([^"]+)"', page_text)
+        m_sid = re.search(r'<meta name="session" content="([^"]*)"', page_text)
+        m_state = re.search(
+            r'<script id="initial-state" type="application/json">(.*?)</script>',
+            page_text,
+            re.DOTALL,
+        )
+        assert m_tok and m_sid and m_state
+        return m_tok.group(1), m_sid.group(1), json.loads(m_state.group(1))
+
+    # 1. Local mode keeps feedback completely disabled.
+    _local_app, local_port = serve(FakePipeline, hosted=False)
+    status, local_state = call(local_port, 'GET', '/api/state')
+    assert status == 200 and local_state['feedback'] is False
+    assert call(local_port, 'GET', '/api/feedback/replies')[0] == 404
+    assert (
+        call(
+            local_port,
+            'POST',
+            '/api/feedback',
+            body=json.dumps({'text': 'hi'}).encode('utf-8'),
+            headers={'X-Token': _local_app.token, 'Content-Type': 'application/json'},
+        )[0]
+        == 404
+    )
+    assert (
+        call(
+            local_port,
+            'POST',
+            '/api/feedback/ack',
+            body=json.dumps({'id': 'fb_1'}).encode('utf-8'),
+            headers={'X-Token': _local_app.token, 'Content-Type': 'application/json'},
+        )[0]
+        == 404
+    )
+
+    # 2. Hosted mode with persistent state_dir.
+    state_dir = tmp_path / 'hosted_state'
+    _hosted_app, hosted_port = serve(FakePipeline, hosted=True, state_dir=state_dir)
+    status, cookies0, page0 = _raw_req(hosted_port, 'GET', '/')
+    assert status == 200
+    assert _parse_cookie(cookies0, 'autodrum_fb') is None
+    tok1, sid1, boot1 = _extract_page_meta(page0)
+    assert boot1['feedback'] is True
+    assert 'feedback_client_id' not in boot1
+    assert 'feedback_replies' not in boot1
+
+    auth1 = {'X-Token': tok1, 'X-Session': sid1, 'Content-Type': 'application/json'}
+
+    # Empty & too-long submissions fail without consuming rate-limit slots.
+    st_empty, _, body_empty = _raw_req(
+        hosted_port, 'POST', '/api/feedback', json.dumps({'text': '   '}).encode('utf-8'), auth1
+    )
+    assert st_empty == 400 and body_empty['code'] == 'feedback_empty'
+    st_long, _, body_long = _raw_req(
+        hosted_port,
+        'POST',
+        '/api/feedback',
+        json.dumps({'text': 'a' * (fb_mod.FEEDBACK_MAX_CHARS + 1)}).encode('utf-8'),
+        auth1,
+    )
+    assert st_long == 400 and body_long['code'] == 'feedback_too_long'
+
+    # Valid submission persists feedback + metadata and sets 365-day HttpOnly cookie.
+    st_sub, cookies_sub, body_sub = _raw_req(
+        hosted_port,
+        'POST',
+        '/api/feedback',
+        json.dumps({'text': '鼓谱第 12 小节有点抢拍', 'lang': 'zh'}).encode('utf-8'),
+        {**auth1, 'User-Agent': 'AutoDrumTestAgent/1.0'},
+    )
+    assert st_sub == 200 and body_sub['ok'] is True
+    fb_id = body_sub['id']
+    cid1 = body_sub['client_id']
+    assert fb_mod.is_valid_feedback_client_id(cid1)
+    fb_cookie_hdr = next(h for h in cookies_sub if h.startswith('autodrum_fb='))
+    assert f'autodrum_fb={cid1}' in fb_cookie_hdr
+    assert f'Max-Age={fb_mod.FEEDBACK_COOKIE_MAX_AGE}' in fb_cookie_hdr
+    assert 'HttpOnly' in fb_cookie_hdr and 'SameSite=Lax' in fb_cookie_hdr
+
+    fb_path = state_dir / fb_mod.FEEDBACK_FILENAME
+    saved = json.loads(fb_path.read_text(encoding='utf-8'))
+    assert len(saved['items']) == 1
+    assert saved['items'][0]['meta']['lang'] == 'zh'
+    assert saved['items'][0]['meta']['ua'] == 'AutoDrumTestAgent/1.0'
+    assert saved['items'][0]['meta']['version']
+
+    # Author replies via CLI (no server restart).
+    assert fb_mod.main(['--file', str(fb_path), 'list', '--pending']) == 0
+    assert fb_id in capsys.readouterr().out
+    assert fb_mod.main(['--file', str(fb_path), 'show', fb_id[:12]]) == 0
+    assert 'AutoDrumTestAgent/1.0' in capsys.readouterr().out
+    assert (
+        fb_mod.main(['--file', str(fb_path), 'reply', fb_id[:12], '已修复，刷新试试']) == 0
+    )
+    capsys.readouterr()
+
+    # Returning visit with Cookie renews both session & feedback cookies and delivers reply.
+    st_ret, cookies_ret, page_ret = _raw_req(
+        hosted_port, 'GET', '/', headers={'Cookie': f'autodrum_fb={cid1}'}
+    )
+    assert st_ret == 200
+    assert _parse_cookie(cookies_ret, 'autodrum_sid') is not None
+    assert _parse_cookie(cookies_ret, 'autodrum_fb') == cid1
+    _tok_ret, _sid_ret, boot_ret = _extract_page_meta(page_ret)
+    assert boot_ret['feedback_client_id'] == cid1
+    assert len(boot_ret['feedback_replies']) == 1
+    reply_obj = boot_ret['feedback_replies'][0]
+    assert reply_obj['id'] == fb_id
+    assert reply_obj['reply'] == '已修复，刷新试试'
+    assert 'meta' not in reply_obj and 'ip' not in reply_obj and 'ua' not in reply_obj
+
+    # Returning user with missing cookie but X-Feedback-Client recovers reply and cookie.
+    st_hdr, cookies_hdr, body_hdr = _raw_req(
+        hosted_port, 'GET', '/api/feedback/replies', headers={'X-Feedback-Client': cid1}
+    )
+    assert st_hdr == 200 and body_hdr['client_id'] == cid1
+    assert len(body_hdr['replies']) == 1
+    assert _parse_cookie(cookies_hdr, 'autodrum_fb') == cid1
+
+    # Unknown header does NOT mint a cookie.
+    st_unk, cookies_unk, body_unk = _raw_req(
+        hosted_port,
+        'GET',
+        '/api/feedback/replies',
+        headers={'X-Feedback-Client': 'unknown_valid_token_123456'},
+    )
+    assert st_unk == 200 and body_unk == {'replies': [], 'client_id': None}
+    assert _parse_cookie(cookies_unk, 'autodrum_fb') is None
+
+    # Different user cannot ack cid1's reply.
+    st_other, _, body_other = _raw_req(
+        hosted_port,
+        'POST',
+        '/api/feedback/ack',
+        json.dumps({'id': fb_id}).encode('utf-8'),
+        {**auth1, 'X-Feedback-Client': 'other_client_token_987654'},
+    )
+    assert st_other == 200 and body_other['acked'] is False
+
+    # Original user ack clears unread list cleanly.
+    st_ack, _, body_ack = _raw_req(
+        hosted_port,
+        'POST',
+        '/api/feedback/ack',
+        json.dumps({'id': fb_id}).encode('utf-8'),
+        {**auth1, 'Cookie': f'autodrum_fb={cid1}'},
+    )
+    assert st_ack == 200 and body_ack['acked'] is True
+    st_after, _, body_after = _raw_req(
+        hosted_port, 'GET', '/api/feedback/replies', headers={'Cookie': f'autodrum_fb={cid1}'}
+    )
+    assert st_after == 200 and body_after['replies'] == []
+
+    # Rate limit: 2 more succeed (3 total in 10 min), 4th returns 429 with Retry-After.
+    for idx in (2, 3):
+        st_n, _, _ = _raw_req(
+            hosted_port,
+            'POST',
+            '/api/feedback',
+            json.dumps({'text': f'msg {idx}'}).encode('utf-8'),
+            {**auth1, 'Cookie': f'autodrum_fb={cid1}'},
+        )
+        assert st_n == 200
+    st_429, _, body_429 = _raw_req(
+        hosted_port,
+        'POST',
+        '/api/feedback',
+        json.dumps({'text': 'msg 4'}).encode('utf-8'),
+        {**auth1, 'Cookie': f'autodrum_fb={cid1}'},
+    )
+    assert st_429 == 429 and body_429['code'] == 'feedback_rate_limit'
+    assert int(body_429['_retry_after_hdr']) >= 1
+
+    # Restart persistence: fresh App pointing at same state_dir preserves records.
+    _hosted_app2, hosted_port2 = serve(FakePipeline, hosted=True, state_dir=state_dir)
+    assert _hosted_app2._feedback_store is not None
+    assert len(_hosted_app2._feedback_store.list_items(pending_only=False)) == 3
+    assert (
+        _raw_req(hosted_port2, 'GET', '/api/feedback/replies', headers={'X-Feedback-Client': cid1})[
+            2
+        ]['replies']
+        == []
+    )
+    capsys.readouterr()
+    assert fb_mod.main(['--file', str(fb_path), 'list', '--all', '--json']) == 0
+    assert len(json.loads(capsys.readouterr().out)) == 3
+
+
+def test_feedback_frontend_modal_and_unified_toast_vm() -> None:
+    html_src = (server_mod.STATIC_DIR / 'index.html').read_text(encoding='utf-8')
+    for token in (
+        'id="donate-row" class="footer-row"',
+        'id="feedback-row" class="footer-row"',
+        'id="feedback-btn"',
+        'id="feedback-modal"',
+        'id="feedback-input"',
+        'id="feedback-submit"',
+        'id="feedback-toast" class="donate-thanks"',
+        'id="feedback-toast-title"',
+        'id="feedback-toast-date"',
+        'id="feedback-toast-quote"',
+        'id="feedback-toast-body"',
+        'id="feedback-toast-close"',
+    ):
+        assert token in html_src
+
+    app_css = (server_mod.STATIC_DIR / 'app.css').read_text(encoding='utf-8')
+    assert '.feedback-input { font-size: 16px; }' in app_css
+    assert '#feedback-toast[hidden]' in app_css
+
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node executable not available')
+
+    vm_js = r"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const appSrc = fs.readFileSync(process.argv[1], 'utf8');
+const textMatch = appSrc.match(/const TEXT = \{[\s\S]*?\n\};\n/);
+const fbMatch = appSrc.match(
+  /\/\/ Feedback \(hosted only\) -+\n[\s\S]*?\nfunction initFeedback\(bootState\) \{[\s\S]*?\n\}/,
+);
+assert.ok(textMatch && fbMatch);
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+function makeStorage(seed = {}) {
+  const map = new Map(Object.entries(seed));
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => { map.set(k, String(v)); },
+    removeItem: (k) => { map.delete(k); },
+  };
+}
+
+function makeEnv({ nowMs, seedLocal = {}, apiImpl, fetchImpl }) {
+  const RealDate = Date;
+  class FakeDate extends RealDate {
+    constructor(...args) {
+      super(args.length ? args[0] : nowMs, ...args.slice(1));
+    }
+    static now() { return nowMs; }
+  }
+  const byId = new Map();
+  const makeEl = (id = '') => ({
+    id,
+    hidden: id === 'feedback-modal' || id === 'feedback-toast' || id === 'donate-thanks'
+      || id === 'feedback-toast-quote',
+    value: '',
+    textContent: '',
+    placeholder: '',
+    disabled: false,
+    scrollTop: 0,
+    attrs: {},
+    classes: new Set(),
+    classList: {
+      toggle(cls, on) { if (on) this._s.add(cls); else this._s.delete(cls); },
+      _s: null,
+    },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    focus() {},
+  });
+  const getEl = (id) => {
+    if (!byId.has(id)) {
+      const node = makeEl(id);
+      node.classList._s = node.classes;
+      byId.set(id, node);
+    }
+    return byId.get(id);
+  };
+  const localStore = makeStorage(seedLocal);
+  const apiCalls = [];
+  const fetchCalls = [];
+  const ctx = vm.createContext({
+    console, Math, JSON, Set, Map, Array, Object, Number, String, Boolean, Promise, RegExp,
+    Date: FakeDate,
+    ON_MAC: true,
+    lang: 'zh',
+    state: { hosted: true, feedback: true, donate: ['wechat'] },
+    $: getEl,
+    store: {
+      get: (k) => localStore.getItem(k),
+      set: (k, v) => localStore.setItem(k, v),
+    },
+    donateKeys: () => ['wechat'],
+    hideDonateThanks: () => { getEl('donate-thanks').hidden = true; },
+    waitForSessionReady: async () => {},
+    api: async (method, path, body, headers, opts) => {
+      apiCalls.push({ method, path, body, headers, opts });
+      return apiImpl ? apiImpl(method, path, body, headers, opts) : { ok: true };
+    },
+    fetch: async (url, opts) => {
+      fetchCalls.push({ url, opts });
+      return fetchImpl
+        ? fetchImpl(url, opts)
+        : { ok: true, json: async () => ({ replies: [], client_id: null }) };
+    },
+  });
+  ctx.globalThis = ctx;
+  const code = `${textMatch[0]}\nconst t = (k, ...a) => (`
+    + 'typeof TEXT[lang][k] === "function" ? TEXT[lang][k](...a) : TEXT[lang][k]);\n'
+    + `${fbMatch[0]}\n`
+    + ';globalThis.__setLang = (l) => { lang = l; renderFeedback(); };';
+  vm.runInContext(code, ctx);
+  return { ctx, getEl, localStore, apiCalls, fetchCalls };
+}
+
+(async () => {
+  const baseMs = new Date(2026, 11, 25, 23, 0, 0).getTime();
+
+  // 1. Submit feedback opens unified floating toast and persists client_id
+  const cid = 'client_token_0123456789abcdef';
+  const env1 = makeEnv({
+    nowMs: baseMs,
+    apiImpl: async () => ({ ok: true, id: 'fb_20261225_aaa11111', client_id: cid }),
+  });
+  env1.ctx.initFeedback({ feedback: true });
+  env1.ctx.openFeedbackModal();
+  assert.strictEqual(env1.getEl('feedback-modal').hidden, false);
+  env1.getEl('feedback-input').value = '第 8 小节底鼓少了一拍';
+  await env1.ctx.submitFeedback();
+  assert.strictEqual(env1.apiCalls.length, 1);
+  assert.strictEqual(env1.localStore.getItem('autodrum_feedback_client'), cid);
+  assert.strictEqual(env1.getEl('feedback-input').value, '');
+  assert.strictEqual(env1.getEl('feedback-modal').hidden, true);
+  assert.strictEqual(env1.getEl('feedback-toast').hidden, false);
+  assert.strictEqual(env1.getEl('feedback-toast-title').textContent, '收到你的反馈了 ✉️');
+  assert.strictEqual(env1.getEl('feedback-toast-date').textContent, '12月25日');
+  assert.strictEqual(env1.getEl('feedback-toast-quote').hidden, true);
+  assert.ok(env1.getEl('feedback-toast-body').textContent.includes('本浏览器'));
+
+  env1.ctx.__setLang('en');
+  assert.strictEqual(env1.getEl('feedback-toast-title').textContent, 'Got your feedback ✉️');
+  assert.strictEqual(env1.getEl('feedback-toast-date').textContent, 'Dec 25');
+
+  // 2. Bootstrap with 2 unread replies shows them sequentially and acks with keepalive
+  const replyTs = Math.floor(new Date(2026, 11, 26, 10, 0, 0).getTime() / 1000);
+  const env2 = makeEnv({ nowMs: baseMs });
+  env2.ctx.initFeedback({
+    feedback: true,
+    feedback_client_id: cid,
+    feedback_replies: [
+      { id: 'fb_1', text: '第一条反馈内容', reply: '第一条回复', replied_at: replyTs },
+      { id: 'fb_2', text: '第二条反馈内容', reply: '第二条回复', replied_at: replyTs + 60 },
+    ],
+  });
+  assert.strictEqual(env2.getEl('feedback-toast').hidden, false);
+  assert.strictEqual(env2.getEl('feedback-toast-title').textContent, '收到作者回复 💬');
+  assert.strictEqual(env2.getEl('feedback-toast-date').textContent, '12月26日');
+  assert.strictEqual(env2.getEl('feedback-toast-quote').hidden, false);
+  assert.ok(env2.getEl('feedback-toast-quote').textContent.includes('第一条反馈内容'));
+  assert.strictEqual(env2.getEl('feedback-toast-body').textContent, '第一条回复');
+
+  env2.ctx.dismissFeedbackToast();
+  await flush();
+  assert.strictEqual(env2.apiCalls.length, 1);
+  assert.strictEqual(env2.apiCalls[0].path, '/api/feedback/ack');
+  assert.strictEqual(env2.apiCalls[0].opts.keepalive, true);
+  assert.strictEqual(env2.getEl('feedback-toast-body').textContent, '第二条回复');
+
+  env2.ctx.dismissFeedbackToast();
+  await flush();
+  assert.strictEqual(env2.getEl('feedback-toast').hidden, true);
+  assert.strictEqual(env2.apiCalls.length, 2);
+
+  // 3. Expired cookie recovery: localStorage client_id triggers GET /api/feedback/replies
+  const env3 = makeEnv({
+    nowMs: baseMs,
+    seedLocal: { autodrum_feedback_client: cid },
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({
+        client_id: cid,
+        replies: [{ id: 'fb_9', text: 'Safari 恢复测试', reply: '收到啦', replied_at: replyTs }],
+      }),
+    }),
+  });
+  env3.ctx.initFeedback({ feedback: true });
+  await flush();
+  assert.strictEqual(env3.fetchCalls.length, 1);
+  assert.strictEqual(env3.fetchCalls[0].url, '/api/feedback/replies');
+  assert.strictEqual(env3.fetchCalls[0].opts.headers['X-Feedback-Client'], cid);
+  assert.strictEqual(env3.getEl('feedback-toast').hidden, false);
+  assert.strictEqual(env3.getEl('feedback-toast-body').textContent, '收到啦');
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    subprocess.run([node, '-e', vm_js, str(server_mod.STATIC_DIR / 'app.js')], check=True)
+
+
 
 
 

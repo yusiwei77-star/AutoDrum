@@ -155,6 +155,21 @@ const TEXT = {
     donateThanksTitle: '谢谢你的心意 ☕',
     donateThanksBody: '感谢支持 AutoDrum 在线算力，愿你今天练鼓顺手、拍子稳稳当当。',
     donateThanksDate: (m, d) => `${m}月${d}日`,
+    feedbackLead: '使用中遇到问题或有建议 · ',
+    feedbackBtn: '提交反馈',
+    feedbackTitle: '反馈与建议',
+    feedbackDesc: '欢迎反馈扒谱误差、网页问题或功能建议，无需填写联系方式。',
+    feedbackPlaceholder: '写下你遇到的问题或想法…',
+    feedbackSubmit: '提交反馈',
+    feedbackSending: '提交中…',
+    feedbackEmpty: '请先输入反馈内容',
+    feedbackTooLong: (max) => `内容请控制在 ${max} 字以内`,
+    feedbackRateLimit: (min) => `提交过于频繁，请约 ${min} 分钟后再试`,
+    feedbackFailed: '提交失败，请稍后重试',
+    feedbackSubmittedTitle: '收到你的反馈了 ✉️',
+    feedbackSubmittedBody: '感谢反馈！作者回复后，会在你下次打开本浏览器页面时弹出提醒。',
+    feedbackReplyTitle: '收到作者回复 💬',
+    feedbackQuote: (s) => `关于「${s}」`,
   },
   en: {
     drop: 'Drop songs or folders here', dropHosted: 'Drop song files here',
@@ -280,6 +295,21 @@ const TEXT = {
     donateThanksDate: (m, d) => (
       `${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][m - 1]} ${d}`
     ),
+    feedbackLead: 'Issues or suggestions? · ',
+    feedbackBtn: 'Send feedback',
+    feedbackTitle: 'Feedback',
+    feedbackDesc: 'Share transcription issues, bugs, or feature ideas—no contact info needed.',
+    feedbackPlaceholder: 'Describe an issue or share an idea…',
+    feedbackSubmit: 'Send',
+    feedbackSending: 'Sending…',
+    feedbackEmpty: 'Please enter your feedback first',
+    feedbackTooLong: (max) => `Please keep feedback within ${max} characters`,
+    feedbackRateLimit: (min) => `Too many submissions—please try again in about ${min} min`,
+    feedbackFailed: 'Could not send feedback—please try again',
+    feedbackSubmittedTitle: 'Got your feedback ✉️',
+    feedbackSubmittedBody: 'Thanks for writing! When the author replies, it will pop up right here next time you visit in this browser.',
+    feedbackReplyTitle: 'Reply from the author 💬',
+    feedbackQuote: (s) => `Re: “${s}”`,
   },
 };
 
@@ -297,6 +327,7 @@ function loadInitialState() {
     jobs: [], warmup: {}, musescore: true, offline: false, hosted: false,
     url_downloads: true, max_upload_bytes: null, max_duration_seconds: null, max_active_jobs: null, output_dir: '',
     donate: [],
+    feedback: false,
   };
   const node = $('initial-state');
   if (!node) return defaults;
@@ -375,6 +406,7 @@ async function api(method, path, body, headers = {}, opts = {}) {
       method,
       headers: { ...auth, ...headers },
       body,
+      ...(opts.keepalive ? { keepalive: true } : {}),
     });
   } catch (err) {
     throw new Error(formatUserError(err, { context }));
@@ -1229,11 +1261,13 @@ function maybeShowDonateThanks(openedAt) {
 
 function renderDonate() {
   const footer = $('donate-footer');
+  const donateRow = $('donate-row');
   const modal = $('donate-modal');
   const closeBtn = $('donate-close');
   if (!footer || !modal) return;
   const keys = donateKeys();
-  footer.hidden = keys.length === 0;
+  if (donateRow) donateRow.hidden = keys.length === 0;
+  footer.hidden = keys.length === 0 && !state.hosted;
   if (closeBtn) closeBtn.setAttribute('aria-label', t('donateClose'));
   if (!keys.length) {
     modal.hidden = true;
@@ -1278,6 +1312,333 @@ function closeDonateModal() {
   maybeShowDonateThanks(openedAt);
 }
 
+// Feedback (hosted only) ----------------------------------------------------------------------
+
+const FEEDBACK_CLIENT_KEY = 'autodrum_feedback_client';
+const FEEDBACK_ACKED_KEY = 'autodrum_feedback_acked';
+const FEEDBACK_MAX_CHARS = 1000;
+const FEEDBACK_POLL_MIN_MS = 30000;
+
+let feedbackClientId = null;
+let feedbackSending = false;
+let feedbackStatusError = '';
+let feedbackReplyQueue = [];
+let feedbackToast = null;
+let feedbackLastCheckAt = 0;
+let feedbackCheckInflight = null;
+let feedbackAckedIds = new Set();
+
+function loadFeedbackAckedIds() {
+  try {
+    const raw = JSON.parse(store.get(FEEDBACK_ACKED_KEY) || '[]');
+    if (Array.isArray(raw)) {
+      return new Set(raw.filter((id) => typeof id === 'string' && id).slice(-50));
+    }
+  } catch { /* ignore malformed storage */ }
+  return new Set();
+}
+
+function saveFeedbackAckedId(id) {
+  if (!id) return;
+  feedbackAckedIds.add(id);
+  const recent = [...feedbackAckedIds].slice(-50);
+  feedbackAckedIds = new Set(recent);
+  store.set(FEEDBACK_ACKED_KEY, JSON.stringify(recent));
+}
+
+function isFeedbackEnabled() {
+  return Boolean(state.hosted && state.feedback !== false);
+}
+
+function readFeedbackClientId() {
+  const val = store.get(FEEDBACK_CLIENT_KEY);
+  return typeof val === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(val) ? val : null;
+}
+
+function writeFeedbackClientId(id) {
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(id)) return;
+  feedbackClientId = id;
+  store.set(FEEDBACK_CLIENT_KEY, id);
+}
+
+function formatFeedbackSnippet(text) {
+  const collapsed = String(text || '').replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= 42) return collapsed;
+  return `${collapsed.slice(0, 42)}…`;
+}
+
+function setFeedbackStatus(text, isError = false) {
+  const node = $('feedback-status');
+  if (!node) return;
+  node.textContent = text || '';
+  node.classList.toggle('error', Boolean(text && isError));
+}
+
+function updateFeedbackFormState() {
+  const input = $('feedback-input');
+  const count = $('feedback-count');
+  const submitBtn = $('feedback-submit');
+  if (input) input.placeholder = t('feedbackPlaceholder');
+  const len = input ? input.value.length : 0;
+  if (count) count.textContent = `${len} / ${FEEDBACK_MAX_CHARS}`;
+  if (submitBtn) {
+    submitBtn.disabled = feedbackSending;
+    submitBtn.textContent = feedbackSending ? t('feedbackSending') : t('feedbackSubmit');
+  }
+}
+
+function donateThanksVisible() {
+  const card = $('donate-thanks');
+  return Boolean(card && !card.hidden);
+}
+
+function renderFeedbackToast() {
+  const card = $('feedback-toast');
+  if (!card) return;
+  const closeEl = $('feedback-toast-close');
+  if (closeEl) closeEl.setAttribute('aria-label', t('donateClose'));
+  if (!feedbackToast || !isFeedbackEnabled()) {
+    card.hidden = true;
+    return;
+  }
+  if (feedbackToast.kind === 'reply' && donateThanksVisible()) {
+    card.hidden = true;
+    return;
+  }
+  const titleEl = $('feedback-toast-title');
+  const dateEl = $('feedback-toast-date');
+  const quoteEl = $('feedback-toast-quote');
+  const bodyEl = $('feedback-toast-body');
+  if (feedbackToast.kind === 'submitted') {
+    const d = feedbackToast.date || new Date();
+    if (titleEl) titleEl.textContent = t('feedbackSubmittedTitle');
+    if (dateEl) dateEl.textContent = t('donateThanksDate', d.getMonth() + 1, d.getDate());
+    if (quoteEl) {
+      quoteEl.textContent = '';
+      quoteEl.hidden = true;
+    }
+    if (bodyEl) bodyEl.textContent = t('feedbackSubmittedBody');
+  } else if (feedbackToast.kind === 'reply') {
+    const item = feedbackToast.item || {};
+    const ts = Number(item.replied_at);
+    const d = Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000) : new Date();
+    const snippet = formatFeedbackSnippet(item.text);
+    if (titleEl) titleEl.textContent = t('feedbackReplyTitle');
+    if (dateEl) dateEl.textContent = t('donateThanksDate', d.getMonth() + 1, d.getDate());
+    if (quoteEl) {
+      if (snippet) {
+        quoteEl.textContent = t('feedbackQuote', snippet);
+        quoteEl.hidden = false;
+      } else {
+        quoteEl.textContent = '';
+        quoteEl.hidden = true;
+      }
+    }
+    if (bodyEl) bodyEl.textContent = String(item.reply || '');
+  }
+  card.hidden = false;
+}
+
+function maybeShowNextFeedbackToast() {
+  if (!isFeedbackEnabled()) return;
+  if (feedbackToast) {
+    renderFeedbackToast();
+    return;
+  }
+  if (donateThanksVisible()) return;
+  while (feedbackReplyQueue.length > 0) {
+    const next = feedbackReplyQueue.shift();
+    if (!next || !next.id || feedbackAckedIds.has(next.id)) continue;
+    feedbackToast = { kind: 'reply', item: next };
+    renderFeedbackToast();
+    return;
+  }
+}
+
+function enqueueFeedbackReplies(items) {
+  if (!Array.isArray(items) || !items.length) return;
+  const known = new Set(feedbackReplyQueue.map((it) => it && it.id));
+  if (feedbackToast?.kind === 'reply' && feedbackToast.item?.id) {
+    known.add(feedbackToast.item.id);
+  }
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const id = typeof item.id === 'string' ? item.id : '';
+    const reply = typeof item.reply === 'string' ? item.reply.trim() : '';
+    if (!id || !reply || feedbackAckedIds.has(id) || known.has(id)) continue;
+    known.add(id);
+    feedbackReplyQueue.push(item);
+  }
+  maybeShowNextFeedbackToast();
+}
+
+function ackFeedbackReply(id) {
+  if (!id) return;
+  const cid = feedbackClientId || readFeedbackClientId();
+  const headers = { 'Content-Type': 'application/json' };
+  if (cid) headers['X-Feedback-Client'] = cid;
+  Promise.resolve(waitForSessionReady())
+    .then(() => api('POST', '/api/feedback/ack', JSON.stringify({ id }), headers, { keepalive: true }))
+    .catch(() => { /* local acked cache prevents immediate re-popup */ });
+}
+
+function dismissFeedbackToast() {
+  const current = feedbackToast;
+  feedbackToast = null;
+  const card = $('feedback-toast');
+  if (card) card.hidden = true;
+  if (current?.kind === 'reply' && current.item?.id) {
+    saveFeedbackAckedId(current.item.id);
+    ackFeedbackReply(current.item.id);
+  }
+  maybeShowNextFeedbackToast();
+}
+
+function renderFeedback() {
+  const footer = $('donate-footer');
+  const row = $('feedback-row');
+  const modal = $('feedback-modal');
+  const closeBtn = $('feedback-close');
+  const enabled = isFeedbackEnabled();
+  if (row) row.hidden = !enabled;
+  if (footer) footer.hidden = !enabled && donateKeys().length === 0;
+  if (closeBtn) closeBtn.setAttribute('aria-label', t('donateClose'));
+  if (!enabled) {
+    if (modal) modal.hidden = true;
+    const card = $('feedback-toast');
+    if (card) card.hidden = true;
+    return;
+  }
+  updateFeedbackFormState();
+  if (feedbackStatusError) setFeedbackStatus(feedbackStatusError, true);
+  renderFeedbackToast();
+}
+
+function openFeedbackModal() {
+  const modal = $('feedback-modal');
+  if (!modal || !isFeedbackEnabled()) return;
+  feedbackStatusError = '';
+  setFeedbackStatus('');
+  updateFeedbackFormState();
+  modal.hidden = false;
+  const body = $('feedback-body');
+  if (body) body.scrollTop = 0;
+  $('feedback-input')?.focus();
+}
+
+function closeFeedbackModal() {
+  const modal = $('feedback-modal');
+  if (!modal || modal.hidden) return;
+  modal.hidden = true;
+  feedbackStatusError = '';
+  setFeedbackStatus('');
+}
+
+async function submitFeedback() {
+  if (feedbackSending || !isFeedbackEnabled()) return;
+  const input = $('feedback-input');
+  const text = (input?.value || '').replace(/\r\n?/g, '\n').trim();
+  if (!text) {
+    feedbackStatusError = t('feedbackEmpty');
+    setFeedbackStatus(feedbackStatusError, true);
+    input?.focus();
+    return;
+  }
+  if (text.length > FEEDBACK_MAX_CHARS) {
+    feedbackStatusError = t('feedbackTooLong', FEEDBACK_MAX_CHARS);
+    setFeedbackStatus(feedbackStatusError, true);
+    return;
+  }
+  feedbackSending = true;
+  feedbackStatusError = '';
+  setFeedbackStatus('');
+  updateFeedbackFormState();
+  try {
+    await waitForSessionReady();
+    const cid = feedbackClientId || readFeedbackClientId();
+    const headers = { 'Content-Type': 'application/json' };
+    if (cid) headers['X-Feedback-Client'] = cid;
+    const res = await api(
+      'POST',
+      '/api/feedback',
+      JSON.stringify({ text, lang }),
+      headers,
+      { context: 'feedback' },
+    );
+    if (res && res.client_id) writeFeedbackClientId(res.client_id);
+    if (input) input.value = '';
+    closeFeedbackModal();
+    hideDonateThanks();
+    feedbackToast = { kind: 'submitted', date: new Date() };
+    renderFeedbackToast();
+  } catch (err) {
+    if (err?.code === 'feedback_rate_limit') {
+      const waitMin = Math.max(1, Math.ceil((err.retryAfter || 60) / 60));
+      feedbackStatusError = t('feedbackRateLimit', waitMin);
+    } else if (err?.code === 'feedback_empty') {
+      feedbackStatusError = t('feedbackEmpty');
+    } else if (err?.code === 'feedback_too_long') {
+      feedbackStatusError = t('feedbackTooLong', FEEDBACK_MAX_CHARS);
+    } else {
+      feedbackStatusError = t('feedbackFailed');
+    }
+    setFeedbackStatus(feedbackStatusError, true);
+  } finally {
+    feedbackSending = false;
+    updateFeedbackFormState();
+  }
+}
+
+function checkFeedbackReplies(opts = {}) {
+  const force = Boolean(opts.force);
+  if (!isFeedbackEnabled() || typeof fetch !== 'function') return null;
+  const cid = feedbackClientId || readFeedbackClientId();
+  if (!cid) return null;
+  const nowMs = Date.now();
+  if (!force && nowMs - feedbackLastCheckAt < FEEDBACK_POLL_MIN_MS) return null;
+  if (feedbackCheckInflight) return feedbackCheckInflight;
+  feedbackLastCheckAt = nowMs;
+  const headers = { 'X-Feedback-Client': cid };
+  let req;
+  try {
+    req = Promise.resolve(fetch('/api/feedback/replies', { cache: 'no-store', headers }));
+  } catch {
+    return null;
+  }
+  const done = req
+    .then((resp) => (resp && resp.ok ? resp.json() : null))
+    .then((data) => {
+      if (!data || typeof data !== 'object') return;
+      if (data.client_id) writeFeedbackClientId(data.client_id);
+      if (Array.isArray(data.replies) && data.replies.length) {
+        enqueueFeedbackReplies(data.replies);
+      }
+    })
+    .catch(() => { /* ignore transient network hiccup */ })
+    .finally(() => {
+      feedbackCheckInflight = null;
+    });
+  feedbackCheckInflight = done;
+  return done;
+}
+
+function initFeedback(bootState) {
+  feedbackAckedIds = loadFeedbackAckedIds();
+  if (!isFeedbackEnabled()) return;
+  if (bootState && typeof bootState.feedback_client_id === 'string' && bootState.feedback_client_id) {
+    writeFeedbackClientId(bootState.feedback_client_id);
+    if (Array.isArray(bootState.feedback_replies) && bootState.feedback_replies.length) {
+      enqueueFeedbackReplies(bootState.feedback_replies);
+    }
+    return;
+  }
+  const saved = readFeedbackClientId();
+  if (saved) {
+    feedbackClientId = saved;
+    void checkFeedbackReplies({ force: true });
+  }
+}
+
 function render() {
   document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
   for (const node of document.querySelectorAll('[data-t]')) node.textContent = t(node.dataset.t);
@@ -1308,6 +1669,7 @@ function render() {
   renderStart();
   renderJobs();
   renderDonate();
+  renderFeedback();
 }
 
 function tick() {
@@ -1508,6 +1870,9 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
     );
     if (activeEventSource?.readyState === 2 || hasActiveJob) {
       void syncStateFromServer();
+    }
+    if (isFeedbackEnabled()) {
+      void checkFeedbackReplies();
     }
   });
 }
@@ -1761,16 +2126,38 @@ $('lang').addEventListener('click', () => {
 $('theme-btn').addEventListener('click', toggleTheme);
 $('donate-btn')?.addEventListener('click', openDonateModal);
 $('donate-close')?.addEventListener('click', closeDonateModal);
-$('donate-thanks-close')?.addEventListener('click', hideDonateThanks);
+$('donate-thanks-close')?.addEventListener('click', () => {
+  hideDonateThanks();
+  maybeShowNextFeedbackToast();
+});
 $('donate-modal')?.addEventListener('click', (event) => {
   if (event.target === $('donate-modal')) closeDonateModal();
 });
+$('feedback-btn')?.addEventListener('click', openFeedbackModal);
+$('feedback-close')?.addEventListener('click', closeFeedbackModal);
+$('feedback-modal')?.addEventListener('click', (event) => {
+  if (event.target === $('feedback-modal')) closeFeedbackModal();
+});
+$('feedback-submit')?.addEventListener('click', () => { void submitFeedback(); });
+$('feedback-input')?.addEventListener('input', updateFeedbackFormState);
+$('feedback-input')?.addEventListener('keydown', (event) => {
+  if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+    event.preventDefault();
+    void submitFeedback();
+  }
+});
+$('feedback-toast-close')?.addEventListener('click', dismissFeedbackToast);
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
-  if ($('donate-modal') && !$('donate-modal').hidden) {
+  if ($('feedback-modal') && !$('feedback-modal').hidden) {
+    closeFeedbackModal();
+  } else if ($('donate-modal') && !$('donate-modal').hidden) {
     closeDonateModal();
+  } else if ($('feedback-toast') && !$('feedback-toast').hidden) {
+    dismissFeedbackToast();
   } else if ($('donate-thanks') && !$('donate-thanks').hidden) {
     hideDonateThanks();
+    maybeShowNextFeedbackToast();
   }
 });
 window.addEventListener('storage', (event) => {
@@ -2169,5 +2556,6 @@ $('start').addEventListener('click', async () => {
 });
 
 applyTheme(themePref);
+initFeedback(state);
 render();
 setInterval(tick, 250);

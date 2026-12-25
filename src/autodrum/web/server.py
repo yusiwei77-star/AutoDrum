@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -41,10 +41,21 @@ from ..dynamic_video import (
 )
 from ..pipeline import MUSESCORE_FORMATS, STAGES, WARMUP_STEPS, Pipeline, RunOptions
 from . import fetch
+from .feedback import (
+    FEEDBACK_COOKIE,
+    FEEDBACK_COOKIE_MAX_AGE,
+    FEEDBACK_FILENAME,
+    FEEDBACK_MAX_CHARS,
+    FeedbackStore,
+    generate_feedback_client_id,
+    is_valid_feedback_client_id,
+    normalize_feedback_text,
+)
 from .fetch import AUDIO_EXTENSIONS, FetchError
 from .revise import (
     ContribSpool,
     ContribUploadError,
+    _autodrum_version,
     _load_active_revision,
     _read_json,
     _resolve_header_meta,
@@ -162,6 +173,11 @@ HOSTED_REVISE_WINDOW_SECONDS = 60.0
 HOSTED_REVISE_MAX_RENDERS = 30
 HOSTED_VIDEO_WINDOW_SECONDS = 600.0
 HOSTED_VIDEO_MAX_EXPORTS = 6
+FEEDBACK_BURST_MAX = 3
+FEEDBACK_BURST_WINDOW = 600.0
+FEEDBACK_DAILY_MAX = 10
+FEEDBACK_DAILY_WINDOW = 86400.0
+FEEDBACK_MAX_BODY_BYTES = 16384
 MAX_HOSTED_SESSIONS = 4096
 # Hosts that embed AutoDrum inside cross-site iframes and therefore need SameSite=None cookies.
 _EMBEDDED_IFRAME_HOST_PATTERNS: tuple[str, ...] = (
@@ -800,6 +816,8 @@ class App:
         self._sessions_last_saved: dict[str, float] = {}
         self._sessions_save_lock = threading.Lock()
         self._ip_uploads: dict[str, list[float]] = {}
+        self._feedback_ip_hits: dict[str, list[float]] = {}
+        self._feedback_client_hits: dict[str, list[float]] = {}
         self._session_renders: dict[str, list[float]] = {}
         self._session_videos: dict[str, list[float]] = {}
         self._video_export_sem = threading.Semaphore(1 if hosted else 2)
@@ -816,6 +834,15 @@ class App:
         self._donate_assets: dict[str, tuple[bytes, str, str]] = (
             _load_donate_assets(self._donate_dir) if hosted else {}
         )
+        if hosted:
+            feedback_path = (
+                self._hosted_state_dir / FEEDBACK_FILENAME
+                if self._hosted_state_dir is not None
+                else self.upload_dir / FEEDBACK_FILENAME
+            )
+            self._feedback_store: FeedbackStore | None = FeedbackStore(feedback_path)
+        else:
+            self._feedback_store = None
         if hosted and contrib_dir is not None and not offline:
             self._contrib_dir: Path | None = Path(contrib_dir).expanduser().resolve()
             self._contrib_spool: ContribSpool | None = ContribSpool(
@@ -1010,6 +1037,78 @@ class App:
             return False
         with self._lock:
             return secrets.compare_digest(req_sid, owner_sid) and req_sid in self._sessions
+
+    def check_feedback_rate_limit(
+        self,
+        *,
+        client_ip: str,
+        client_id: str | None,
+    ) -> int | None:
+        now = time.time()
+        with self._lock:
+            ip_hits = [
+                ts for ts in self._feedback_ip_hits.get(client_ip, [])
+                if now - ts < FEEDBACK_DAILY_WINDOW
+            ]
+            if ip_hits:
+                self._feedback_ip_hits[client_ip] = ip_hits
+            else:
+                self._feedback_ip_hits.pop(client_ip, None)
+
+            ip_burst = [ts for ts in ip_hits if now - ts < FEEDBACK_BURST_WINDOW]
+            if len(ip_burst) >= FEEDBACK_BURST_MAX:
+                return max(1, int(math.ceil(FEEDBACK_BURST_WINDOW - (now - ip_burst[0]))))
+            if len(ip_hits) >= FEEDBACK_DAILY_MAX:
+                return max(1, int(math.ceil(FEEDBACK_DAILY_WINDOW - (now - ip_hits[0]))))
+
+            if client_id:
+                c_hits = [
+                    ts for ts in self._feedback_client_hits.get(client_id, [])
+                    if now - ts < FEEDBACK_BURST_WINDOW
+                ]
+                if c_hits:
+                    self._feedback_client_hits[client_id] = c_hits
+                else:
+                    self._feedback_client_hits.pop(client_id, None)
+                if len(c_hits) >= FEEDBACK_BURST_MAX:
+                    return max(1, int(math.ceil(FEEDBACK_BURST_WINDOW - (now - c_hits[0]))))
+        return None
+
+    def record_feedback_hit(self, *, client_ip: str, client_id: str | None) -> None:
+        now = time.time()
+        with self._lock:
+            ip_hits = [
+                ts for ts in self._feedback_ip_hits.get(client_ip, [])
+                if now - ts < FEEDBACK_DAILY_WINDOW
+            ]
+            ip_hits.append(now)
+            self._feedback_ip_hits[client_ip] = ip_hits
+            if client_id:
+                c_hits = [
+                    ts for ts in self._feedback_client_hits.get(client_id, [])
+                    if now - ts < FEEDBACK_BURST_WINDOW
+                ]
+                c_hits.append(now)
+                self._feedback_client_hits[client_id] = c_hits
+
+    def recent_session_jobs(self, sid: str | None, limit: int = 3) -> list[dict[str, Any]]:
+        if not sid:
+            return []
+        with self._lock:
+            matching = [
+                j for j in self.jobs.values()
+                if j.status != 'removed' and j.owner_sid == sid
+            ]
+        matching.sort(key=lambda j: j.created, reverse=True)
+        out: list[dict[str, Any]] = []
+        for job in matching[:limit]:
+            out.append({
+                'id': _short_id(job.id),
+                'name': (job.name or '')[:80],
+                'status': job.status,
+                'error': (job.error[:160] if job.error else None),
+            })
+        return out
 
     def can_reveal(self, target: Path) -> bool:
         """Return True if `target` matches a known result file or finished job output directory."""
@@ -1282,6 +1381,7 @@ class App:
                 'session_ok': bool(sid and sid in self._sessions) if self.hosted else True,
                 'output_dir': '' if self.hosted else str(self.output_dir),
                 'donate': [key for key in DONATE_KEYS if key in self._donate_assets],
+                'feedback': bool(self.hosted),
                 'jobs': jobs,
             }
 
@@ -2633,7 +2733,7 @@ class Handler(BaseHTTPRequestHandler):
         status: int,
         body: bytes = b'',
         content_type: str = 'application/json',
-        extra_headers: dict[str, str] | None = None,
+        extra_headers: Mapping[str, str | Sequence[str]] | None = None,
     ) -> None:
         try:
             body, compressed = self._maybe_gzip(body, content_type)
@@ -2649,7 +2749,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header('Cache-Control', 'no-store')
             if extra_headers:
                 for k, v in extra_headers.items():
-                    self.send_header(k, v)
+                    if isinstance(v, (list, tuple)):
+                        for item in v:
+                            self.send_header(k, item)
+                    else:
+                        self.send_header(k, v)
             self.end_headers()
             if self.command != 'HEAD':
                 self.wfile.write(body)
@@ -2661,7 +2765,7 @@ class Handler(BaseHTTPRequestHandler):
         status: int,
         payload: dict[str, Any],
         *,
-        extra_headers: dict[str, str] | None = None,
+        extra_headers: Mapping[str, str | Sequence[str]] | None = None,
     ) -> None:
         self._send(
             status,
@@ -2676,7 +2780,7 @@ class Handler(BaseHTTPRequestHandler):
         val = values[0].strip()
         return val or None
 
-    def _cookie_sid(self) -> str | None:
+    def _cookie_value(self, cookie_name: str) -> str | None:
         raw = self.headers.get('Cookie', '')
         if not raw:
             return None
@@ -2684,11 +2788,27 @@ class Handler(BaseHTTPRequestHandler):
             name, sep, val = part.partition('=')
             if not sep:
                 continue
-            if name.strip() == SESSION_COOKIE:
+            if name.strip() == cookie_name:
                 cleaned = val.strip().strip('"').strip()
                 if cleaned:
                     return cleaned
         return None
+
+    def _cookie_sid(self) -> str | None:
+        return self._cookie_value(SESSION_COOKIE)
+
+    def _cookie_feedback_client(self) -> str | None:
+        val = self._cookie_value(FEEDBACK_COOKIE)
+        return val if is_valid_feedback_client_id(val) else None
+
+    def _feedback_client_id(self) -> tuple[str | None, bool]:
+        from_cookie = self._cookie_feedback_client()
+        if from_cookie is not None:
+            return from_cookie, True
+        hdr = self.headers.get('X-Feedback-Client', '').strip()
+        if is_valid_feedback_client_id(hdr):
+            return hdr, False
+        return None, False
 
     def _request_sid(self) -> str | None:
         hdr = self.headers.get('X-Session', '').strip()
@@ -2699,8 +2819,7 @@ class Handler(BaseHTTPRequestHandler):
             return qsid
         return self._cookie_sid()
 
-    def _session_cookie_header(self, sid: str) -> dict[str, str]:
-        max_age = max(HOSTED_SESSION_COOKIE_MAX_AGE, int(self.app.job_ttl_seconds * 2))
+    def _cookie_attrs(self, max_age: int) -> str:
         proto = self.headers.get('X-Forwarded-Proto', '').split(',')[0].strip().lower()
         if proto == 'https':
             host = self.headers.get('Host', '').strip().lower()
@@ -2712,10 +2831,18 @@ class Handler(BaseHTTPRequestHandler):
                 if any(fnmatch.fnmatch(hostname, pat) for pat in _EMBEDDED_IFRAME_HOST_PATTERNS)
                 else 'Lax'
             )
-            attrs = f'Path=/; Max-Age={max_age}; HttpOnly; SameSite={same_site}; Secure'
-        else:
-            attrs = f'Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax'
-        return {'Set-Cookie': f'{SESSION_COOKIE}={sid}; {attrs}'}
+            return f'Path=/; Max-Age={max_age}; HttpOnly; SameSite={same_site}; Secure'
+        return f'Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax'
+
+    def _session_cookie_value(self, sid: str) -> str:
+        max_age = max(HOSTED_SESSION_COOKIE_MAX_AGE, int(self.app.job_ttl_seconds * 2))
+        return f'{SESSION_COOKIE}={sid}; {self._cookie_attrs(max_age)}'
+
+    def _feedback_cookie_value(self, client_id: str) -> str:
+        return f'{FEEDBACK_COOKIE}={client_id}; {self._cookie_attrs(FEEDBACK_COOKIE_MAX_AGE)}'
+
+    def _session_cookie_header(self, sid: str) -> dict[str, str]:
+        return {'Set-Cookie': self._session_cookie_value(sid)}
 
     def _client_ip(self) -> str:
         if self.app.hosted:
@@ -2850,6 +2977,14 @@ class Handler(BaseHTTPRequestHandler):
                     self._request_sid(), client_ip=self._client_ip()
                 )
                 initial_state = self.app.snapshot(sid)
+                cookies = [self._session_cookie_value(sid)]
+                fb_cookie = self._cookie_feedback_client()
+                if fb_cookie is not None and self.app._feedback_store is not None:
+                    cookies.append(self._feedback_cookie_value(fb_cookie))
+                    initial_state['feedback_client_id'] = fb_cookie
+                    initial_state['feedback_replies'] = (
+                        self.app._feedback_store.unread_replies(fb_cookie)
+                    )
                 body = (
                     page.replace('{{HTML_ATTRS}}', html_attrs)
                     .replace('{{TOKEN}}', html.escape(csrf, quote=True))
@@ -2857,7 +2992,7 @@ class Handler(BaseHTTPRequestHandler):
                     .replace('{{INITIAL_STATE}}', _json_for_html_script(initial_state))
                     .encode('utf-8')
                 )
-                extra = self._session_cookie_header(sid)
+                extra: dict[str, list[str]] | None = {'Set-Cookie': cookies}
             else:
                 initial_state = self.app.snapshot(None)
                 body = (
@@ -2894,6 +3029,8 @@ class Handler(BaseHTTPRequestHandler):
             self._events()
         elif path == '/api/donate/daily':
             self._serve_donate_daily()
+        elif path == '/api/feedback/replies':
+            self._get_feedback_replies()
         elif len(parts) == 3 and parts[:2] == ['api', 'donate']:
             self._serve_donate_image(parts[2])
         elif len(parts) == 4 and parts[:2] == ['api', 'jobs'] and parts[3] == 'download':
@@ -2931,6 +3068,10 @@ class Handler(BaseHTTPRequestHandler):
             sid = self._request_sid() if self.app.hosted else None
             removed, freed_bytes = self.app.clear_finished_jobs(owner_sid=sid)
             self._json(HTTPStatus.OK, {'removed': removed, 'freed_bytes': freed_bytes})
+        elif path == '/api/feedback':
+            self._post_feedback()
+        elif path == '/api/feedback/ack':
+            self._post_feedback_ack()
         elif path == '/api/pick-folder':
             if self.app.hosted:
                 self._log_hosted(
@@ -3029,6 +3170,177 @@ class Handler(BaseHTTPRequestHandler):
         ).encode('utf-8')
         etag = f'"{base_tag}-{day}"'
         self._send_cached_asset(body, 'application/json; charset=utf-8', etag)
+
+    def _get_feedback_replies(self) -> None:
+        if not self.app.hosted or self.app._feedback_store is None:
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'not found'})
+            return
+        client_id, from_cookie = self._feedback_client_id()
+        if not client_id:
+            self._json(HTTPStatus.OK, {'replies': [], 'client_id': None})
+            return
+        known = self.app._feedback_store.has_client(client_id)
+        if not from_cookie and not known:
+            self._json(HTTPStatus.OK, {'replies': [], 'client_id': None})
+            return
+        replies = self.app._feedback_store.unread_replies(client_id)
+        self._json(
+            HTTPStatus.OK,
+            {'replies': replies, 'client_id': client_id},
+            extra_headers={'Set-Cookie': self._feedback_cookie_value(client_id)},
+        )
+
+    def _post_feedback(self) -> None:
+        if not self.app.hosted or self.app._feedback_store is None:
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'not found'})
+            return
+        try:
+            length = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            length = 0
+        if length > FEEDBACK_MAX_BODY_BYTES:
+            self._drain(min(length, 1 << 20))
+            self._json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {'error': 'feedback payload too large'},
+            )
+            return
+        try:
+            body = self._read_json()
+        except FetchError as exc:
+            self._json(HTTPStatus.BAD_REQUEST, {'error': str(exc)})
+            return
+        raw_text = body.get('text')
+        if not isinstance(raw_text, str):
+            self._json(
+                HTTPStatus.BAD_REQUEST,
+                {'error': 'feedback text is empty', 'code': 'feedback_empty'},
+            )
+            return
+        text = normalize_feedback_text(raw_text)
+        if not text:
+            self._json(
+                HTTPStatus.BAD_REQUEST,
+                {'error': 'feedback text is empty', 'code': 'feedback_empty'},
+            )
+            return
+        if len(text) > FEEDBACK_MAX_CHARS:
+            self._json(
+                HTTPStatus.BAD_REQUEST,
+                {
+                    'error': 'feedback text is too long',
+                    'code': 'feedback_too_long',
+                    'max_chars': FEEDBACK_MAX_CHARS,
+                },
+            )
+            return
+        client_id, _ = self._feedback_client_id()
+        if not client_id:
+            client_id = generate_feedback_client_id()
+        ip = self._client_ip()
+        retry_after = self.app.check_feedback_rate_limit(
+            client_ip=ip, client_id=client_id
+        )
+        if retry_after is not None:
+            self._log_hosted(
+                'feedback.rate_limit',
+                client=_short_id(client_id),
+                ip=ip,
+                retry_after=retry_after,
+            )
+            self._json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {
+                    'error': 'too many feedback submissions, please try again later',
+                    'code': 'feedback_rate_limit',
+                    'retry_after': retry_after,
+                },
+                extra_headers={'Retry-After': str(retry_after)},
+            )
+            return
+        lang = 'en' if body.get('lang') == 'en' else 'zh'
+        sid = self._request_sid()
+        meta: dict[str, Any] = {
+            'lang': lang,
+            'version': _autodrum_version(),
+            'ua': self.headers.get('User-Agent', '').strip()[:240],
+            'ip': ip,
+            'sid': _short_id(sid),
+            'recent_jobs': self.app.recent_session_jobs(sid, limit=3),
+        }
+        try:
+            item = self.app._feedback_store.submit(
+                client_id=client_id, text=text, meta=meta
+            )
+        except RuntimeError:
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {'error': 'feedback storage is temporarily full'},
+            )
+            return
+        self.app.record_feedback_hit(client_ip=ip, client_id=client_id)
+        self._log_hosted(
+            'feedback.submit',
+            id=item['id'],
+            client=_short_id(client_id),
+            ip=ip,
+            chars=len(text),
+            lang=lang,
+        )
+        self._json(
+            HTTPStatus.OK,
+            {
+                'ok': True,
+                'id': item['id'],
+                'client_id': client_id,
+                'created_at': item['created_at'],
+            },
+            extra_headers={'Set-Cookie': self._feedback_cookie_value(client_id)},
+        )
+
+    def _post_feedback_ack(self) -> None:
+        if not self.app.hosted or self.app._feedback_store is None:
+            self._json(HTTPStatus.NOT_FOUND, {'error': 'not found'})
+            return
+        try:
+            length = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            length = 0
+        if length > 4096:
+            self._drain(min(length, 1 << 20))
+            self._json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {'error': 'payload too large'},
+            )
+            return
+        try:
+            body = self._read_json()
+        except FetchError as exc:
+            self._json(HTTPStatus.BAD_REQUEST, {'error': str(exc)})
+            return
+        fid = str(body.get('id') or '').strip()
+        client_id, from_cookie = self._feedback_client_id()
+        if not fid or not client_id:
+            self._json(HTTPStatus.BAD_REQUEST, {'error': 'missing feedback id'})
+            return
+        acked = self.app._feedback_store.ack_reply(
+            feedback_id=fid, client_id=client_id
+        )
+        if acked:
+            self._log_hosted(
+                'feedback.ack',
+                id=fid,
+                client=_short_id(client_id),
+                ip=self._client_ip(),
+            )
+        extra = (
+            {'Set-Cookie': self._feedback_cookie_value(client_id)}
+            if (acked or from_cookie)
+            else None
+        )
+        self._json(
+            HTTPStatus.OK, {'ok': True, 'acked': acked}, extra_headers=extra
+        )
 
     def _serve_job_download(self, job_id: str, *, head_only: bool = False) -> None:
         self.app.prune_expired_jobs()

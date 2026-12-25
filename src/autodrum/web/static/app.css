@@ -256,17 +256,23 @@ a.plain-link:hover { text-decoration-color: currentColor; }
 .rev-item .rev-action { color: var(--text); }
 .rev-item .path { font-family: var(--mono); overflow-wrap: anywhere; }
 
-#donate-footer[hidden], .modal-backdrop[hidden], #donate-thanks[hidden] { display: none; }
+#donate-footer[hidden], .footer-row[hidden], .modal-backdrop[hidden], #donate-thanks[hidden], #feedback-toast[hidden], .feedback-toast-quote[hidden] { display: none; }
 #donate-footer {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding-top: 28px;
+  padding-bottom: 28px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.footer-row {
   display: flex;
   align-items: baseline;
   justify-content: center;
   flex-wrap: wrap;
   gap: 4px 6px;
-  padding-top: 28px;
-  padding-bottom: 28px;
-  color: var(--muted);
-  font-size: 13px;
 }
 #donate-footer button.plain { color: var(--muted); }
 #donate-footer button.plain:hover { color: var(--text); }
@@ -305,23 +311,76 @@ a.plain-link:hover { text-decoration-color: currentColor; }
   justify-content: space-between;
   gap: 12px;
 }
-#donate-modal .modal-card {
+#donate-modal .modal-card,
+#feedback-modal .modal-card {
   display: flex;
   flex-direction: column;
   overflow: hidden;
   padding: 16px 20px 18px;
 }
-#donate-modal .modal-head {
+#donate-modal .modal-head,
+#feedback-modal .modal-head {
   flex: 0 0 auto;
   align-items: center;
   padding-bottom: 4px;
 }
-#donate-modal .modal-body {
+#donate-modal .modal-body,
+#feedback-modal .modal-body {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
+}
+.feedback-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 112px;
+  padding: 10px 12px;
+  resize: vertical;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.55;
+}
+.feedback-input:focus {
+  outline: none;
+  border-color: var(--text);
+}
+.feedback-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+.feedback-actions-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-left: auto;
+}
+.feedback-count {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.feedback-toast-quote {
+  margin: 8px 0 0;
+  padding-left: 8px;
+  border-left: 2px solid var(--rule);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+#feedback-toast-body {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 .modal-close {
   flex: 0 0 auto;
@@ -422,7 +481,9 @@ a.plain-link:hover { text-decoration-color: currentColor; }
 @media (max-width: 720px) {
   header, main, #donate-footer { padding: 0 16px; }
   .donate-thanks { left: 16px; right: 16px; bottom: max(16px, env(safe-area-inset-bottom)); width: auto; }
-  #donate-modal .modal-card { padding: 14px 16px 16px; }
+  #donate-modal .modal-card,
+  #feedback-modal .modal-card { padding: 14px 16px 16px; }
+  .feedback-input { font-size: 16px; }
   .donate-qr img { max-width: 176px; }
   /* Options wrap here; a label on its own line keeps every wrapped option at the same left edge. */
   .label { width: 100%; }
