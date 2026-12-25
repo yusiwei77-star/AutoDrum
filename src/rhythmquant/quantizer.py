@@ -778,8 +778,13 @@ def quantize_song(
                 primary = default_primary
             emit: dict[str, float] = {}
             for st in bm.states:
-                err_col, _ = cached_assign[(t_idx, st.name)]
-                c_pen = st.base_penalty + _phys_step_penalty(st.min_step_ticks * mpt)
+                err_col, s_idx_st = cached_assign[(t_idx, st.name)]
+                eff_step = st.min_step_ticks
+                if st.name == 'S16' and not any(
+                    (st.score_points[j] % 240) == 120 for j in s_idx_st
+                ):
+                    eff_step = 240
+                c_pen = st.base_penalty + _phys_step_penalty(eff_step * mpt)
                 eb = eb_bonus.get((bm.meter_group, st.name), 0.0) if eb_bonus is not None else 0.0
                 if b_cls:
                     emit[st.name] = err_col + c_pen + eb

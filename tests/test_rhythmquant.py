@@ -1869,3 +1869,79 @@ def test_trim_empty_virtual_edge_bars_edge_cases() -> None:
     assert e_bars[0]['bar_index'] == 0
     assert e_res.score_bars[0].bar_index == 0
     assert e_res.score_bars[0].start_tick == 0
+
+
+def test_fast_tempo_straight_eighths_do_not_collapse_to_t8_across_backends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rhythmquant._numba import has_numba_kernels
+
+    backends = ['python', 'native']
+    if has_numba_kernels():
+        backends.append('numba')
+
+    def _run_all(events: list[Event], bars: list[BarSpan], cfg: QuantizeConfig) -> QuantizeResult:
+        ref_doc = None
+        ref_res = None
+        for backend in backends:
+            monkeypatch.setenv('RHYTHMQUANT_BACKEND', backend)
+            assert get_rhythmquant_backend() == backend
+            res = quantize_song(events, bars, cfg)
+            doc = res.to_dict()
+            if ref_doc is None:
+                ref_doc = doc
+                ref_res = res
+            else:
+                assert doc == ref_doc
+        assert ref_res is not None
+        return ref_res
+
+    cfg = QuantizeConfig(debias_quarter_offset=False)
+    bar_sec = 4.0 * 60.0 / 235.0
+    tick_s = bar_sec / 1920.0
+    bars = _uniform_bars(8, bar_sec=bar_sec, num=4, den=4)
+
+    # 1) 235 BPM straight-8th groove with quarter-only beats + slight-early 8th offbeat (~0.49 beat)
+    ev_straight: list[Event] = []
+    for bi in range(8):
+        t0 = bi * bar_sec
+        ev_straight.append(Event(t0 + 0.0 * tick_s, 'kick', 0.95))
+        ev_straight.append(Event(t0 + 0.0 * tick_s, 'ride', 0.95))
+        ev_straight.append(Event(t0 + 480.0 * tick_s, 'ride', 0.95))
+        ev_straight.append(Event(t0 + 715.0 * tick_s, 'snare', 0.95))  # beat 2 & (~0.49 beat)
+        ev_straight.append(Event(t0 + 960.0 * tick_s, 'kick', 0.95))
+        ev_straight.append(Event(t0 + 960.0 * tick_s, 'ride', 0.95))
+        ev_straight.append(Event(t0 + 1440.0 * tick_s, 'ride', 0.95))
+        ev_straight.append(Event(t0 + 1675.0 * tick_s, 'snare', 0.95))  # beat 4 & (~0.49 beat)
+    res_straight = _run_all(ev_straight, bars, cfg)
+    assert res_straight.diagnostics.state_counts.get('T8', 0) == 0
+    assert res_straight.diagnostics.state_counts == {'S16': 32}
+    snare_ticks = [
+        e.bar_tick % 480 for b in res_straight.score_bars for e in b.events if e.label == 'snare'
+    ]
+    assert snare_ticks and all(tk == 240 for tk in snare_ticks)
+
+    # 2) 235 BPM genuine triplet groove must still select T8 cleanly across all backends
+    ev_trip: list[Event] = []
+    for bi in range(8):
+        t0 = bi * bar_sec
+        for b_i in range(4):
+            off = b_i * 480.0
+            ev_trip.append(Event(t0 + (off + 0.0) * tick_s, 'snare', 0.95))
+            ev_trip.append(Event(t0 + (off + 160.0) * tick_s, 'snare', 0.95))
+            ev_trip.append(Event(t0 + (off + 320.0) * tick_s, 'snare', 0.95))
+    res_trip = _run_all(ev_trip, bars, cfg)
+    assert res_trip.diagnostics.state_counts == {'T8': 32}
+
+    # 3) 235 BPM straight 16th-note fill must still quantize to S16 with exact 16th ticks
+    ev_16: list[Event] = []
+    for bi in range(4):
+        t0 = bi * bar_sec
+        for b_i in range(4):
+            off = b_i * 480.0
+            for s_i in (0.0, 120.0, 240.0, 360.0):
+                ev_16.append(Event(t0 + (off + s_i) * tick_s, 'snare', 0.95))
+    res_16 = _run_all(ev_16, bars[:4], cfg)
+    assert res_16.diagnostics.state_counts == {'S16': 16}
+    fill_ticks = sorted({e.bar_tick % 480 for b in res_16.score_bars for e in b.events})
+    assert fill_ticks == [0, 120, 240, 360]

@@ -1186,13 +1186,24 @@ def _ensure_kernel() -> Any:
                     bi = b_bar_idx[t]
                     mg = b_grp[t]
                     n_st = b_n_states[t]
-                    n_cls_b = bucket_off[t + 1] - bucket_off[t]
+                    b0 = bucket_off[t]
+                    n_cls_b = bucket_off[t + 1] - b0
                     mpt = bar_mpt[bi]
 
                     for si in range(n_st):
                         sid = st_id_arr[t, si]
                         err_col = assign_cost[t, si]
-                        step_ms = float(st_min_step[t, si]) * mpt
+                        eff_step = st_min_step[t, si]
+                        if sid == st_s16:
+                            uses_16th = False
+                            for k in range(n_cls_b):
+                                j = assign_sidx[b0 + k, si]
+                                if (st_sc_pts[t, si, j] % 240) == 120:
+                                    uses_16th = True
+                                    break
+                            if not uses_16th:
+                                eff_step = 240
+                        step_ms = float(eff_step) * mpt
                         x_step = 90.0 - step_ms
                         phys_pen = 0.10 * ((x_step / 35.0) ** 1.5) if x_step > 0.0 else 0.0
                         c_pen = st_base_pen[t, si] + phys_pen

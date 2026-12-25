@@ -1205,7 +1205,8 @@ RQ_EXPORT int quantize_song_core_c(
         double dp_prev[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
         for (int t = 0; t < total_beats; ++t) {
             const RqBeatMeta *bm = &beats[t];
-            int n_cls_b = bucket_off[t + 1] - bucket_off[t];
+            int b0 = bucket_off[t];
+            int n_cls_b = bucket_off[t + 1] - b0;
             double mpt = bar_mpt[bm->bar_idx];
             double dp_cur[5];
             int bp_cur[5];
@@ -1213,7 +1214,21 @@ RQ_EXPORT int quantize_song_core_c(
             for (int si = 0; si < bm->n_states; ++si) {
                 const RqTemplate *st = &bm->states[si];
                 double err_col = assign_cost[t * 5 + si];
-                double c_pen = st->base_penalty + rq_phys_step_penalty((double)st->min_step_ticks * mpt);
+                int eff_step = st->min_step_ticks;
+                if (st->state_id == ST_S16) {
+                    int uses_16th = 0;
+                    for (int k = 0; k < n_cls_b; ++k) {
+                        int j = assign_sidx[(b0 + k) * 5 + si];
+                        if ((st->sc_pts[j] % 240) == 120) {
+                            uses_16th = 1;
+                            break;
+                        }
+                    }
+                    if (!uses_16th) {
+                        eff_step = 240;
+                    }
+                }
+                double c_pen = st->base_penalty + rq_phys_step_penalty((double)eff_step * mpt);
                 double eb = (pass == 1) ? eb_bonus[bm->meter_group][st->state_id] : 0.0;
                 double em;
                 if (n_cls_b > 0) {
