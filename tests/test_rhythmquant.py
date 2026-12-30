@@ -1945,3 +1945,162 @@ def test_fast_tempo_straight_eighths_do_not_collapse_to_t8_across_backends(
     assert res_16.diagnostics.state_counts == {'S16': 16}
     fill_ticks = sorted({e.bar_tick % 480 for b in res_16.score_bars for e in b.events})
     assert fill_ticks == [0, 120, 240, 360]
+
+
+def test_rhythmquant_v2_swing16_fine_subdivision_and_tempo_calibration_across_backends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rhythmquant._numba import has_numba_kernels
+
+    backends = ['python', 'native']
+    if has_numba_kernels():
+        backends.append('numba')
+
+    def _run_all(events: list[Event], bars: list[BarSpan], cfg: QuantizeConfig) -> QuantizeResult:
+        ref_doc = None
+        ref_res = None
+        for backend in backends:
+            monkeypatch.setenv('RHYTHMQUANT_BACKEND', backend)
+            assert get_rhythmquant_backend() == backend
+            res = quantize_song(events, bars, cfg)
+            doc = res.to_dict()
+            if ref_doc is None:
+                ref_doc = doc
+                ref_res = res
+            else:
+                assert doc == ref_doc
+        assert ref_res is not None
+        return ref_res
+
+    cfg = QuantizeConfig(debias_quarter_offset=False)
+
+    # 1a) Heavy SW16 (r=0.72) detects SW16, outputs canonical 120/360 ticks, resists T16/S32
+    bar_sec_105 = 4.0 * 60.0 / 105.0
+    tick_s_105 = bar_sec_105 / 1920.0
+    bars_sw = _uniform_bars(6, bar_sec=bar_sec_105, num=4, den=4)
+    ev_sw_heavy: list[Event] = []
+    for bi in range(6):
+        t0 = bi * bar_sec_105
+        for beat in range(4):
+            off = beat * 480.0
+            for tk in (0.0, 172.8, 240.0, 412.8):
+                ev_sw_heavy.append(Event(t0 + (off + tk) * tick_s_105, 'A4', 0.95))
+    res_sw_heavy = _run_all(ev_sw_heavy, bars_sw, cfg)
+    assert res_sw_heavy.diagnostics.swing.mode == 'SW16'
+    assert res_sw_heavy.diagnostics.state_counts.get('T16', 0) == 0
+    assert res_sw_heavy.diagnostics.state_counts.get('S32', 0) == 0
+    assert res_sw_heavy.diagnostics.state_counts.get('SW16', 0) == 24
+    assert sorted({e.bar_tick % 480 for b in res_sw_heavy.score_bars for e in b.events}) == [
+        0,
+        120,
+        240,
+        360,
+    ]
+
+    # 1b) Humanized SW16 (r=0.63, mad≈0.05) still detects SW16 and avoids T16/S32 hijacking
+    ev_sw_hum: list[Event] = []
+    for bi in range(6):
+        t0 = bi * bar_sec_105
+        for beat in range(4):
+            off = beat * 480.0
+            jit = 0.05 if ((bi + beat) % 2 == 0) else -0.05
+            sw_tk = (0.63 + jit) * 240.0
+            for tk in (0.0, sw_tk, 240.0, 240.0 + sw_tk):
+                ev_sw_hum.append(Event(t0 + (off + tk) * tick_s_105, 'A4', 0.95))
+    res_sw_hum = _run_all(ev_sw_hum, bars_sw, cfg)
+    assert res_sw_hum.diagnostics.swing.mode == 'SW16'
+    assert res_sw_hum.diagnostics.state_counts.get('T16', 0) == 0
+    assert res_sw_hum.diagnostics.state_counts.get('S32', 0) == 0
+    assert res_sw_hum.diagnostics.state_counts.get('SW16', 0) == 24
+    assert sorted({e.bar_tick % 480 for b in res_sw_hum.score_bars for e in b.events}) == [
+        0,
+        120,
+        240,
+        360,
+    ]
+
+    # 2a) Fast 165 BPM genuine 32nd-note burst selects S32 (not T16)
+    bar_sec_165 = 4.0 * 60.0 / 165.0
+    tick_s_165 = bar_sec_165 / 1920.0
+    bars_165 = _uniform_bars(4, bar_sec=bar_sec_165, num=4, den=4)
+    ev_s32_165: list[Event] = []
+    for bi in range(4):
+        t0 = bi * bar_sec_165
+        for beat in range(4):
+            off = beat * 480.0
+            if bi == 2 and beat == 3:
+                for tk in (0, 60, 120, 180, 240, 300, 360, 420):
+                    ev_s32_165.append(Event(t0 + (off + tk) * tick_s_165, 'A4', 0.95))
+            else:
+                ev_s32_165.append(Event(t0 + off * tick_s_165, 'A4', 0.95))
+                ev_s32_165.append(Event(t0 + (off + 240.0) * tick_s_165, 'A4', 0.95))
+    res_s32_165 = _run_all(ev_s32_165, bars_165, cfg)
+    assert res_s32_165.diagnostics.state_counts.get('S32', 0) == 1
+    assert res_s32_165.diagnostics.state_counts.get('T16', 0) == 0
+
+    # 2b) 140 BPM genuine partial 32nd burst (120, 180, 300, 360) selects S32 (not T16)
+    bar_sec_140 = 4.0 * 60.0 / 140.0
+    tick_s_140 = bar_sec_140 / 1920.0
+    bars_140 = _uniform_bars(4, bar_sec=bar_sec_140, num=4, den=4)
+    ev_s32_140: list[Event] = []
+    for bi in range(4):
+        t0 = bi * bar_sec_140
+        for beat in range(4):
+            off = beat * 480.0
+            if bi == 2 and beat == 1:
+                for tk in (120, 180, 300, 360):
+                    ev_s32_140.append(Event(t0 + (off + tk) * tick_s_140, 'A4', 0.95))
+            else:
+                ev_s32_140.append(Event(t0 + off * tick_s_140, 'A4', 0.95))
+                ev_s32_140.append(Event(t0 + (off + 240.0) * tick_s_140, 'A4', 0.95))
+    res_s32_140 = _run_all(ev_s32_140, bars_140, cfg)
+    assert res_s32_140.diagnostics.state_counts.get('S32', 0) == 1
+    assert res_s32_140.diagnostics.state_counts.get('T16', 0) == 0
+
+    # 3a) Unsupported multi-hit drifted beat (k_n=2, spacing >105t) stays S16
+    bar_sec_120 = 4.0 * 60.0 / 120.0
+    tick_s_120 = bar_sec_120 / 1920.0
+    bars_120 = _uniform_bars(4, bar_sec=bar_sec_120, num=4, den=4)
+    ev_unsup: list[Event] = []
+    for bi in range(4):
+        t0 = bi * bar_sec_120
+        for beat in range(4):
+            off = beat * 480.0
+            if bi == 2 and beat == 2:
+                ev_unsup.append(Event(t0 + (off + 62.0) * tick_s_120, 'A4', 0.95))
+                ev_unsup.append(Event(t0 + (off + 302.0) * tick_s_120, 'A4', 0.95))
+            else:
+                ev_unsup.append(Event(t0 + off * tick_s_120, 'A4', 0.95))
+                ev_unsup.append(Event(t0 + (off + 240.0) * tick_s_120, 'A4', 0.95))
+    res_unsup = _run_all(ev_unsup, bars_120, cfg)
+    assert res_unsup.diagnostics.state_counts == {'S16': 16}
+
+    # 3b) Sparse k_n=2 drifted 16th beat resists false T8
+    ev_sparse_t8: list[Event] = []
+    for bi in range(4):
+        t0 = bi * bar_sec_120
+        for beat in range(4):
+            off = beat * 480.0
+            if bi == 2 and beat == 2:
+                ev_sparse_t8.append(Event(t0 + off * tick_s_120, 'A4', 0.95))
+                ev_sparse_t8.append(Event(t0 + (off + 148.0) * tick_s_120, 'A4', 0.95))
+            else:
+                ev_sparse_t8.append(Event(t0 + off * tick_s_120, 'A4', 0.95))
+                ev_sparse_t8.append(Event(t0 + (off + 240.0) * tick_s_120, 'A4', 0.95))
+    res_sparse_t8 = _run_all(ev_sparse_t8, bars_120, cfg)
+    assert res_sparse_t8.diagnostics.state_counts.get('T8', 0) == 0
+    assert res_sparse_t8.diagnostics.state_counts == {'S16': 16}
+
+    # 3c) Genuine 3-note triplets at 195 BPM select T8
+    bar_sec_195 = 4.0 * 60.0 / 195.0
+    tick_s_195 = bar_sec_195 / 1920.0
+    bars_195 = _uniform_bars(4, bar_sec=bar_sec_195, num=4, den=4)
+    ev_trip_195: list[Event] = []
+    for bi in range(4):
+        t0 = bi * bar_sec_195
+        for beat in range(4):
+            off = beat * 480.0
+            for tk in (0.0, 160.0, 320.0):
+                ev_trip_195.append(Event(t0 + (off + tk) * tick_s_195, 'A4', 0.95))
+    res_trip_195 = _run_all(ev_trip_195, bars_195, cfg)
+    assert res_trip_195.diagnostics.state_counts == {'T8': 16}

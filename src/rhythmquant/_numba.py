@@ -441,7 +441,7 @@ def _ensure_kernel() -> Any:
                     inl8 = float(n_inl) / float(n_off8)
                     inl50 = float(inl50_cnt) / float(n_off8)
                     if (
-                        0.57 <= r_hat <= 0.70
+                        0.57 <= r_hat <= 0.74
                         and mad8 <= 0.040
                         and mad8 + 0.035 < e50_8
                         and inl8 >= 0.60
@@ -451,8 +451,8 @@ def _ensure_kernel() -> Any:
                             r8_ref = float(np.median(inl8_arr[:n_inl]))
                             if r8_ref < 0.57:
                                 r8_ref = 0.57
-                            elif r8_ref > 0.70:
-                                r8_ref = 0.70
+                            elif r8_ref > 0.74:
+                                r8_ref = 0.74
                             detected = 2
                             sw_mode = 2
                             sw_pb_ratio = r8_ref
@@ -460,7 +460,7 @@ def _ensure_kernel() -> Any:
                             sw_n_off = n_off8
                             sw_er = mad8
                             sw_e50 = e50_8
-                        elif 0.61 <= r_hat <= 0.70:
+                        elif 0.61 <= r_hat <= 0.74:
                             detected = 3
                             sw_mode = 3
 
@@ -497,17 +497,17 @@ def _ensure_kernel() -> Any:
                         inl16 = float(n_inl16) / float(n_off16)
                         inl50_16 = float(inl50_cnt16) / float(n_off16)
                         if (
-                            0.58 <= r_hat16 <= 0.70
-                            and mad16 <= 0.045
+                            0.58 <= r_hat16 <= 0.74
+                            and mad16 <= 0.055
                             and mad16 + 0.040 < e50_16
-                            and inl16 >= 0.60
+                            and inl16 >= 0.50
                             and inl16 > inl50_16 + 0.25
                         ):
                             r16_ref = float(np.median(inl16_arr[:n_inl16]))
                             if r16_ref < 0.58:
                                 r16_ref = 0.58
-                            elif r16_ref > 0.70:
-                                r16_ref = 0.70
+                            elif r16_ref > 0.74:
+                                r16_ref = 0.74
                             sw_mode = 1
                             sw_pb_ratio = r16_ref
                             sw_n_off = n_off16
@@ -620,7 +620,7 @@ def _ensure_kernel() -> Any:
                             st_n_pts[t, si] = n_p
                             st_min_step[t, si] = step
                             st_base_pen[t, si] = (
-                                0.0 if sid == st_c16 else (0.075 if sid == st_c32 else 0.070)
+                                0.0 if sid == st_c16 else (0.075 if sid == st_c32 else 0.115)
                             )
                     elif grp == grp_e8:
                         b_n_states[t] = 3
@@ -685,7 +685,7 @@ def _ensure_kernel() -> Any:
                                     st_met_ms[t, si, ii] = mm
                                 st_n_pts[t, si] = n_p
                                 st_min_step[t, si] = 80
-                                st_base_pen[t, si] = 0.070
+                                st_base_pen[t, si] = 0.115
                     else:
                         n_st_q4 = 5 if (sw_mode == 1 or sw_mode == 2) else 4
                         b_n_states[t] = n_st_q4
@@ -715,7 +715,7 @@ def _ensure_kernel() -> Any:
                                     st_pb_pts[t, si, j] = s32_pts[j]
                                     st_sc_pts[t, si, j] = s32_pts[j]
                                 st_min_step[t, si] = 60
-                                st_base_pen[t, si] = 0.075
+                                st_base_pen[t, si] = 0.075 + (0.06 if sw_mode == 1 else 0.0)
                             elif si == 3:
                                 sid = st_t16
                                 n_p = 7
@@ -723,7 +723,7 @@ def _ensure_kernel() -> Any:
                                     st_pb_pts[t, si, j] = t16_pts[j]
                                     st_sc_pts[t, si, j] = t16_pts[j]
                                 st_min_step[t, si] = 80
-                                st_base_pen[t, si] = 0.070
+                                st_base_pen[t, si] = 0.115 + (0.06 if sw_mode == 1 else 0.0)
                             elif sw_mode == 1:
                                 sid = st_sw16
                                 n_p = 5
@@ -880,16 +880,20 @@ def _ensure_kernel() -> Any:
                         and b_tick_off[t] + st_pb_pts[t, si, m_n - 1] >= bar_durs[bi]
                     ):
                         m_n -= 1
+                    mpt_safe = mpt if mpt > 1e-6 else 1e-6
+                    eff_ms_scale = 0.5 * (mpt / 500.0) + 0.5 * (1.0 / 480.0)
+                    hinge_t = 0.5 * (65.0 / mpt_safe) + 0.5 * 62.4
+                    excess_scale = eff_ms_scale * eff_ms_scale * 100.0
                     for k in range(k_n):
                         ci = bucket_cl[b0 + k]
                         rt_loc = cl_rt_loc[ci]
                         w = cl_weight[ci]
                         for j in range(m_n):
                             met_ms = st_met_ms[t, si, j] if metrical_hierarchy_prior else 0.0
-                            raw_err_ms = math.fabs(float(st_pb_pts[t, si, j]) - rt_loc) * mpt
-                            over_ms = raw_err_ms - 65.0
-                            excess = (over_ms * over_ms) / 2500.0 if over_ms > 0.0 else 0.0
-                            c = ((raw_err_ms + met_ms) / 500.0 + excess) * w
+                            raw_err_t = math.fabs(float(st_pb_pts[t, si, j]) - rt_loc)
+                            over_t = raw_err_t - hinge_t
+                            excess = (over_t * over_t) * excess_scale if over_t > 0.0 else 0.0
+                            c = (raw_err_t * eff_ms_scale + met_ms / 500.0 + excess) * w
                             if (
                                 j == m_n - 1
                                 and st_pb_pts[t, si, j] == unit_t
@@ -1099,9 +1103,8 @@ def _ensure_kernel() -> Any:
                                     val += (
                                         ioi_regularization_weight
                                         * math.fabs(diff_pb - dt_raw)
-                                        * mpt
+                                        * eff_ms_scale
                                         * w_pair
-                                        / 500.0
                                     )
                                 if val < best_val:
                                     best_val = val
@@ -1122,7 +1125,10 @@ def _ensure_kernel() -> Any:
                         assign_sidx[b0 + k, si] = cur_j
                         cur_j = wb_bp[k, cur_j]
 
-                    if b_grp[t] == grp_q4 and st_id_arr[t, si] == st_s32:
+                    sid_cur = st_id_arr[t, si]
+                    if b_grp[t] == grp_q4 and (
+                        sid_cur == st_s32 or sid_cur == st_t16 or sid_cur == st_t8
+                    ):
                         has_prv = t > 0 and bucket_off[t] > bucket_off[t - 1]
                         prv_last_loc = (
                             cl_rt_loc[bucket_cl[bucket_off[t] - 1]] - float(b_unit[t - 1])
@@ -1135,8 +1141,8 @@ def _ensure_kernel() -> Any:
                             if has_nxt
                             else 0.0
                         )
-                        if sw_mode == 3:
-                            extra = 0.0
+                        if sid_cur == st_s32:
+                            pen = 0.25 if sw_mode == 3 else (0.22 if k_n == 1 else 0.12)
                             for k in range(k_n):
                                 j = assign_sidx[b0 + k, si]
                                 if (st_sc_pts[t, si, j] % 120) == 60:
@@ -1156,18 +1162,38 @@ def _ensure_kernel() -> Any:
                                         d_next = 1e9
                                     d_min = d_prev if d_prev < d_next else d_next
                                     if d_min > 105.0:
-                                        extra += 0.25 * cl_weight[ci]
-                            best_end_val += extra
-                        if k_n == 1:
-                            j0 = assign_sidx[b0, si]
-                            if (st_sc_pts[t, si, j0] % 120) == 60:
-                                ci0 = bucket_cl[b0]
-                                rt_loc = cl_rt_loc[ci0]
-                                d_prev = (rt_loc - prv_last_loc) if has_prv else 1e9
-                                d_next = (nxt_first_loc - rt_loc) if has_nxt else 1e9
-                                d_min = d_prev if d_prev < d_next else d_next
-                                if d_min > 105.0:
-                                    best_end_val += 0.22 * cl_weight[ci0]
+                                        best_end_val += pen * cl_weight[ci]
+                        elif sid_cur == st_t16:
+                            for k in range(k_n):
+                                j = assign_sidx[b0 + k, si]
+                                if (st_sc_pts[t, si, j] % 240) != 0:
+                                    ci = bucket_cl[b0 + k]
+                                    rt_loc = cl_rt_loc[ci]
+                                    if k > 0:
+                                        d_prev = rt_loc - cl_rt_loc[bucket_cl[b0 + k - 1]]
+                                    elif has_prv:
+                                        d_prev = rt_loc - prv_last_loc
+                                    else:
+                                        d_prev = 1e9
+                                    if k + 1 < k_n:
+                                        d_next = cl_rt_loc[bucket_cl[b0 + k + 1]] - rt_loc
+                                    elif has_nxt:
+                                        d_next = nxt_first_loc - rt_loc
+                                    else:
+                                        d_next = 1e9
+                                    d_min = d_prev if d_prev < d_next else d_next
+                                    if d_min > 105.0:
+                                        best_end_val += 0.12 * cl_weight[ci]
+                        elif sw_mode != 2 and sw_mode != 3 and k_n <= 2:
+                            has_trip = False
+                            for k in range(k_n):
+                                j = assign_sidx[b0 + k, si]
+                                sp = st_sc_pts[t, si, j]
+                                if sp == 160 or sp == 320:
+                                    has_trip = True
+                                    break
+                            if has_trip:
+                                best_end_val += 0.04
                         assign_cost[t, si] = best_end_val
 
             # Viterbi DP (1 or 2 passes)

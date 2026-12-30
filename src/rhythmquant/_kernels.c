@@ -181,7 +181,7 @@ static void rq_fill_template_pts(RqTemplate *tpl, int state_id, int mgrp, int b_
         }
         tpl->n_pts = n;
         tpl->min_step_ticks = step;
-        tpl->base_penalty = (state_id == ST_C16) ? 0.0 : ((state_id == ST_C32) ? 0.075 : 0.070);
+        tpl->base_penalty = (state_id == ST_C16) ? 0.0 : ((state_id == ST_C32) ? 0.075 : 0.115);
     } else if (mgrp == GRP_E8) {
         if (state_id == ST_E16 || state_id == ST_E32) {
             int step = (state_id == ST_E16) ? 120 : 60;
@@ -225,7 +225,7 @@ static void rq_fill_template_pts(RqTemplate *tpl, int state_id, int mgrp, int b_
             }
             tpl->n_pts = n;
             tpl->min_step_ticks = 80;
-            tpl->base_penalty = 0.070;
+            tpl->base_penalty = 0.115;
         }
     } else {
         static const int s16[5] = {0, 120, 240, 360, 480};
@@ -249,13 +249,13 @@ static void rq_fill_template_pts(RqTemplate *tpl, int state_id, int mgrp, int b_
             memcpy(tpl->pb_pts, s32, sizeof(s32));
             memcpy(tpl->sc_pts, s32, sizeof(s32));
             tpl->min_step_ticks = 60;
-            tpl->base_penalty = 0.075;
+            tpl->base_penalty = 0.075 + ((sw_mode == 1) ? 0.06 : 0.0);
         } else if (state_id == ST_T16) {
             tpl->n_pts = 7;
             memcpy(tpl->pb_pts, t16, sizeof(t16));
             memcpy(tpl->sc_pts, t16, sizeof(t16));
             tpl->min_step_ticks = 80;
-            tpl->base_penalty = 0.070;
+            tpl->base_penalty = 0.115 + ((sw_mode == 1) ? 0.06 : 0.0);
         } else if (state_id == ST_SW16) {
             int swp[5] = {0, sw16_tk, 240, 240 + sw16_tk, 480};
             tpl->n_pts = 5;
@@ -506,11 +506,11 @@ static void rq_detect_swing(
         double e50_8 = rq_median(tmp_b, n_off8);
         double inl8 = (double)n_inl / (double)n_off8;
         double inl50 = (double)inl50_cnt / (double)n_off8;
-        if (0.57 <= r_hat && r_hat <= 0.70 && mad8 <= 0.040 && mad8 + 0.035 < e50_8 && inl8 >= 0.60 && inl8 > inl50 + 0.25) {
+        if (0.57 <= r_hat && r_hat <= 0.74 && mad8 <= 0.040 && mad8 + 0.035 < e50_8 && inl8 >= 0.60 && inl8 > inl50 + 0.25) {
             if ((double)trip1 <= 0.22 * (double)n_off8) {
                 double r8_ref = rq_median(tmp_c, n_inl);
                 if (r8_ref < 0.57) r8_ref = 0.57;
-                if (r8_ref > 0.70) r8_ref = 0.70;
+                if (r8_ref > 0.74) r8_ref = 0.74;
                 detected = 2;
                 *out_sw_mode = 2;
                 *out_pb_ratio = r8_ref;
@@ -518,7 +518,7 @@ static void rq_detect_swing(
                 *out_n_off = n_off8;
                 *out_er = mad8;
                 *out_e50 = e50_8;
-            } else if (0.61 <= r_hat && r_hat <= 0.70) {
+            } else if (0.61 <= r_hat && r_hat <= 0.74) {
                 detected = 3;
                 *out_sw_mode = 3;
             }
@@ -543,10 +543,10 @@ static void rq_detect_swing(
             double e50_16 = rq_median(tmp_b, n_off16);
             double inl16 = (double)n_inl16 / (double)n_off16;
             double inl50_16 = (double)inl50_cnt16 / (double)n_off16;
-            if (0.58 <= r_hat16 && r_hat16 <= 0.70 && mad16 <= 0.045 && mad16 + 0.040 < e50_16 && inl16 >= 0.60 && inl16 > inl50_16 + 0.25) {
+            if (0.58 <= r_hat16 && r_hat16 <= 0.74 && mad16 <= 0.055 && mad16 + 0.040 < e50_16 && inl16 >= 0.50 && inl16 > inl50_16 + 0.25) {
                 double r16_ref = rq_median(tmp_c, n_inl16);
                 if (r16_ref < 0.58) r16_ref = 0.58;
-                if (r16_ref > 0.70) r16_ref = 0.70;
+                if (r16_ref > 0.74) r16_ref = 0.74;
                 *out_sw_mode = 1;
                 *out_pb_ratio = r16_ref;
                 *out_n_off = n_off16;
@@ -1035,16 +1035,20 @@ RQ_EXPORT int quantize_song_core_c(
             if (t == total_beats - 1 && m_n >= 2 && bm->tick_offset + st->pb_pts[m_n - 1] >= bar_durs[bm->bar_idx]) {
                 m_n -= 1;
             }
+            double mpt_safe = mpt > 1e-6 ? mpt : 1e-6;
+            double eff_ms_scale = 0.5 * (mpt / 500.0) + 0.5 * (1.0 / 480.0);
+            double hinge_t = 0.5 * (65.0 / mpt_safe) + 0.5 * 62.4;
+            double excess_scale = eff_ms_scale * eff_ms_scale * 100.0;
             for (int k = 0; k < k_n; ++k) {
                 int ci = bucket_cl[b0 + k];
                 double rt_loc = cl_rt_loc[ci];
                 double w = clusters[ci].weight;
                 for (int j = 0; j < m_n; ++j) {
                     double met_ms = metrical_hierarchy_prior ? st->met_ms[j] : 0.0;
-                    double raw_err_ms = fabs((double)st->pb_pts[j] - rt_loc) * mpt;
-                    double over_ms = raw_err_ms - 65.0;
-                    double excess = over_ms > 0.0 ? (over_ms * over_ms) / 2500.0 : 0.0;
-                    double c = ((raw_err_ms + met_ms) / 500.0 + excess) * w;
+                    double raw_err_t = fabs((double)st->pb_pts[j] - rt_loc);
+                    double over_t = raw_err_t - hinge_t;
+                    double excess = over_t > 0.0 ? (over_t * over_t) * excess_scale : 0.0;
+                    double c = (raw_err_t * eff_ms_scale + met_ms / 500.0 + excess) * w;
                     if (j == m_n - 1 && st->pb_pts[j] == bm->unit && t + 1 < total_beats) {
                         int nb0 = bucket_off[t + 1];
                         int nb1 = bucket_off[t + 2];
@@ -1128,7 +1132,7 @@ RQ_EXPORT int quantize_song_core_c(
                                 val += cross_label_collision_penalty;
                             }
                         } else if (ioi_regularization_weight > 0.0) {
-                            val += ioi_regularization_weight * fabs((double)(st->pb_pts[j] - st->pb_pts[jp]) - dt_raw) * mpt * w_pair / 500.0;
+                            val += ioi_regularization_weight * fabs((double)(st->pb_pts[j] - st->pb_pts[jp]) - dt_raw) * eff_ms_scale * w_pair;
                         }
                         if (val < best_val) {
                             best_val = val;
@@ -1154,13 +1158,13 @@ RQ_EXPORT int quantize_song_core_c(
                 assign_sidx[(b0 + k) * 5 + si] = cur_j;
                 cur_j = wb_bp[k * RQ_MAX_PTS + cur_j];
             }
-            if (bm->meter_group == GRP_Q4 && st->state_id == ST_S32) {
+            if (bm->meter_group == GRP_Q4 && (st->state_id == ST_S32 || st->state_id == ST_T16 || st->state_id == ST_T8)) {
                 int has_prv = (t > 0 && bucket_off[t] > bucket_off[t - 1]);
                 double prv_last_loc = has_prv ? (cl_rt_loc[bucket_cl[bucket_off[t] - 1]] - (double)beats[t - 1].unit) : 0.0;
                 int has_nxt = (t + 1 < total_beats && bucket_off[t + 2] > bucket_off[t + 1]);
                 double nxt_first_loc = has_nxt ? ((double)bm->unit + cl_rt_loc[bucket_cl[bucket_off[t + 1]]]) : 0.0;
-                if (sw_mode == 3) {
-                    double extra = 0.0;
+                if (st->state_id == ST_S32) {
+                    double pen = (sw_mode == 3) ? 0.25 : ((k_n == 1) ? 0.22 : 0.12);
                     for (int k = 0; k < k_n; ++k) {
                         int j = assign_sidx[(b0 + k) * 5 + si];
                         if ((st->sc_pts[j] % 120) == 60) {
@@ -1172,23 +1176,38 @@ RQ_EXPORT int quantize_song_core_c(
                                                           : (has_nxt ? (nxt_first_loc - rt_loc) : 1e9);
                             double d_min = d_prev < d_next ? d_prev : d_next;
                             if (d_min > 105.0) {
-                                extra += 0.25 * clusters[ci].weight;
+                                best_end_val += pen * clusters[ci].weight;
                             }
                         }
                     }
-                    best_end_val += extra;
-                }
-                if (k_n == 1) {
-                    int j0 = assign_sidx[b0 * 5 + si];
-                    if ((st->sc_pts[j0] % 120) == 60) {
-                        int ci0 = bucket_cl[b0];
-                        double rt_loc = cl_rt_loc[ci0];
-                        double d_prev = has_prv ? (rt_loc - prv_last_loc) : 1e9;
-                        double d_next = has_nxt ? (nxt_first_loc - rt_loc) : 1e9;
-                        double d_min = d_prev < d_next ? d_prev : d_next;
-                        if (d_min > 105.0) {
-                            best_end_val += 0.22 * clusters[ci0].weight;
+                } else if (st->state_id == ST_T16) {
+                    for (int k = 0; k < k_n; ++k) {
+                        int j = assign_sidx[(b0 + k) * 5 + si];
+                        if ((st->sc_pts[j] % 240) != 0) {
+                            int ci = bucket_cl[b0 + k];
+                            double rt_loc = cl_rt_loc[ci];
+                            double d_prev = (k > 0) ? (rt_loc - cl_rt_loc[bucket_cl[b0 + k - 1]])
+                                                    : (has_prv ? (rt_loc - prv_last_loc) : 1e9);
+                            double d_next = (k + 1 < k_n) ? (cl_rt_loc[bucket_cl[b0 + k + 1]] - rt_loc)
+                                                          : (has_nxt ? (nxt_first_loc - rt_loc) : 1e9);
+                            double d_min = d_prev < d_next ? d_prev : d_next;
+                            if (d_min > 105.0) {
+                                best_end_val += 0.12 * clusters[ci].weight;
+                            }
                         }
+                    }
+                } else if (sw_mode != 2 && sw_mode != 3 && k_n <= 2) {
+                    int has_trip = 0;
+                    for (int k = 0; k < k_n; ++k) {
+                        int j = assign_sidx[(b0 + k) * 5 + si];
+                        int sp = st->sc_pts[j];
+                        if (sp == 160 || sp == 320) {
+                            has_trip = 1;
+                            break;
+                        }
+                    }
+                    if (has_trip) {
+                        best_end_val += 0.04;
                     }
                 }
                 assign_cost[t * 5 + si] = best_end_val;
@@ -1228,7 +1247,8 @@ RQ_EXPORT int quantize_song_core_c(
                         eff_step = 240;
                     }
                 }
-                double c_pen = st->base_penalty + rq_phys_step_penalty((double)eff_step * mpt);
+                double phys_pen = rq_phys_step_penalty((double)eff_step * mpt);
+                double c_pen = st->base_penalty + phys_pen;
                 double eb = (pass == 1) ? eb_bonus[bm->meter_group][st->state_id] : 0.0;
                 double em;
                 if (n_cls_b > 0) {

@@ -27,6 +27,9 @@ FINE_SUBDIVISION_STATES: frozenset[str] = frozenset({'S32', 'E32', 'C32', 'T16',
 _S32_ADJ_SUPPORT_TOL_TICKS: float = 105.0
 _SINGLE_S32_UNSUP_PEN: float = 0.22
 _T8_DOM_S32_UNSUP_PEN: float = 0.25
+_FINE_UNSUP_PEN: float = 0.12
+_SW16_FINE_EXTRA_PEN: float = 0.06
+_T8_SPARSE_PEN: float = 0.04
 _T8_S32_DOM_TRANS: float = 0.10
 
 
@@ -253,14 +256,14 @@ def _detect_feel_clusters(
         inl8 = float(np.mean(inl8_mask))
         inl50 = float(np.mean(np.abs(arr8 - 0.50) <= 0.06))
         if (
-            0.57 <= r_hat <= 0.70
+            0.57 <= r_hat <= 0.74
             and mad8 <= 0.040
             and mad8 + 0.035 < e50_8
             and inl8 >= 0.60
             and inl8 > inl50 + 0.25
         ):
             if trip1 <= 0.22 * len(off8):
-                r8_ref = float(np.clip(float(np.median(arr8[inl8_mask])), 0.57, 0.70))
+                r8_ref = float(np.clip(float(np.median(arr8[inl8_mask])), 0.57, 0.74))
                 return (
                     SwingInfo(
                         mode='SW8',
@@ -272,7 +275,7 @@ def _detect_feel_clusters(
                     ),
                     False,
                 )
-            if 0.61 <= r_hat <= 0.70:
+            if 0.61 <= r_hat <= 0.74:
                 return SwingInfo(), True
 
     if (
@@ -291,13 +294,13 @@ def _detect_feel_clusters(
         inl16 = float(np.mean(inl16_mask))
         inl50_16 = float(np.mean(np.abs(arr16 - 0.50) <= 0.06))
         if (
-            0.58 <= r_hat16 <= 0.70
-            and mad16 <= 0.045
+            0.58 <= r_hat16 <= 0.74
+            and mad16 <= 0.055
             and mad16 + 0.040 < e50_16
-            and inl16 >= 0.60
+            and inl16 >= 0.50
             and inl16 > inl50_16 + 0.25
         ):
-            r16_ref = float(np.clip(float(np.median(arr16[inl16_mask])), 0.58, 0.70))
+            r16_ref = float(np.clip(float(np.median(arr16[inl16_mask])), 0.58, 0.74))
             return (
                 SwingInfo(
                     mode='SW16',
@@ -401,7 +404,7 @@ def _build_beat_templates(
         return (
             _BeatTemplate('C16', c16, c16, 120, 0.0),
             _BeatTemplate('C32', c32, c32, 60, 0.075),
-            _BeatTemplate('C8T', c8t, c8t, 80, 0.070),
+            _BeatTemplate('C8T', c8t, c8t, 80, 0.115),
         )
     if mgrp == 'E8':
         e16 = tuple(range(0, b_len + 1, 120))
@@ -410,7 +413,7 @@ def _build_beat_templates(
         return (
             _BeatTemplate('E16', e16, e16, 120, 0.0),
             _BeatTemplate('E32', e32, e32, 60, 0.075),
-            _BeatTemplate('E8T', e8t, e8t, 80, 0.070),
+            _BeatTemplate('E8T', e8t, e8t, 80, 0.115),
         )
     s16 = (0, 120, 240, 360, 480)
     t8 = (0, 160, 320, 480)
@@ -418,11 +421,12 @@ def _build_beat_templates(
     t16 = (0, 80, 160, 240, 320, 400, 480)
     s16_pen = 0.015 if (sw_mode in ('SW8', 'SW16') or t8_dominant) else 0.0
     t8_pen = 0.0 if t8_dominant else 0.020
+    sw16_extra = _SW16_FINE_EXTRA_PEN if sw_mode == 'SW16' else 0.0
     states = [
         _BeatTemplate('S16', s16, s16, 120, s16_pen),
         _BeatTemplate('T8', t8, t8, 160, t8_pen),
-        _BeatTemplate('S32', s32, s32, 60, 0.075),
-        _BeatTemplate('T16', t16, t16, 80, 0.070),
+        _BeatTemplate('S32', s32, s32, 60, 0.075 + sw16_extra),
+        _BeatTemplate('T16', t16, t16, 80, 0.115 + sw16_extra),
     ]
     if sw_mode == 'SW16':
         states.append(
@@ -467,15 +471,19 @@ def _assign_beat_clusters(
     m_n = len(pts) - 1 if (exclude_end and len(pts) >= 2) else len(pts)
     flam_elig = cfg.flam_eligible_labels
     dp_fcap = min(cfg.flam_window_ms, 0.90 * 60.0 * mpt) if mpt > 0.0 else cfg.flam_window_ms
+    mpt_safe = mpt if mpt > 1e-6 else 1e-6
+    eff_ms_scale = 0.5 * (mpt / 500.0) + 0.5 * (1.0 / 480.0)
+    hinge_t = 0.5 * (65.0 / mpt_safe) + 0.5 * 62.4
+    excess_scale = eff_ms_scale * eff_ms_scale * 100.0
 
     node = [[0.0] * m_n for _ in range(k_n)]
     for k, (cl, rt_loc) in enumerate(b_cls):
         for j in range(m_n):
             met_ms = _metrical_ms(s_pts[j], bm.unit) if cfg.metrical_hierarchy_prior else 0.0
-            raw_err_ms = abs(pts[j] - rt_loc) * mpt
-            over_ms = raw_err_ms - 65.0
-            excess = (over_ms * over_ms) / 2500.0 if over_ms > 0.0 else 0.0
-            cost = ((raw_err_ms + met_ms) / 500.0 + excess) * cl.weight
+            raw_err_t = abs(pts[j] - rt_loc)
+            over_t = raw_err_t - hinge_t
+            excess = (over_t * over_t) * excess_scale if over_t > 0.0 else 0.0
+            cost = (raw_err_t * eff_ms_scale + met_ms / 500.0 + excess) * cl.weight
             if j == m_n - 1 and pts[j] == bm.unit and next_beat_cls:
                 add_same = False
                 add_cross = False
@@ -549,7 +557,7 @@ def _assign_beat_clusters(
                     elif dt_ms >= cfg.cross_label_collision_sep_ms:
                         val += cfg.cross_label_collision_penalty
                 elif ioi_w > 0.0:
-                    val += ioi_w * abs((pts[j] - pts[jp]) - dt_raw) * mpt * w_pair / 500.0
+                    val += ioi_w * abs((pts[j] - pts[jp]) - dt_raw) * eff_ms_scale * w_pair
                 if val < best_val:
                     best_val = val
                     best_jp = jp
@@ -747,16 +755,29 @@ def quantize_song(
                     and bm.tick_offset + st.playback_points[-1] >= bar_durs_ticks[-1]
                 ),
             )
-            if st.name == 'S32' and adj_supported is not None:
+            if adj_supported is not None:
                 s_pts = st.score_points
-                if t8_dominant:
-                    extra = 0.0
+                if st.name == 'S32':
+                    pen = (
+                        _T8_DOM_S32_UNSUP_PEN
+                        if t8_dominant
+                        else (_SINGLE_S32_UNSUP_PEN if k_n == 1 else _FINE_UNSUP_PEN)
+                    )
                     for k, j in enumerate(s_idx):
                         if (s_pts[j] % 120 == 60) and (not adj_supported[k]):
-                            extra += _T8_DOM_S32_UNSUP_PEN * b_cls[k][0].weight
-                    cost += extra
-                if k_n == 1 and (s_pts[s_idx[0]] % 120 == 60) and (not adj_supported[0]):
-                    cost += _SINGLE_S32_UNSUP_PEN * b_cls[0][0].weight
+                            cost += pen * b_cls[k][0].weight
+                elif st.name == 'T16':
+                    for k, j in enumerate(s_idx):
+                        if (s_pts[j] % 240 != 0) and (not adj_supported[k]):
+                            cost += _FINE_UNSUP_PEN * b_cls[k][0].weight
+                elif (
+                    st.name == 'T8'
+                    and (not t8_dominant)
+                    and sw_mode != 'SW8'
+                    and k_n <= 2
+                    and any(s_pts[j] in (160, 320) for j in s_idx)
+                ):
+                    cost += _T8_SPARSE_PEN
             cached_assign[(t_idx, st.name)] = (cost, s_idx)
 
     def _run_dp(eb_bonus: dict[tuple[str, str], float] | None) -> list[str]:
@@ -784,7 +805,8 @@ def quantize_song(
                     (st.score_points[j] % 240) == 120 for j in s_idx_st
                 ):
                     eff_step = 240
-                c_pen = st.base_penalty + _phys_step_penalty(eff_step * mpt)
+                phys_pen = _phys_step_penalty(eff_step * mpt)
+                c_pen = st.base_penalty + phys_pen
                 eb = eb_bonus.get((bm.meter_group, st.name), 0.0) if eb_bonus is not None else 0.0
                 if b_cls:
                     emit[st.name] = err_col + c_pen + eb
