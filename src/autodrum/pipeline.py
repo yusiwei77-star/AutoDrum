@@ -336,6 +336,20 @@ class Pipeline:
                 hits=len(result['events']),
                 instruments={k: counts[k] for k in result['label_vocabulary'] if counts[k]},
             )
+        if grid is not None and options.bars is None:
+            from bardecoder import refine_meter_from_events
+
+            refined_bars, refined_grid, mr_meta = refine_meter_from_events(
+                result['bars'], result['events'], grid=grid
+            )
+            result['bars'] = refined_bars
+            grid = refined_grid
+            if grid_info is not None:
+                grid_info['meter'] = f'{grid.numerator}/{grid.denominator}'
+                grid_info['bpm'] = round(grid.bpm, 2)
+                grid_info['meter_refined'] = bool(mr_meta['changed'])
+                if mr_meta['changed']:
+                    grid_info['meter_before'] = mr_meta['meter_before']
         if grid_info is not None:
             result['grid_resolution'] = grid_info
 

@@ -9,6 +9,7 @@ from .decoder import (
     decode_downbeats_dp,
     downbeats_to_bars,
     drum_spectral_flux,
+    refine_meter_from_events,
     warmup_bar_decoder,
 )
 from .types import DEFAULT_MEL_FPS, BarGrid, BeatTrackerEvidence
@@ -24,5 +25,6 @@ __all__ = [
     'decode_downbeats_dp',
     'downbeats_to_bars',
     'drum_spectral_flux',
+    'refine_meter_from_events',
     'warmup_bar_decoder',
 ]

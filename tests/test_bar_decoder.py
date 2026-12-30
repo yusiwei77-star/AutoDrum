@@ -965,10 +965,12 @@ def test_dp_repairs_long_beat_phase_excursions_and_preserves_real_meter_changes(
 def _synth_band_mel(
     total_seconds: float,
     band_hits: list[tuple[slice, float, float]],
+    *,
+    n_mels: int = 80,
 ) -> np.ndarray:
-    """Create synthetic `[80, T]` Log-Mel spectrogram with band-specific attack/decay hits."""
+    """Create synthetic `[n_mels, T]` Log-Mel spectrogram with band-specific attack/decay hits."""
     n_frames = int((total_seconds + 0.5) * DEFAULT_MEL_FPS)
-    mel = np.full((80, n_frames), -75.0, dtype=np.float32)
+    mel = np.full((n_mels, n_frames), -75.0, dtype=np.float32)
     env = np.array([1.0, 0.70, 0.45, 0.25, 0.10, 0.0], dtype=np.float32)
     for band_slice, t_hit, peak_db in band_hits:
         fi = int(round(float(t_hit) * DEFAULT_MEL_FPS))
@@ -1261,3 +1263,267 @@ def test_constant_tempo_head_and_tail_bar_bounds_across_backends(
             np.testing.assert_allclose(arr, np.asarray(expected, dtype=np.float64), atol=1e-9)
         for other in per_backend[1:]:
             np.testing.assert_allclose(per_backend[0], other, atol=1e-12)
+
+
+def test_infer_meter_fast_4_4_and_6_8_with_two_beat_tracking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+
+    fps = 50.0
+    bar_dur = 1.10  # < 1.35s legacy wall, >= 0.85s upgraded wall
+    n_bars = 12
+    dbs = np.arange(n_bars + 1, dtype=np.float64) * bar_dur
+    beats = np.arange(n_bars * 2 + 1, dtype=np.float64) * (bar_dur / 2.0)
+    dur = float(dbs[-1] + 0.06)
+    logits = np.full(int((dur + 1.0) * fps), -4.0, dtype=np.float32)
+    for d in dbs:
+        logits[int(round(float(d) * fps))] = 4.0
+    ev = BeatTrackerEvidence(
+        raw_beats=beats,
+        raw_downbeats=dbs,
+        beat_logits=logits,
+        downbeat_logits=logits,
+        frame_rate_hz=fps,
+    )
+
+    # Fast 4/4: kick on beats 1 & 3 (0, 0.5), mid-band snare [12:42] on beats 2 & 4 (0.25, 0.75)
+    hits_44: list[tuple[slice, float, float]] = []
+    for s in dbs[:-1]:
+        hits_44.append((slice(0, 10), float(s), -12.0))
+        hits_44.append((slice(0, 10), float(s) + 0.50 * bar_dur, -12.0))
+        hits_44.append((slice(12, 42), float(s) + 0.25 * bar_dur, -14.0))
+        hits_44.append((slice(12, 42), float(s) + 0.75 * bar_dur, -14.0))
+    mel_44 = _synth_band_mel(dur, hits_44)
+
+    # Fast 6/8: compound hits at 0, 1/6, 2/6, 3/6, 4/6, 5/6
+    hits_68: list[tuple[slice, float, float]] = []
+    for s in dbs[:-1]:
+        hits_68.append((slice(0, 10), float(s), -12.0))
+        for sub in (1, 2, 3, 4, 5):
+            hits_68.append((slice(12, 42), float(s) + bar_dur * sub / 6.0, -14.0))
+    mel_68 = _synth_band_mel(dur, hits_68)
+
+    backends = ['python', 'numba']
+    if any(shutil.which(cc) for cc in ('clang', 'cc', 'gcc')):
+        backends.append('native')
+
+    res_44 = []
+    res_68 = []
+    for backend in backends:
+        monkeypatch.setenv('BARDECODER_BACKEND', backend)
+        g44, b44, m44 = decode_bar_grid(ev, dur, drum_logmel=mel_44, align_flux=True)
+        g44_3d, _, m44_3d = decode_bar_grid(
+            ev, dur, drum_logmel=mel_44[None, :, :], align_flux=True
+        )
+        g44_t, _, _ = decode_bar_grid(
+            ev, dur, drum_logmel=torch.from_numpy(mel_44), align_flux=True
+        )
+        assert (g44.numerator, g44.denominator) == (4, 4)
+        assert m44['meter'] == '4/4'
+        assert all((b['numerator'], b['denominator']) == (4, 4) for b in b44)
+        assert (g44_3d.numerator, g44_3d.denominator) == (4, 4)
+        assert m44_3d['meter'] == '4/4'
+        assert (g44_t.numerator, g44_t.denominator) == (4, 4)
+        res_44.append(((g44.numerator, g44.denominator), round(g44.bpm, 4)))
+
+        g68, b68, m68 = decode_bar_grid(ev, dur, drum_logmel=mel_68, align_flux=True)
+        g68_3d, _, _ = decode_bar_grid(ev, dur, drum_logmel=mel_68[None, :, :], align_flux=True)
+        assert (g68.numerator, g68.denominator) == (6, 8)
+        assert m68['meter'] == '6/8'
+        assert all((b['numerator'], b['denominator']) == (6, 8) for b in b68)
+        assert (g68_3d.numerator, g68_3d.denominator) == (6, 8)
+        res_68.append(((g68.numerator, g68.denominator), round(g68.bpm, 4)))
+
+    assert len(set(res_44)) == 1
+    assert len(set(res_68)) == 1
+
+
+def test_mel_band_slices_and_128mel_octave_disambiguation() -> None:
+    from bardecoder.decoder import _mel_band_slices
+
+    assert _mel_band_slices(80) == (slice(0, 10), slice(12, 42), slice(52, None))
+    assert _mel_band_slices(128) == (slice(0, 16), slice(19, 67), slice(83, None))
+
+    # Build synthetic 128-Mel double-bar (needs split_double) and half-bar (needs merge_half)
+    fps = 50.0
+    n_bars = 12
+
+    # 1) 128-Mel merge_half: 1.05s half-bars -> 2.10s 4/4 bars
+    bar_h = 1.05
+    dbs_h = np.arange(n_bars * 2 + 1, dtype=np.float64) * bar_h
+    beats_h = np.arange(n_bars * 4 + 1, dtype=np.float64) * (bar_h / 2.0)
+    dur_h = float(dbs_h[-1] + 0.1)
+    dl_h = np.full(int((dur_h + 1.0) * fps), -4.0, dtype=np.float32)
+    bl_h = np.full(int((dur_h + 1.0) * fps), -4.0, dtype=np.float32)
+    for bt in beats_h:
+        bl_h[int(round(float(bt) * fps))] = 4.0
+    for i, d in enumerate(dbs_h):
+        dl_h[int(round(float(d) * fps))] = 4.0 if (i % 2 == 0) else 0.5
+    ev_h = BeatTrackerEvidence(
+        raw_beats=beats_h,
+        raw_downbeats=dbs_h,
+        beat_logits=bl_h,
+        downbeat_logits=dl_h,
+        frame_rate_hz=fps,
+    )
+    hits_h: list[tuple[slice, float, float]] = []
+    for i, s in enumerate(dbs_h[:-1]):
+        if i % 2 == 0:
+            hits_h.append((slice(0, 16), float(s), -12.0))
+            hits_h.append((slice(19, 67), float(s) + 0.5 * bar_h, -12.0))
+        else:
+            hits_h.append((slice(0, 16), float(s), -12.0))
+            hits_h.append((slice(19, 67), float(s) + 0.5 * bar_h, -12.0))
+    mel_h = _synth_band_mel(dur_h, hits_h, n_mels=128)
+    g_h, _, meta_h = decode_bar_grid(ev_h, dur_h, drum_logmel=mel_h, align_flux=True)
+    assert meta_h['octave_adjustment'] == 'merge_half'
+    assert (g_h.numerator, g_h.denominator) == (4, 4)
+
+    # 2) 128-Mel split_double: 2.80s double-bars -> 1.40s 4/4 bars
+    bar_d = 2.80
+    dbs_d = np.arange(n_bars + 1, dtype=np.float64) * bar_d
+    beats_d = np.arange(n_bars * 8 + 1, dtype=np.float64) * (bar_d / 8.0)
+    dur_d = float(dbs_d[-1] + 0.1)
+    dl_d = np.full(int((dur_d + 1.0) * fps), -4.0, dtype=np.float32)
+    bl_d = np.full(int((dur_d + 1.0) * fps), -4.0, dtype=np.float32)
+    for bt in beats_d:
+        bl_d[int(round(float(bt) * fps))] = 4.0
+    for d in dbs_d:
+        dl_d[int(round(float(d) * fps))] = 4.0
+    ev_d = BeatTrackerEvidence(
+        raw_beats=beats_d,
+        raw_downbeats=dbs_d,
+        beat_logits=bl_d,
+        downbeat_logits=dl_d,
+        frame_rate_hz=fps,
+    )
+    hits_d: list[tuple[slice, float, float]] = []
+    for s in dbs_d[:-1]:
+        for half in (0.0, 0.5):
+            base = float(s) + half * bar_d
+            hits_d.append((slice(0, 16), base, -12.0))
+            hits_d.append((slice(19, 67), base + 0.125 * bar_d, -12.0))
+            hits_d.append((slice(0, 16), base + 0.25 * bar_d, -12.0))
+            hits_d.append((slice(19, 67), base + 0.375 * bar_d, -12.0))
+    mel_d = _synth_band_mel(dur_d, hits_d, n_mels=128)
+    g_d, _, meta_d = decode_bar_grid(ev_d, dur_d, drum_logmel=mel_d, align_flux=True)
+    assert meta_d['octave_adjustment'] == 'split_double'
+    assert (g_d.numerator, g_d.denominator) == (4, 4)
+
+
+def test_refine_meter_from_events_guards_and_upgrades() -> None:
+    from bardecoder import BarGrid, refine_meter_from_events
+
+    def _mk_bars(n: int, dur: float, num: int, den: int) -> tuple[list[dict[str, float]], BarGrid]:
+        bars = [
+            {
+                'start_seconds': i * dur,
+                'end_seconds': (i + 1) * dur,
+                'numerator': num,
+                'denominator': den,
+            }
+            for i in range(n)
+        ]
+        qb = max(1, num * 4 // den)
+        bpm = 60.0 * qb / dur
+        bts = [i * (dur / qb) for i in range(n * qb + 1)]
+        grid = BarGrid(
+            id='test',
+            bpm=bpm,
+            numerator=num,
+            denominator=den,
+            beat_times=bts,
+            downbeat_times=[b['start_seconds'] for b in bars],
+            confidence=0.95,
+            source='test',
+        )
+        return bars, grid
+
+    # 1) Clear 3/4 waltz mislabeled as 4/4 -> upgrades to 3/4
+    bars_w, grid_w = _mk_bars(16, 1.5, 4, 4)
+    evs_w: list[dict[str, object]] = []
+    for i in range(16):
+        t0 = i * 1.5
+        evs_w.append({'onset_seconds': t0, 'labels': ['kick', 'hihat_closed']})
+        evs_w.append({'onset_seconds': t0 + 0.5, 'labels': ['snare', 'hihat_closed']})
+        evs_w.append({'onset_seconds': t0 + 1.0, 'labels': ['snare', 'hihat_closed']})
+    rb_w, rg_w, meta_w = refine_meter_from_events(bars_w, evs_w, grid=grid_w)
+    assert meta_w['changed'] is True
+    assert (rg_w.numerator, rg_w.denominator) == (3, 4)
+    assert all((b['numerator'], b['denominator']) == (3, 4) for b in rb_w)
+
+    # 2) Clear 6/8 groove mislabeled as 6/4 -> upgrades to 6/8
+    bars_c, grid_c = _mk_bars(16, 1.8, 6, 4)
+    evs_c: list[dict[str, object]] = []
+    for i in range(16):
+        t0 = i * 1.8
+        for sub in range(6):
+            lbls = ['hihat_closed']
+            if sub == 0:
+                lbls.append('kick')
+            if sub == 3:
+                lbls.append('snare')
+            evs_c.append({'onset_seconds': t0 + sub * 0.3, 'labels': lbls})
+    _, rg_c, meta_c = refine_meter_from_events(bars_c, evs_c, grid=grid_c)
+    assert meta_c['changed'] is True
+    assert (rg_c.numerator, rg_c.denominator) == (6, 8)
+
+    # 3) 3/4 <-> 6/8 switch based on snare backbeat (half-bar -> 6/8)
+    bars_34, grid_34 = _mk_bars(16, 1.8, 3, 4)
+    _, rg_34, meta_34 = refine_meter_from_events(bars_34, evs_c, grid=grid_34)
+    assert meta_34['changed'] is True
+    assert (rg_34.numerator, rg_34.denominator) == (6, 8)
+
+    # 4) Mixed-meter 4/4 song with triplet fills must stay 4/4 (stable_frac guard)
+    bars_mm: list[dict[str, float]] = []
+    evs_mm: list[dict[str, object]] = []
+    t_cur = 0.0
+    for i in range(16):
+        dur = 1.8 if i < 9 else (1.45 if i % 2 == 0 else 2.25)  # stable_frac = 9/16 = 0.5625 < 0.70
+        bars_mm.append(
+            {'start_seconds': t_cur, 'end_seconds': t_cur + dur, 'numerator': 4, 'denominator': 4}
+        )
+        for sub in range(6):
+            lbls = ['hihat_closed'] + (['snare'] if sub == 3 else ['kick'] if sub == 0 else [])
+            evs_mm.append({'onset_seconds': t_cur + dur * sub / 6.0, 'labels': lbls})
+        t_cur += dur
+    _, _, meta_mm = refine_meter_from_events(bars_mm, evs_mm)
+    assert meta_mm['changed'] is False
+    assert meta_mm['stable_frac'] < 0.70
+    assert meta_mm['meter_after'] == '4/4'
+
+    # 5) 4/4 song where most bars are straight 4/4 but a few dense triplet bars dominate pooled q6
+    bars_tr: list[dict[str, float]] = []
+    evs_tr: list[dict[str, object]] = []
+    for i in range(16):
+        t0 = i * 2.0
+        bars_tr.append(
+            {'start_seconds': t0, 'end_seconds': t0 + 2.0, 'numerator': 4, 'denominator': 4}
+        )
+        if i < 6:
+            for sub in range(12):
+                evs_tr.append({'onset_seconds': t0 + 2.0 * sub / 12.0, 'labels': ['snare']})
+        else:
+            for sub in range(4):
+                lbls = ['kick'] if sub in (0, 2) else ['snare']
+                evs_tr.append({'onset_seconds': t0 + 2.0 * sub / 4.0, 'labels': lbls})
+    _, _, meta_tr = refine_meter_from_events(bars_tr, evs_tr)
+    assert meta_tr['changed'] is False
+    assert meta_tr['meter_after'] == '4/4'
+
+    # 5) Straight 4/4 groove with beats 2 & 4 snare backbeat stays 4/4
+    bars_44, grid_44 = _mk_bars(16, 2.0, 4, 4)
+    evs_44: list[dict[str, object]] = []
+    for i in range(16):
+        t0 = i * 2.0
+        for sub in range(8):
+            lbls = ['hihat_closed']
+            if sub in (0, 4):
+                lbls.append('kick')
+            if sub in (2, 6):
+                lbls.append('snare')
+            evs_44.append({'onset_seconds': t0 + sub * 0.25, 'labels': lbls})
+    _, rg_44, meta_44 = refine_meter_from_events(bars_44, evs_44, grid=grid_44)
+    assert meta_44['changed'] is False
+    assert (rg_44.numerator, rg_44.denominator) == (4, 4)

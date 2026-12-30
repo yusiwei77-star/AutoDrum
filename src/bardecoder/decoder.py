@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 import numpy as np
@@ -763,16 +763,16 @@ def _estimate_quick_global_lag(dbs: np.ndarray, flux_all: np.ndarray, fps: float
     return -0.015
 
 
-def _viterbi_merge_half_bars(
+def _viterbi_half_bar_parity(
     dp_dbs: np.ndarray,
     dls: np.ndarray,
     mp: float,
     switch_pen: float = 35.0,
 ) -> tuple[np.ndarray, float, float]:
-    """Select downbeat parity across half-bar sequences while allowing rare 2/4 flips."""
+    """Select downbeat parity mask across half-bar sequences while allowing rare 2/4 flips."""
     n = len(dp_dbs)
     if n < 4:
-        return dp_dbs, 0.0, 0.0
+        return np.ones(n, dtype=bool), 0.0, 0.0
     dp = np.full((n, 2), -1e18, dtype=np.float64)
     bp = np.zeros((n, 2), dtype=np.int64)
     dp[0, 0] = -float(dls[0])
@@ -802,11 +802,25 @@ def _viterbi_merge_half_bars(
     for k in range(n - 2, -1, -1):
         st[k] = bp[k + 1, st[k + 1]]
 
-    on = dls[st == 1]
-    off = dls[st == 0]
+    mask = st == 1
+    on = dls[mask]
+    off = dls[~mask]
     on_m = float(on.mean()) if len(on) else 0.0
     off_m = float(off.mean()) if len(off) else 0.0
-    return dp_dbs[st == 1], on_m, off_m
+    return mask, on_m, off_m
+
+
+def _viterbi_merge_half_bars(
+    dp_dbs: np.ndarray,
+    dls: np.ndarray,
+    mp: float,
+    switch_pen: float = 35.0,
+) -> tuple[np.ndarray, float, float]:
+    """Select downbeat parity across half-bar sequences while allowing rare 2/4 flips."""
+    if len(dp_dbs) < 4:
+        return dp_dbs, 0.0, 0.0
+    mask, on_m, off_m = _viterbi_half_bar_parity(dp_dbs, dls, mp, switch_pen=switch_pen)
+    return dp_dbs[mask], on_m, off_m
 
 
 def _split_double_bars(dp_dbs: np.ndarray, raw_beats: np.ndarray, mp: float) -> np.ndarray:
@@ -838,12 +852,101 @@ def _split_double_bars(dp_dbs: np.ndarray, raw_beats: np.ndarray, mp: float) -> 
     return np.asarray(out, dtype=np.float64)
 
 
+# Non-neural L2-logistic octave disambiguation weights fitted on native 172.27 Hz
+# 128-Mel GSM-1813 train-1613 (M1_c1orig, 5-fold CV, C=0.20, rad=max(2, round(0.035 * flux_fps))).
+_OCTAVE_MERGE_SPECS: tuple[tuple[str, float, float, float], ...] = (
+    ('log_mp', 0.4429372197276431, 0.17973860987208387, 0.158057268116956),
+    ('is_bpb2', 0.09223300970873786, 0.2893545949674988, -0.03640837102252004),
+    ('is_bpb3', 0.006472491909385114, 0.08019101419653009, -0.004386357197866398),
+    ('is_bpb4', 0.901294498381877, 0.2982661991718759, 0.03649986459477884),
+    ('bpb2_x_logmp', 0.043346302318010836, 0.1465856886061443, 0.3706501588936028),
+    ('r64', 0.37049488376115164, 0.1150252909873941, 0.0516247834205455),
+    ('rh_log', 0.012447424867315423, 0.38766274932919215, 1.0928456708530472),
+    ('snare_24_13', 0.011648787201269958, 0.3406720217617877, -1.2440555970180227),
+    ('snare_04', 0.05886102564867824, 0.19879863970674574, 0.10647039696106472),
+    ('alt_margin', 3.842623981095949, 2.9271226153543233, 0.47564573871282806),
+    ('dls_std', 3.6946456906418583, 1.4699972824943823, -0.15872444120511345),
+    ('crash_eo', 0.0376813573142866, 0.17513178714167882, -0.2960390157321237),
+    ('kick_eo', 0.10288091799610843, 0.2245025443685287, 0.18111861200800056),
+    ('mid_snare_eo', -0.03207432010438917, 0.11113145909572973, -0.06484219025649282),
+    ('mid_db_diff', 15.041230955010997, 2.694895049203774, 0.07245939423422475),
+)
+_OCTAVE_MERGE_BIAS = -2.8783421126601056
+_OCTAVE_MERGE_TAU = 0.50
+
+_OCTAVE_SPLIT_SPECS: tuple[tuple[str, float, float, float], ...] = (
+    ('log_mp', 0.9070594359087526, 0.1582690788969581, -0.12174204839984774),
+    ('rd_log', -0.522715094489687, 0.2690742706846497, 1.2808083168303417),
+    ('lk_log', 0.15052490644651964, 0.2818984855264342, 0.07386487496251393),
+    ('half_self_sim', 0.7650895511754916, 0.21977606637788918, -0.14881706597724811),
+    ('mid_db_diff', 17.043407883111453, 3.1963637330430585, -1.2698134851088954),
+    ('snare_24_13', 0.1909158893693045, 0.2788383575058523, 0.36471179753792315),
+    ('hi_half_log', -0.04982281614131217, 0.21353140733028297, -0.4470766235038398),
+)
+_OCTAVE_SPLIT_BIAS = -4.388639678466953
+_OCTAVE_SPLIT_TAU = 0.45
+
+
+def _mel_band_slices(n_mels: int) -> tuple[slice, slice, slice]:
+    """Scale legacy 80-Mel low/mid/high band slices proportionally to `n_mels`."""
+    nm = int(n_mels)
+    low_end = max(1, int(round(nm * 10.0 / 80.0)))
+    mid_start = max(low_end, int(round(nm * 12.0 / 80.0)))
+    mid_end = min(nm, max(mid_start + 1, int(round(nm * 42.0 / 80.0))))
+    high_start = min(nm - 1, max(mid_end, int(round(nm * 52.0 / 80.0))))
+    return slice(0, low_end), slice(mid_start, mid_end), slice(high_start, None)
+
+
+def _unwrap_mel_2d(raw_mel: Any | None) -> Any | None:
+    if raw_mel is None:
+        return None
+    if getattr(raw_mel, 'ndim', 0) == 3 and int(raw_mel.shape[0]) == 1:
+        return raw_mel[0]
+    return raw_mel
+
+
+def _sigmoid_scalar(z: float) -> float:
+    return 1.0 / (1.0 + math.exp(-max(-25.0, min(25.0, z))))
+
+
+def _score_linear_specs(
+    feats: dict[str, float],
+    specs: tuple[tuple[str, float, float, float], ...],
+    bias: float,
+) -> float:
+    z = bias
+    for name, mu, sd, w in specs:
+        z += ((float(feats[name]) - mu) / sd) * w
+    return _sigmoid_scalar(z)
+
+
+def _cos_sim(a: np.ndarray, b: np.ndarray) -> float:
+    na = float(np.linalg.norm(a))
+    nb = float(np.linalg.norm(b))
+    return 0.0 if (na < 1e-8 or nb < 1e-8) else float(np.dot(a, b) / (na * nb))
+
+
+def _sample_flux_max(arr: np.ndarray, times: np.ndarray, rad: int, fps: float) -> np.ndarray:
+    nf = len(arr)
+    out = np.zeros(len(times), dtype=np.float64)
+    if nf == 0 or len(times) == 0:
+        return out
+    for i, t in enumerate(times):
+        ix = int(round(float(t) * fps))
+        lo = max(0, ix - rad)
+        hi = min(nf, ix + rad + 1)
+        if hi > lo:
+            out[i] = float(np.max(arr[lo:hi]))
+    return out
+
+
 def _disambiguate_bar_octave(
     dp_dbs: np.ndarray,
     evidence: BeatTrackerEvidence,
     raw_mel: np.ndarray | Any | None,
     *,
     flux_all: np.ndarray | None = None,
+    flux_mid: np.ndarray | None = None,
     flux_fps: float = DEFAULT_MEL_FPS,
 ) -> tuple[np.ndarray, Literal['none', 'merge_half', 'split_double']]:
     """Resolve global 0.5x half-bar and 2.0x double-bar octave errors using drum-phase flux."""
@@ -854,17 +957,20 @@ def _disambiguate_bar_octave(
     if len(db_logits) == 0 or logits_fps <= 0.0:
         return dp_dbs, 'none'
 
-    mel_ref = (
-        raw_mel[0]
-        if (getattr(raw_mel, 'ndim', 0) == 3 and int(raw_mel.shape[0]) == 1)
-        else raw_mel
-    )
-    if getattr(mel_ref, 'ndim', 0) != 2 or int(mel_ref.shape[0]) < 48 or int(mel_ref.shape[1]) < 32:
+    mel_ref = _unwrap_mel_2d(raw_mel)
+    if (
+        mel_ref is None
+        or getattr(mel_ref, 'ndim', 0) != 2
+        or int(mel_ref.shape[0]) < 60
+        or int(mel_ref.shape[1]) < 32
+    ):
         return dp_dbs, 'none'
 
+    sl_low, sl_mid, sl_high = _mel_band_slices(int(mel_ref.shape[0]))
     f_all = flux_all if flux_all is not None else drum_spectral_flux(mel_ref)
-    f_low = drum_spectral_flux(mel_ref[:10])
-    f_mid = drum_spectral_flux(mel_ref[12:42])
+    f_low = drum_spectral_flux(mel_ref[sl_low])
+    f_mid = flux_mid if flux_mid is not None else drum_spectral_flux(mel_ref[sl_mid])
+    f_high = drum_spectral_flux(mel_ref[sl_high])
     if len(f_all) < 32 or float(np.max(f_mid)) <= 1e-4:
         return dp_dbs, 'none'
 
@@ -880,6 +986,12 @@ def _disambiguate_bar_octave(
     med_ibi = float(np.median(valid_rb)) if len(valid_rb) >= 2 else (mp / 4.0)
     bpb_raw = int(round(mp / max(med_ibi, 1e-3)))
 
+    in_split_window = 1.95 <= mp <= 3.30 and bpb_raw in (4, 5, 6, 7, 8)
+    in_merge_window = 0.85 <= mp <= 2.45 and bpb_raw in (2, 3, 4)
+    if not (in_split_window or in_merge_window):
+        return dp_dbs, 'none'
+
+    rad = max(2, int(round(0.035 * flux_fps)))
     lag = _estimate_quick_global_lag(dp_dbs, f_all, flux_fps)
     shifted = np.maximum(0.0, dp_dbs + lag)
 
@@ -892,8 +1004,8 @@ def _disambiguate_bar_octave(
                 continue
             for j, f in enumerate(fracs):
                 idx = int(round((float(s) + d * float(f)) * flux_fps))
-                lo = max(0, idx - 4)
-                hi = min(n_f, idx + 5)
+                lo = max(0, idx - rad)
+                hi = min(n_f, idx + rad + 1)
                 if hi > lo:
                     vals[j] += float(np.max(arr[lo:hi]))
         return vals
@@ -901,33 +1013,129 @@ def _disambiguate_bar_octave(
     def _norm_profile(vals: np.ndarray) -> np.ndarray:
         return vals / max(float(vals.mean()), 1e-9)
 
-    p8_mid = _norm_profile(_phase_sums(f_mid, [j / 8.0 for j in range(8)]))
-    p8_low = _norm_profile(_phase_sums(f_low, [j / 8.0 for j in range(8)]))
-    r64 = float(_phase_sums(f_all, (1 / 6, 2 / 6, 4 / 6, 5 / 6)).mean()) / max(
+    r64 = float(_phase_sums(f_all, (1.0 / 6.0, 2.0 / 6.0, 4.0 / 6.0, 5.0 / 6.0)).mean()) / max(
         float(_phase_sums(f_all, (0.25, 0.75)).mean()), 1e-9
     )
-    rh = float(p8_mid[4] / max(0.5 * (p8_mid[2] + p8_mid[6]), 1e-9))
-    rd = float(np.mean(p8_mid[[1, 3, 5, 7]]) / max(0.5 * (p8_mid[2] + p8_mid[6]), 1e-9))
-    lk = float(0.5 * (p8_low[2] + p8_low[6]) / max(0.5 * (p8_low[0] + p8_low[4]), 1e-9))
+    if r64 >= 0.80:
+        return dp_dbs, 'none'
+
+    p8_low = _norm_profile(_phase_sums(f_low, [j / 8.0 for j in range(8)]))
+    p8_mid = _norm_profile(_phase_sums(f_mid, [j / 8.0 for j in range(8)]))
+    p8_high = _norm_profile(_phase_sums(f_high, [j / 8.0 for j in range(8)]))
+    p16_low = _norm_profile(_phase_sums(f_low, [j / 16.0 for j in range(16)]))
+    p16_mid = _norm_profile(_phase_sums(f_mid, [j / 16.0 for j in range(16)]))
+    p16_high = _norm_profile(_phase_sums(f_high, [j / 16.0 for j in range(16)]))
+
+    h1 = np.concatenate([p16_low[:8] - 1.0, p16_mid[:8] - 1.0, p16_high[:8] - 1.0])
+    h2 = np.concatenate([p16_low[8:] - 1.0, p16_mid[8:] - 1.0, p16_high[8:] - 1.0])
+    half_self_sim = _cos_sim(h1, h2)
+
+    eps = 0.05
+    rh_log = math.log((float(p8_mid[4]) + eps) / (0.5 * float(p8_mid[2] + p8_mid[6]) + eps))
+    rd_log = math.log(
+        (float(np.mean(p8_mid[[1, 3, 5, 7]])) + eps) / (0.5 * float(p8_mid[2] + p8_mid[6]) + eps)
+    )
+    lk_log = math.log(
+        (0.5 * float(p8_low[2] + p8_low[6]) + eps) / (0.5 * float(p8_low[0] + p8_low[4]) + eps)
+    )
+    snare_24_13 = math.log(
+        (0.5 * float(p8_mid[2] + p8_mid[6]) + eps) / (0.5 * float(p8_mid[0] + p8_mid[4]) + eps)
+    )
+    snare_04 = math.log((float(p8_mid[4]) + eps) / (float(p8_mid[0]) + eps))
+    hi_half_log = math.log((float(p8_high[4]) + eps) / (float(p8_high[0]) + eps))
 
     dls = _sample_max_logits(dp_dbs, db_logits, logits_fps, rad=1)
-    if bpb_raw in (2, 4) and r64 < 0.75 and 1.60 <= mp <= 2.25 and rh >= 1.60:
-        merged, on_m, off_m = _viterbi_merge_half_bars(dp_dbs, dls, mp, switch_pen=35.0)
-        alt_margin = on_m - off_m
-        if len(merged) >= 2 and (alt_margin >= 2.0 or (bpb_raw == 2 and alt_margin >= 0.3)):
-            return merged, 'merge_half'
+    mids = 0.5 * (dp_dbs[:-1] + dp_dbs[1:])
+    mdls = _sample_max_logits(mids, db_logits, logits_fps, rad=2)
+    mid_db_diff = float(dls.mean() - mdls.mean())
+    dls_std = float(np.std(dls))
 
-    if (
-        2.00 <= mp <= 3.12
-        and bpb_raw in (4, 6, 7, 8)
-        and r64 < 0.80
-        and float(np.ptp(p8_mid)) >= 0.15
-        and rd >= 0.85
-        and lk >= 0.75
-    ):
-        mdls = _sample_max_logits(0.5 * (dp_dbs[:-1] + dp_dbs[1:]), db_logits, logits_fps, rad=2)
-        if float(dls.mean()) - float(mdls.mean()) <= 15.0:
+    log_mp = math.log(max(mp, 0.2))
+    mid_ptp = float(np.ptp(p8_mid))
+    if in_split_window and mid_ptp >= 0.15 and float(np.mean(p8_mid[[1, 3, 5, 7]])) >= 0.25:
+        split_feats = {
+            'log_mp': log_mp,
+            'rd_log': rd_log,
+            'lk_log': lk_log,
+            'half_self_sim': half_self_sim,
+            'mid_db_diff': mid_db_diff,
+            'snare_24_13': snare_24_13,
+            'hi_half_log': hi_half_log,
+        }
+        split_score = _score_linear_specs(
+            split_feats, _OCTAVE_SPLIT_SPECS, _OCTAVE_SPLIT_BIAS
+        )
+        if split_score >= _OCTAVE_SPLIT_TAU:
             return _split_double_bars(dp_dbs, rb, mp), 'split_double'
+
+    if in_merge_window and mid_ptp >= 0.15 and float(p8_mid[4]) >= 0.25:
+        mask, on_m, off_m = _viterbi_half_bar_parity(dp_dbs, dls, mp, switch_pen=35.0)
+        alt_margin = on_m - off_m
+        if alt_margin >= 0.5 or bpb_raw == 2:
+            n = len(dp_dbs)
+            e_sh = shifted[mask]
+            o_sh = shifted[~mask]
+            if len(e_sh) >= 2 and len(o_sh) >= 2:
+                crash_eo = math.log(
+                    (float(_sample_flux_max(f_high, e_sh, rad, flux_fps).mean()) + eps)
+                    / (float(_sample_flux_max(f_high, o_sh, rad, flux_fps).mean()) + eps)
+                )
+                kick_eo = math.log(
+                    (float(_sample_flux_max(f_low, e_sh, rad, flux_fps).mean()) + eps)
+                    / (float(_sample_flux_max(f_low, o_sh, rad, flux_fps).mean()) + eps)
+                )
+                e_mids = np.array(
+                    [
+                        0.5 * (shifted[i] + shifted[i + 1])
+                        for i in range(n - 1)
+                        if mask[i] and 0.4 <= (shifted[i + 1] - shifted[i]) <= 6.0
+                    ],
+                    dtype=np.float64,
+                )
+                o_mids = np.array(
+                    [
+                        0.5 * (shifted[i] + shifted[i + 1])
+                        for i in range(n - 1)
+                        if (not mask[i]) and 0.4 <= (shifted[i + 1] - shifted[i]) <= 6.0
+                    ],
+                    dtype=np.float64,
+                )
+                if len(e_mids) >= 2 and len(o_mids) >= 2:
+                    mid_snare_eo = math.log(
+                        (float(_sample_flux_max(f_mid, e_mids, rad, flux_fps).mean()) + eps)
+                        / (float(_sample_flux_max(f_mid, o_mids, rad, flux_fps).mean()) + eps)
+                    )
+                else:
+                    mid_snare_eo = 0.0
+            else:
+                crash_eo = 0.0
+                kick_eo = 0.0
+                mid_snare_eo = 0.0
+
+            merge_feats = {
+                'log_mp': log_mp,
+                'is_bpb2': 1.0 if bpb_raw == 2 else 0.0,
+                'is_bpb3': 1.0 if bpb_raw == 3 else 0.0,
+                'is_bpb4': 1.0 if bpb_raw == 4 else 0.0,
+                'bpb2_x_logmp': (1.0 if bpb_raw == 2 else 0.0) * log_mp,
+                'r64': r64,
+                'rh_log': rh_log,
+                'snare_24_13': snare_24_13,
+                'snare_04': snare_04,
+                'alt_margin': alt_margin,
+                'dls_std': dls_std,
+                'crash_eo': crash_eo,
+                'kick_eo': kick_eo,
+                'mid_snare_eo': mid_snare_eo,
+                'mid_db_diff': mid_db_diff,
+            }
+            merged = dp_dbs[mask]
+            if (
+                len(merged) >= 2
+                and _score_linear_specs(merge_feats, _OCTAVE_MERGE_SPECS, _OCTAVE_MERGE_BIAS)
+                >= _OCTAVE_MERGE_TAU
+            ):
+                return merged, 'merge_half'
 
     return dp_dbs, 'none'
 
@@ -1456,6 +1664,8 @@ def _infer_meter(
     raw_beats: np.ndarray,
     *,
     drum_logmel: np.ndarray | Any | None = None,
+    flux_all: np.ndarray | None = None,
+    flux_mid: np.ndarray | None = None,
     flux_fps: float = DEFAULT_MEL_FPS,
     octave_action: Literal['none', 'merge_half', 'split_double'] = 'none',
 ) -> tuple[int, Literal[4, 8]]:
@@ -1487,23 +1697,57 @@ def _infer_meter(
         total = len(per_bar)
         mode_bpb, mode_cnt = counts.most_common(1)[0]
         mode_frac = mode_cnt / float(total)
+        mel_ref = _unwrap_mel_2d(drum_logmel)
 
-        def _get_profile() -> np.ndarray | None:
-            if drum_logmel is None:
+        def _get_profile(arr: np.ndarray | None = None) -> np.ndarray | None:
+            src = arr
+            if src is None:
+                if flux_all is not None:
+                    src = flux_all
+                elif drum_logmel is not None:
+                    src = drum_spectral_flux(drum_logmel)
+            if src is None:
                 return None
-            return _bar_phase_flux_profile(
-                starts, ends, drum_spectral_flux(drum_logmel), fps=flux_fps
-            )
+            return _bar_phase_flux_profile(starts, ends, src, fps=flux_fps)
 
-        if mode_frac >= 0.55 and not (mode_bpb == 2 and med_bar >= 1.35):
+        def _get_mid_profile() -> np.ndarray | None:
+            src = flux_mid
+            if (
+                src is None
+                and mel_ref is not None
+                and getattr(mel_ref, 'ndim', 0) == 2
+                and int(mel_ref.shape[0]) >= 42
+            ):
+                _, sl_mid, _ = _mel_band_slices(int(mel_ref.shape[0]))
+                src = drum_spectral_flux(mel_ref[sl_mid])
+            if src is None:
+                return None
+            return _bar_phase_flux_profile(starts, ends, src, fps=flux_fps)
+
+        if mode_frac >= 0.55 and not (mode_bpb == 2 and med_bar >= 0.85):
             raw_bpb = mode_bpb
-        elif mode_bpb == 2 and med_bar >= 1.35:
+        elif mode_bpb == 2 and med_bar >= 0.85:
             c4 = counts.get(4, 0)
             c6 = counts.get(6, 0)
             prof = _get_profile()
             if prof is not None:
                 vote4 = _flux_grid_score(prof, 4) * (1.0 + 0.5 * (c4 / float(total)))
                 vote6 = _flux_grid_score(prof, 6) * (1.0 + 0.5 * (c6 / float(total)))
+                prof_m = _get_mid_profile()
+                if prof_m is not None:
+                    n = len(prof_m)
+                    hw = max(1, int(round(0.03 * n)))
+                    c25, c50, c75 = (
+                        int(round(0.25 * n)),
+                        int(round(0.50 * n)),
+                        int(round(0.75 * n)),
+                    )
+                    p25 = float(prof_m[np.arange(c25 - hw, c25 + hw + 1) % n].max())
+                    p75 = float(prof_m[np.arange(c75 - hw, c75 + hw + 1) % n].max())
+                    s24 = 0.5 * (p25 + p75)
+                    s3 = float(prof_m[np.arange(c50 - hw, c50 + hw + 1) % n].max())
+                    if s24 >= 1.05 * s3:
+                        vote4 *= 1.25
                 raw_bpb = 6 if vote6 > vote4 else 4
             elif c6 > c4 and c6 >= max(2, int(0.08 * total)):
                 raw_bpb = 6
@@ -1515,7 +1759,7 @@ def _infer_meter(
             cand_bpbs = [
                 c for c, n in counts.most_common() if c >= 2 and n >= max(2, 0.12 * total)
             ]
-            if 2 in cand_bpbs and med_bar >= 1.35:
+            if 2 in cand_bpbs and med_bar >= 0.85:
                 cand_bpbs = [c for c in cand_bpbs if c != 2]
                 for sub in (4, 6):
                     if sub not in cand_bpbs:
@@ -1560,6 +1804,8 @@ def _build_beat_grid_from_arrays(
     evidence: BeatTrackerEvidence,
     *,
     drum_logmel: np.ndarray | Any | None = None,
+    flux_all: np.ndarray | None = None,
+    flux_mid: np.ndarray | None = None,
     octave_action: Literal['none', 'merge_half', 'split_double'] = 'none',
 ) -> BarGrid:
     n_bars = len(starts)
@@ -1572,7 +1818,13 @@ def _build_beat_grid_from_arrays(
 
     raw_beats = np.sort(np.asarray(evidence.raw_beats, dtype=np.float64))
     numerator, denominator = _infer_meter(
-        starts, ends, raw_beats, drum_logmel=drum_logmel, octave_action=octave_action
+        starts,
+        ends,
+        raw_beats,
+        drum_logmel=drum_logmel,
+        flux_all=flux_all,
+        flux_mid=flux_mid,
+        octave_action=octave_action,
     )
     q_beats = max(1, numerator * 4 // denominator)
     bpm = float(np.clip(60.0 * q_beats / max(med_bar, 0.25), 30.0, 350.0))
@@ -1649,9 +1901,23 @@ def decode_bar_grid(
     `bars` alone see the same meter as `grid`.
     """
     flux_for_dp = drum_spectral_flux(drum_logmel) if drum_logmel is not None else None
+    mel_ref = _unwrap_mel_2d(drum_logmel)
+    flux_mid_for_dp = (
+        drum_spectral_flux(mel_ref[_mel_band_slices(int(mel_ref.shape[0]))[1]])
+        if (
+            mel_ref is not None
+            and getattr(mel_ref, 'ndim', 0) == 2
+            and int(mel_ref.shape[0]) >= 42
+        )
+        else None
+    )
     dp_raw = _decode_downbeats_dp_core(evidence, total_seconds)
     dp_adj, octave_action = _disambiguate_bar_octave(
-        dp_raw, evidence, drum_logmel, flux_all=flux_for_dp
+        dp_raw,
+        evidence,
+        drum_logmel,
+        flux_all=flux_for_dp,
+        flux_mid=flux_mid_for_dp,
     )
     dp_dbs = _repair_beat_phase_excursions(
         dp_adj,
@@ -1669,7 +1935,13 @@ def decode_bar_grid(
 
     starts, ends = _downbeats_to_bar_arrays(final_dbs, total_seconds)
     grid = _build_beat_grid_from_arrays(
-        starts, ends, evidence, drum_logmel=drum_logmel, octave_action=octave_action
+        starts,
+        ends,
+        evidence,
+        drum_logmel=drum_logmel,
+        flux_all=flux_for_dp,
+        flux_mid=flux_mid_for_dp,
+        octave_action=octave_action,
     )
     bars = [
         {
@@ -1691,3 +1963,158 @@ def decode_bar_grid(
         'flux_alignment': flux_meta,
     }
     return grid, bars, meta
+
+
+def refine_meter_from_events(
+    bars: Sequence[Mapping[str, Any]],
+    events: Sequence[Mapping[str, Any]],
+    *,
+    grid: BarGrid | None = None,
+    min_bar_frac6: float = 0.65,
+    min_stable_frac: float = 0.70,
+    edge_44_to_6: float = 0.19,
+) -> tuple[list[dict[str, float]], BarGrid | None, dict[str, Any]]:
+    """Review global meter after event transcription using phase coherence and backbeats.
+
+    Bar boundaries are kept unchanged. Guardrails prevent overturning 4/4 on mixed-meter
+    songs (`stable_frac < min_stable_frac`) or triplet fills (`bar_frac6 < min_bar_frac6`).
+    """
+    out_bars = [
+        {
+            'start_seconds': float(b['start_seconds']),
+            'end_seconds': float(b['end_seconds']),
+            'numerator': int(b.get('numerator', 4)),
+            'denominator': int(b.get('denominator', 4)),
+        }
+        for b in bars
+    ]
+    if len(out_bars) < 4 or len(events) <= 40:
+        return out_bars, grid, {'changed': False, 'reason': 'insufficient_data'}
+
+    b_arr = np.asarray(
+        [[x['start_seconds'], x['end_seconds']] for x in out_bars], dtype=np.float64
+    )
+    durs = b_arr[:, 1] - b_arr[:, 0]
+    period = float(np.median(durs))
+    if period <= 1e-6:
+        return out_bars, grid, {'changed': False, 'reason': 'degenerate_period'}
+
+    m0 = (int(out_bars[0]['numerator']), int(out_bars[0]['denominator']))
+    ev_times: list[float] = []
+    snare_times: list[float] = []
+    for ev in events:
+        t_raw = ev.get('onset_seconds', ev.get('time_seconds'))
+        if t_raw is None:
+            continue
+        t_f = float(t_raw)
+        ev_times.append(t_f)
+        lbls = ev.get('labels')
+        if lbls is None:
+            one = ev.get('label')
+            lbls = (one,) if one is not None else ()
+        if any(lbl in ('snare', 'side_stick') for lbl in lbls):
+            snare_times.append(t_f)
+
+    if len(ev_times) <= 40:
+        return out_bars, grid, {'changed': False, 'reason': 'insufficient_events'}
+
+    t_u = np.unique(np.asarray(ev_times, dtype=np.float64))
+    j = np.clip(np.searchsorted(b_arr[:, 0], t_u + 0.035) - 1, 0, len(b_arr) - 1)
+    stable_bar = np.abs(durs / period - 1.0) < 0.10
+    stable_frac = float(np.mean(stable_bar))
+    ok = stable_bar[j]
+    ph = (t_u[ok] - b_arr[j[ok], 0]) / durs[j[ok]]
+    if len(ph) < 40:
+        return out_bars, grid, {'changed': False, 'reason': 'insufficient_stable_events'}
+
+    def _coh(k: int, arr: np.ndarray) -> float:
+        return float(
+            0.60 * np.cos(2.0 * np.pi * k * arr).mean()
+            + 0.40 * np.cos(4.0 * np.pi * k * arr).mean()
+        )
+
+    scores = {k: _coh(k, ph) for k in (6, 7, 8, 10)}
+    cand = max(scores, key=lambda k: scores[k])
+    edge = scores[cand] - scores[8]
+
+    b_idx = j[ok]
+    _, starts_idx = np.unique(b_idx, return_index=True)
+    ends_idx = np.append(starts_idx[1:], len(b_idx))
+    bar_win6 = 0
+    bar_tot = 0
+    for si, ei in zip(starts_idx, ends_idx, strict=True):
+        if ei - si < 3:
+            continue
+        p_b = ph[si:ei]
+        bar_tot += 1
+        if _coh(6, p_b) > _coh(8, p_b):
+            bar_win6 += 1
+    bar_frac6 = bar_win6 / max(1, bar_tot)
+
+    m_new = m0
+    if cand == 6 and len(snare_times) >= 10:
+        st = np.asarray(snare_times, dtype=np.float64)
+        s_idx = np.clip(np.searchsorted(b_arr[:, 0], st + 0.035) - 1, 0, len(b_arr) - 1)
+        s_ok = stable_bar[s_idx]
+        ps = (st[s_ok] - b_arr[s_idx[s_ok], 0]) / durs[s_idx[s_ok]]
+        if len(ps) >= 10:
+            sn_half = float(np.mean(np.abs(ps - 0.5) < 0.065))
+            sn_third = float(max(np.mean(np.abs(ps - x) < 0.065) for x in (1.0 / 3.0, 2.0 / 3.0)))
+            if m0 in ((3, 4), (6, 8)):
+                if edge > 0.0 and abs(sn_half - sn_third) > 0.12:
+                    m_new = (6, 8) if sn_half > sn_third + 0.08 else (3, 4)
+            elif m0 == (4, 4):
+                if (
+                    edge > edge_44_to_6
+                    and stable_frac >= min_stable_frac
+                    and bar_frac6 >= min_bar_frac6
+                ):
+                    m_new = (6, 8) if sn_half > sn_third + 0.08 else (3, 4)
+            else:
+                if edge > 0.15 and bar_frac6 >= 0.55 and stable_frac >= min_stable_frac:
+                    m_new = (6, 8) if sn_half > sn_third + 0.08 else (3, 4)
+    elif cand in (7, 10) and edge > 0.35 and stable_frac >= min_stable_frac:
+        m_new = (7, 8) if cand == 7 else (5, 4)
+    elif m0 not in ((4, 4), (3, 4), (6, 8)) and (scores[8] - scores[6]) > 0.25 and cand == 8:
+        m_new = (4, 4)
+
+    meta: dict[str, Any] = {
+        'changed': m_new != m0,
+        'meter_before': f'{m0[0]}/{m0[1]}',
+        'meter_after': f'{m_new[0]}/{m_new[1]}',
+        'cand_k': int(cand),
+        'edge': round(float(edge), 4),
+        'stable_frac': round(stable_frac, 4),
+        'bar_frac6': round(bar_frac6, 4),
+    }
+    if m_new == m0:
+        return out_bars, grid, meta
+
+    num, den = m_new
+    for item in out_bars:
+        item['numerator'] = num
+        item['denominator'] = den
+
+    new_grid = grid
+    if grid is not None:
+        q_beats = max(1, num * 4 // den)
+        valid_durs = durs[(durs >= 0.4) & (durs <= 6.0)]
+        med_bar = float(np.median(valid_durs)) if len(valid_durs) else period
+        bpm = float(np.clip(60.0 * q_beats / max(med_bar, 0.25), 30.0, 350.0))
+        fracs = np.arange(q_beats, dtype=np.float64) / float(q_beats)
+        grid_mat = b_arr[:, 0:1] + durs[:, None] * fracs[None, :]
+        beat_times = np.empty(len(out_bars) * q_beats + 1, dtype=np.float64)
+        beat_times[:-1] = grid_mat.ravel()
+        beat_times[-1] = float(b_arr[-1, 1])
+        new_grid = BarGrid(
+            id=f'dp-flux-{bpm:.1f}-{num}-{den}',
+            bpm=bpm,
+            numerator=num,
+            denominator=den,
+            beat_times=beat_times.tolist(),
+            downbeat_times=b_arr[:, 0].tolist(),
+            confidence=grid.confidence,
+            source=grid.source,
+            raw_beat_times=list(grid.raw_beat_times),
+        )
+    return out_bars, new_grid, meta
